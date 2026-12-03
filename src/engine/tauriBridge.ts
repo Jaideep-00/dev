@@ -137,12 +137,31 @@ export async function deleteNativeRoomFts(roomId: string): Promise<void> {
   }
 }
 
-export async function broadcastNativeLanPacket(packet: unknown): Promise<void> {
-  if (!isTauriRuntime()) return;
+export type NativeBroadcastResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export async function broadcastNativeLanPacket(packet: unknown): Promise<NativeBroadcastResult> {
+  if (!isTauriRuntime()) {
+    return { ok: true };
+  }
+  let packetJson: string;
   try {
-    await invoke('broadcast_lan_packet', { packetJson: JSON.stringify(packet) });
-  } catch {
-    // ignore transient UDP send errors
+    packetJson = JSON.stringify(packet);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to serialize LAN packet.',
+    };
+  }
+  try {
+    await invoke('broadcast_lan_packet', { packetJson });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

@@ -1,6 +1,11 @@
 import type { WrappedSecret } from './keyExchange';
 
-export const MAX_TEXT_MESSAGE_BYTES = 64 * 1024;
+export const MAX_UDP_PACKET_BYTES = 65_000;
+/**
+ * Safe plaintext ceiling (28 KB) ensuring AES-256-GCM (+28B), hex encoding (2x -> 57,400B),
+ * ECDSA signature, and JSON wire envelope fit within MAX_UDP_PACKET_BYTES (65,000B).
+ */
+export const MAX_TEXT_MESSAGE_BYTES = 28 * 1024;
 export const MAX_MEMBERS_PER_ROOM = 50;
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
 

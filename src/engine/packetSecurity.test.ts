@@ -1,4 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import {
+  decryptRoomPayload,
+  encryptRoomPayload,
+  generateIdentityKeypair,
+  generateRoomKeyBase64,
+} from './crypto';
 import { JOIN_REQUEST_MAX_SKEW_MS } from './keyExchangePackets';
 import {
   BrowserLanMesh,
@@ -7,10 +13,13 @@ import {
   MAX_LAN_PACKET_BYTES,
   MAX_SYNC_RANGE_SPAN,
   MAX_WANT_RANGES,
+  buildDataPacket,
+  getPacketSerializedByteLength,
   validateLanWirePacket,
   type LanWireMessage,
   type LanWirePacket,
 } from './lanChannel';
+import { signMessage } from './messageAuth';
 import { NetworkPacketGuard } from './packetSecurity';
 import {
   MAX_OUT_OF_ORDER_PER_AUTHOR,
@@ -23,7 +32,16 @@ import {
   ingestMessage,
   recordSequence,
 } from './sync';
-import type { AuthorLogStateData, DiagnosticsCounters, Member, Message, RoomData } from './types';
+import { broadcastNativeLanPacket } from './tauriBridge';
+import {
+  MAX_TEXT_MESSAGE_BYTES,
+  MAX_UDP_PACKET_BYTES,
+  type AuthorLogStateData,
+  type DiagnosticsCounters,
+  type Member,
+  type Message,
+  type RoomData,
+} from './types';
 
 const TEST_JWK_ALICE: JsonWebKey = { kty: 'EC', crv: 'P-256', x: 'alice-x', y: 'alice-y' };
 const TEST_JWK_BOB: JsonWebKey = { kty: 'EC', crv: 'P-256', x: 'bob-x', y: 'bob-y' };
@@ -463,3 +481,269 @@ describe('Phase 6 NetworkPacketGuard replay & rate-limit enforcement', () => {
     }
   });
 });
+
+describe('Phase 6 UDP packet size consistency & outbound delivery guarantees', () => {
+  it('ensures max plaintext + AES-GCM + hex + ECDSA + JSON fits inside MAX_UDP_PACKET_BYTES', async () => {
+    expect(MAX_LAN_PACKET_BYTES).toBe(MAX_UDP_PACKET_BYTES);
+    expect(MAX_CIPHERTEXT_HEX_CHARS).toBe((MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2);
+
+    const identity = await generateIdentityKeypair('MaxSizeAuthor');
+    const roomKey = generateRoomKeyBase64();
+    const roomId = 'a'.repeat(32);
+    const seq = 1;
+    const aad = `${roomId}:1:${identity.authorId}:${seq}`;
+
+    // Construct exact MAX_TEXT_MESSAGE_BYTES UTF-8 plaintext
+    const maxPlaintext = 'x'.repeat(MAX_TEXT_MESSAGE_BYTES);
+    expect(new TextEncoder().encode(maxPlaintext).length).toBe(MAX_TEXT_MESSAGE_BYTES);
+
+    const ciphertextHex = await encryptRoomPayload(roomKey, aad, maxPlaintext);
+    // AES-256-GCM adds 12B IV + 16B tag, then hex doubles byte length
+    expect(ciphertextHex.length).toBe((MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2);
+    expect(ciphertextHex.length).toBe(MAX_CIPHERTEXT_HEX_CHARS);
+
+    const msg: Message = {
+      id: `${identity.authorId}:${seq}`,
+      roomId,
+      epoch: 1,
+      authorId: identity.authorId,
+      authorName: identity.displayName,
+      sequence: seq,
+      hlc: { physicalMs: 1_700_000_000_000, logical: 0 },
+      kind: { type: 'text' },
+      body: maxPlaintext,
+      ciphertextHex,
+      signatureHex: '',
+      verified: true,
+      deliveredTo: 1,
+    };
+    msg.signatureHex = await signMessage(identity.privateKeyJwk, msg);
+
+    const wirePacket = buildDataPacket(identity.authorId, roomId, msg);
+    const serializedBytes = getPacketSerializedByteLength(wirePacket);
+    expect(serializedBytes).not.toBeNull();
+    expect(serializedBytes!).toBeGreaterThan(ciphertextHex.length);
+    expect(serializedBytes!).toBeLessThanOrEqual(MAX_UDP_PACKET_BYTES);
+    expect(validateLanWirePacket(wirePacket)).toBe(true);
+
+    const guard = new NetworkPacketGuard();
+    const verdict = guard.evaluate(wirePacket, 1_700_000_000_000);
+    expect(verdict.accepted).toBe(true);
+
+    // Receiver decrypts exact plaintext
+    const decrypted = await decryptRoomPayload(roomKey, aad, wirePacket.message.ciphertextHex);
+    expect(decrypted).toBe(maxPlaintext);
+  });
+
+  it('rejects plaintext 1 byte above MAX_TEXT_MESSAGE_BYTES (ASCII & multi-byte UTF-8) across encryption, wire validation, and ingestion', async () => {
+    const roomKey = generateRoomKeyBase64();
+    const aad = 'room-1:1:alice:1';
+
+    // 1 byte over limit in ASCII
+    const tooLargeAscii = 'a'.repeat(MAX_TEXT_MESSAGE_BYTES + 1);
+    const ctAscii = await encryptRoomPayload(roomKey, aad, tooLargeAscii);
+    expect(ctAscii.length).toBe(MAX_CIPHERTEXT_HEX_CHARS + 2);
+    await expect(decryptRoomPayload(roomKey, aad, ctAscii)).rejects.toThrow('Ciphertext too long');
+
+    expect(
+      validateLanWirePacket({
+        type: 'data',
+        senderId: 'alice',
+        roomId: 'room-1',
+        message: makeValidWireMessage({ ciphertextHex: ctAscii }),
+      }),
+    ).toBe(false);
+
+    // Multi-byte UTF-8 ("é" = 2 bytes) exceeding MAX_TEXT_MESSAGE_BYTES even though string.length < limit
+    const tooManyUtf8Bytes = 'é'.repeat(Math.floor(MAX_TEXT_MESSAGE_BYTES / 2) + 1);
+    expect(tooManyUtf8Bytes.length).toBeLessThan(MAX_TEXT_MESSAGE_BYTES);
+    expect(new TextEncoder().encode(tooManyUtf8Bytes).length).toBeGreaterThan(
+      MAX_TEXT_MESSAGE_BYTES,
+    );
+
+    const room = makeRoom();
+    const oversizedMsg: Message = {
+      ...makeValidWireMessage({ sequence: 1 }),
+      body: tooManyUtf8Bytes,
+      verified: true,
+      deliveredTo: 0,
+    };
+    expect(ingestMessage(room, emptyDiagnostics, oversizedMsg, true, true).dropReason).toBe(
+      'oversized_body',
+    );
+  });
+
+  it('enforces exact MAX_UDP_PACKET_BYTES (65,000B) boundary and rejects 65,001B packets on send and receive', async () => {
+    const baseHave: LanWirePacket = {
+      type: 'have',
+      senderId: 'alice',
+      summary: { roomId: 'room-1', authors: { alice: 1 } },
+    };
+    const baseLen = getPacketSerializedByteLength(baseHave)!;
+    // Construct a valid data packet whose serialized JSON is exactly MAX_UDP_PACKET_BYTES (65,000)
+    const templateData: LanWirePacket = {
+      type: 'data',
+      senderId: 'alice',
+      roomId: 'room-1',
+      message: makeValidWireMessage({
+        ciphertextHex: 'aa'.repeat(MAX_TEXT_MESSAGE_BYTES),
+      }),
+    };
+    const templateLen = getPacketSerializedByteLength(templateData)!;
+    const neededPadding = MAX_UDP_PACKET_BYTES - templateLen;
+    expect(neededPadding).toBeGreaterThan(0);
+
+    // Create a valid 'hello' packet right at exact boundary using allowed roomIds padding (< 64 rooms)
+    // Wait: data ciphertextHex is capped at MAX_CIPHERTEXT_HEX_CHARS = 57,400 chars, so test boundary with a valid
+    // packet sized via multiple valid roomIds up to 65,000B, OR verify 65,000B vs 65,001B on both data/hello.
+    const exactPaddedAuthors: Record<string, number> = {};
+    for (let i = 0; i < 60; i += 1) {
+      exactPaddedAuthors[`peer-${String(i).padStart(2, '0')}-${'a'.repeat(110)}`] = 1;
+    }
+    const nearLimitHave: LanWirePacket = {
+      type: 'have',
+      senderId: 'alice',
+      summary: { roomId: 'room-1', authors: exactPaddedAuthors },
+    };
+    expect(baseLen).toBeLessThan(MAX_UDP_PACKET_BYTES);
+    expect(getPacketSerializedByteLength(nearLimitHave)).toBeLessThan(MAX_UDP_PACKET_BYTES);
+
+    // Exact 65,000-byte JSON packet via 'hello' roomIds (within MAX_HELLO_ROOMS=64, each <= MAX_ID_LENGTH=128)
+    // Max possible hello bytes = ~64 * 131 = ~8.5 KB, so test exact 65,000B vs 65,001B using join_accept/key_rotate wrappedKeys.
+    const makeKeyRotateOfBytes = (targetBytes: number): LanWirePacket => {
+      const wrappedKeys: Record<string, { version: 1; ephemeralPublicKey: JsonWebKey; ivBase64: string; ciphertextBase64: string }> = {};
+      for (let i = 0; i < 20; i += 1) {
+        wrappedKeys[`member-${String(i).padStart(2, '0')}`] = {
+          version: 1,
+          ephemeralPublicKey: { kty: 'EC', crv: 'P-256', x: 'x'.repeat(43), y: 'y'.repeat(43) },
+          ivBase64: 'A'.repeat(16),
+          ciphertextBase64: 'B'.repeat(2900),
+        };
+      }
+      const pkt: LanWirePacket = {
+        type: 'key_rotate',
+        senderId: 'alice',
+        roomId: 'room-1',
+        removedMemberId: 'eve',
+        newEpoch: 2,
+        wrappedKeys,
+        signatureHex: TEST_PROOF_HEX.repeat(2),
+      };
+      const currentBytes = getPacketSerializedByteLength(pkt)!;
+      const diff = targetBytes - currentBytes;
+      expect(diff).toBeGreaterThan(0);
+      wrappedKeys['member-00'].ephemeralPublicKey.x = 'x'.repeat(43 + diff);
+      return pkt;
+    };
+
+    const exact65k = makeKeyRotateOfBytes(MAX_UDP_PACKET_BYTES);
+    expect(getPacketSerializedByteLength(exact65k)).toBe(MAX_UDP_PACKET_BYTES);
+    expect(validateLanWirePacket(exact65k)).toBe(true);
+
+    const guard = new NetworkPacketGuard({}, 5_000);
+    expect(guard.evaluate(exact65k, 5_000).accepted).toBe(true);
+
+    const mesh = new BrowserLanMesh(() => {});
+    expect(await mesh.send(exact65k)).toEqual({
+      ok: true,
+      serializedBytes: MAX_UDP_PACKET_BYTES,
+    });
+
+    const overByOne = makeKeyRotateOfBytes(MAX_UDP_PACKET_BYTES + 1);
+    expect(getPacketSerializedByteLength(overByOne)).toBe(MAX_UDP_PACKET_BYTES + 1);
+    expect(validateLanWirePacket(overByOne)).toBe(false);
+    expect(guard.evaluate(overByOne, 5_001)).toEqual({
+      accepted: false,
+      reason: 'oversized',
+    });
+
+    const overSendRes = await mesh.send(overByOne);
+    expect(overSendRes).toMatchObject({
+      ok: false,
+      reason: 'oversized',
+      serializedBytes: MAX_UDP_PACKET_BYTES + 1,
+    });
+    mesh.close();
+  });
+
+  it('drops oversized stored messages during sync retransmission in filterMessagesForSync', () => {
+    const validMsg: Message = {
+      ...makeValidWireMessage({ sequence: 1 }),
+      body: 'normal msg',
+      verified: true,
+      deliveredTo: 1,
+    };
+    const legacyOversizedMsg: Message = {
+      ...makeValidWireMessage({
+        sequence: 2,
+        ciphertextHex: 'aa'.repeat(MAX_CIPHERTEXT_HEX_CHARS / 2 + 10),
+      }),
+      body: 'x'.repeat(MAX_TEXT_MESSAGE_BYTES + 10),
+      verified: true,
+      deliveredTo: 1,
+    };
+    const room = makeRoom({
+      messages: {
+        [validMsg.id]: validMsg,
+        [legacyOversizedMsg.id]: legacyOversizedMsg,
+      },
+    });
+
+    const synced = filterMessagesForSync(room, 'bob', [
+      { authorId: 'alice', start: 1, end: 2 },
+    ]);
+    expect(synced).toHaveLength(1);
+    expect(synced[0].id).toBe('alice:1');
+  });
+
+  it('propagates native Tauri UDP transport errors instead of silently dropping outbound packets', async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const mockInvoke = async (cmd: string) => {
+      if (cmd === 'broadcast_lan_packet') {
+        throw new Error('packet exceeds maximum UDP datagram limit (65001 bytes)');
+      }
+      return null;
+    };
+
+    (globalThis as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: {
+        invoke: mockInvoke,
+        transformCallback: () => 0,
+        unregisterListener: async () => {},
+      },
+    };
+
+    try {
+      const helloPkt: LanWirePacket = {
+        type: 'hello',
+        senderId: 'alice',
+        displayName: 'Alice',
+        roomIds: ['room-1'],
+        publicKeyJwk: TEST_JWK_ALICE,
+      };
+
+      const bridgeRes = await broadcastNativeLanPacket(helloPkt);
+      expect(bridgeRes.ok).toBe(false);
+      if (!bridgeRes.ok) {
+        expect(bridgeRes.error).toContain('65001');
+      }
+
+      const mesh = new BrowserLanMesh(() => {});
+      const sendRes = await mesh.send(helloPkt);
+      expect(sendRes.ok).toBe(false);
+      if (!sendRes.ok) {
+        expect(sendRes.reason).toBe('transport_error');
+        expect(sendRes.error).toContain('65001');
+      }
+      mesh.close();
+      await Promise.resolve();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});
+

@@ -1,4 +1,4 @@
-import type { AuthorId, LocalIdentity, RoomId } from './types';
+import { MAX_TEXT_MESSAGE_BYTES, type AuthorId, type LocalIdentity, type RoomId } from './types';
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -393,9 +393,9 @@ export async function decryptRoomPayload(
   }
   
   // Validate length bounds: min 12 (IV) + 16 (tag) = 28 bytes = 56 hex chars
-  // Max reasonable: 64KB plaintext + 12 IV + 16 tag = ~131KB = ~262K hex chars
+  // Max length tracks MAX_TEXT_MESSAGE_BYTES (28 KB) + 12 IV + 16 tag, hex-encoded
   const minHexLen = (12 + 16) * 2;
-  const maxHexLen = (64 * 1024 + 12 + 16) * 2;
+  const maxHexLen = (MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2;
   if (ciphertextHex.length < minHexLen) {
     throw new Error(`Ciphertext too short: minimum ${minHexLen} hex chars (IV + tag)`);
   }

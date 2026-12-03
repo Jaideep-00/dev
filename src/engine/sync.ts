@@ -1,4 +1,5 @@
 import { compareMessages, tickReceive } from './clock';
+import { buildDataPacket, validateLanWirePacket } from './lanChannel';
 import {
   MAX_TEXT_MESSAGE_BYTES,
   type AuthorId,
@@ -190,6 +191,13 @@ export function filterMessagesForSync(
       ) {
         continue;
       }
+      if (new TextEncoder().encode(msg.body).length > MAX_TEXT_MESSAGE_BYTES) {
+        continue;
+      }
+      const wireSenderId = requesterId.length >= msg.authorId.length ? requesterId : msg.authorId;
+      if (!validateLanWirePacket(buildDataPacket(wireSenderId, room.roomId, msg))) {
+        continue;
+      }
       result.push(msg);
       if (result.length >= effectiveMax) break;
     }
@@ -262,7 +270,10 @@ export function ingestMessage(
   if (msg.roomId !== room.roomId) return drop('wrong_room');
   if (!Number.isSafeInteger(msg.sequence) || msg.sequence <= 0) return drop('invalid_sequence');
   if (msg.id !== `${msg.authorId}:${msg.sequence}`) return drop('invalid_sequence');
-  if (new TextEncoder().encode(msg.body).length > MAX_TEXT_MESSAGE_BYTES) {
+  if (
+    new TextEncoder().encode(msg.body).length > MAX_TEXT_MESSAGE_BYTES ||
+    msg.ciphertextHex.length > (MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2
+  ) {
     return drop('oversized_body');
   }
   if (!signatureValid) return drop('invalid_signature');

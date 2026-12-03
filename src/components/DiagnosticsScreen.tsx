@@ -281,7 +281,7 @@ export function DiagnosticsScreen({
                 <dd className="m-0 font-mono tabular-nums">{diagnostics.droppedDuplicate}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt style={{ color: 'var(--muted)' }}>Oversized (&gt; 64 KB)</dt>
+                <dt style={{ color: 'var(--muted)' }}>Oversized (&gt; 28 KB / 65 KB UDP)</dt>
                 <dd className="m-0 font-mono tabular-nums">{diagnostics.droppedOversized}</dd>
               </div>
             </dl>
@@ -421,12 +421,12 @@ export function DiagnosticsScreen({
               type="button"
               onClick={() => {
                 onSimulateSecurityTest('oversized');
-                setLastNotice('Rejected oversized (> 64 KB) frame before ingestion.');
+                setLastNotice('Rejected oversized (> 28 KB plaintext / 65 KB UDP) frame before ingestion.');
               }}
               className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
               style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
             >
-              Test &gt;64 KB payload
+              Test &gt;28 KB payload
             </button>
             <button
               type="button"

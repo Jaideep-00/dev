@@ -161,7 +161,7 @@ async fn broadcast_lan_packet(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Ok(())
+        Err("LAN UDP transport is not ready.".to_string())
     }
 }
 

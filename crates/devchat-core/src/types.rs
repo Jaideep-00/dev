@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const MAX_TEXT_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_UDP_PACKET_BYTES: usize = 65_000;
+pub const MAX_TEXT_MESSAGE_BYTES: usize = 28 * 1024;
 pub const MAX_MEMBERS_PER_ROOM: usize = 50;
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 

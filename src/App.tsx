@@ -41,7 +41,15 @@ import {
 } from './engine/crypto';
 import { generateJoinCode } from './engine/joinCode';
 import { signMessage, verifyMessage } from './engine/messageAuth';
-import { BrowserLanMesh, type LanWirePacket, buildDataPacket, wireMessageToMessage } from './engine/lanChannel';
+import {
+  BrowserLanMesh,
+  MAX_LAN_PACKET_BYTES,
+  buildDataPacket,
+  getPacketSerializedByteLength,
+  type LanWirePacket,
+  validateLanWirePacket,
+  wireMessageToMessage,
+} from './engine/lanChannel';
 import {
   applyKeyRotation,
   applySelfRemovalNotice,
@@ -102,6 +110,7 @@ import {
 import {
   MAX_FILE_BYTES,
   MAX_TEXT_MESSAGE_BYTES,
+  MAX_UDP_PACKET_BYTES,
   type AuthorId,
   type DiagnosticsCounters,
   type DiscoveryStage,
@@ -586,10 +595,23 @@ export default function App() {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
         const messages = filterMessagesForSync(room, pkt.senderId, pkt.wants, 64);
-        for (const msg of messages) {
-          // Wire format: use dedicated LanWireMessage type (no plaintext body)
-          mesh.send(buildDataPacket(me.authorId, room.roomId, msg));
-        }
+        void (async () => {
+          for (const msg of messages) {
+            // Wire format: use dedicated LanWireMessage type (no plaintext body)
+            const wirePacket = buildDataPacket(me.authorId, room.roomId, msg);
+            const sendRes = await mesh.send(wirePacket);
+            if (!sendRes.ok) {
+              setDiagnostics((d) =>
+                recordDrop(
+                  d,
+                  sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence',
+                ),
+              );
+              setComposerNotice(`Sync retransmission failed: ${sendRes.error}`);
+              break;
+            }
+          }
+        })();
         return;
       }
 
@@ -1451,30 +1473,32 @@ export default function App() {
     roomId: RoomId,
     kind: MessageKind,
     body: string,
-  ): Promise<void> {
-    if (!identity) return;
+  ): Promise<boolean> {
+    if (!identity) return false;
     if (removingRoomsRef.current.has(roomId)) {
       setComposerNotice('Key rotation is in progress; please try again.');
-      return;
+      return false;
     }
     const room = stateRef.current.rooms[roomId];
-    if (!room) return;
+    if (!room) return false;
     const selfMember = room.members[identity.authorId];
     if (!selfMember || selfMember.status !== 'active') {
       setComposerNotice('You were removed from this room and cannot send messages.');
-      return;
+      return false;
     }
     const epochKey = room.keys[room.currentEpoch];
     if (!epochKey) {
       setComposerNotice('Missing encryption key for the current epoch.');
-      return;
+      return false;
     }
 
     const byteLen = new TextEncoder().encode(body).length;
     if (byteLen > MAX_TEXT_MESSAGE_BYTES) {
       setDiagnostics((d) => recordDrop(d, 'oversized_body'));
-      setComposerNotice('Message exceeds the 64 KB text limit and was blocked.');
-      return;
+      setComposerNotice(
+        `Message (${byteLen.toLocaleString()} bytes) exceeds the ${MAX_TEXT_MESSAGE_BYTES.toLocaleString()}-byte (28 KB) plaintext limit and was blocked.`,
+      );
+      return false;
     }
 
     const seq = room.localNextSeq;
@@ -1497,36 +1521,93 @@ export default function App() {
       ciphertextHex,
       signatureHex: '',
       verified: true,
-      deliveredTo: 1 + connectedPeers,
+      deliveredTo: connectedPeers === 0 ? 1 : 0,
     };
     msg.signatureHex = await signMessage(identity.privateKeyJwk, msg);
 
-    const prevLog = room.logs[identity.authorId] ?? createEmptyLogState();
-    const { next: nextLog } = recordSequence(prevLog, seq);
+    const wirePacket = buildDataPacket(identity.authorId, roomId, msg);
+    const wireBytes = getPacketSerializedByteLength(wirePacket);
+    if (
+      wireBytes === null ||
+      wireBytes > MAX_LAN_PACKET_BYTES ||
+      !validateLanWirePacket(wirePacket)
+    ) {
+      setDiagnostics((d) => recordDrop(d, 'oversized_body'));
+      setComposerNotice(
+        `Encrypted message packet (${wireBytes !== null ? `${wireBytes.toLocaleString()} bytes` : 'invalid'}) exceeds the ${MAX_UDP_PACKET_BYTES.toLocaleString()}-byte UDP limit and was not sent.`,
+      );
+      return false;
+    }
 
-    const nextRoom: RoomData = {
-      ...room,
-      clock: hlc,
-      localNextSeq: seq + 1,
-      logs: { ...room.logs, [identity.authorId]: nextLog },
-      messages: { ...room.messages, [msg.id]: msg },
-    };
-
-    setRooms((prev) => ({ ...prev, [roomId]: nextRoom }));
+    setRooms((prev) => {
+      const target = prev[roomId];
+      if (!target) return prev;
+      const prevLog = target.logs[identity.authorId] ?? createEmptyLogState();
+      const { next: nextLog } = recordSequence(prevLog, seq);
+      return {
+        ...prev,
+        [roomId]: {
+          ...target,
+          clock: hlc,
+          localNextSeq: Math.max(target.localNextSeq, seq + 1),
+          logs: { ...target.logs, [identity.authorId]: nextLog },
+          messages: { ...target.messages, [msg.id]: msg },
+        },
+      };
+    });
     setComposerNotice(null);
 
     if (isTauriRuntime()) {
       void indexNativeMessageFts(msg.id, msg.roomId, msg.authorName, msg.body);
     }
 
-    // Broadcast to any live tabs or native LAN UDP peers
-    // Wire format: use dedicated LanWireMessage type (no plaintext body)
-    meshRef.current?.send(buildDataPacket(identity.authorId, roomId, msg));
+    // Broadcast to live browser tabs or native LAN UDP peers and check transport result
+    if (meshRef.current) {
+      const sendRes = await meshRef.current.send(wirePacket);
+      if (!sendRes.ok) {
+        setDiagnostics((d) =>
+          recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
+        );
+        setRooms((prev) => {
+          const target = prev[roomId];
+          const existing = target?.messages[msg.id];
+          if (!target || !existing) return prev;
+          return {
+            ...prev,
+            [roomId]: {
+              ...target,
+              messages: {
+                ...target.messages,
+                [msg.id]: { ...existing, deliveredTo: 0 },
+              },
+            },
+          };
+        });
+        setComposerNotice(`Failed to send message over LAN: ${sendRes.error}`);
+        return true;
+      }
+    }
 
     if (connectedPeers > 0) {
+      setRooms((prev) => {
+        const target = prev[roomId];
+        const existing = target?.messages[msg.id];
+        if (!target || !existing) return prev;
+        return {
+          ...prev,
+          [roomId]: {
+            ...target,
+            messages: {
+              ...target.messages,
+              [msg.id]: { ...existing, deliveredTo: 1 + connectedPeers },
+            },
+          },
+        };
+      });
       pulseSync(roomId);
     }
 
+    return true;
   }
 
   async function deliverSimulatedPeerMessage(
@@ -1620,9 +1701,11 @@ export default function App() {
     const kind: MessageKind = codeMode
       ? { type: 'code', language: codeLanguage }
       : { type: 'text' };
-    await appendLocalMessage(activeRoom.roomId, kind, draft);
-    setDraft('');
-    setCodeMode(false);
+    const sent = await appendLocalMessage(activeRoom.roomId, kind, draft);
+    if (sent) {
+      setDraft('');
+      setCodeMode(false);
+    }
   }
 
   async function handleFileOffer(file: File) {
@@ -2871,6 +2954,20 @@ export default function App() {
                 </div>
 
                 <span className="font-mono text-[11px] hidden sm:inline" style={{ color: 'var(--muted)' }}>
+                  {draft.length > 0 && (
+                    <span
+                      style={{
+                        color:
+                          new TextEncoder().encode(draft).length > MAX_TEXT_MESSAGE_BYTES
+                            ? 'var(--danger)'
+                            : 'var(--muted)',
+                        marginRight: '0.75rem',
+                      }}
+                    >
+                      {new TextEncoder().encode(draft).length.toLocaleString()} /{' '}
+                      {MAX_TEXT_MESSAGE_BYTES.toLocaleString()} B
+                    </span>
+                  )}
                   Enter sends · Shift+Enter newline · Click any timestamp to inspect crypto
                 </span>
               </div>

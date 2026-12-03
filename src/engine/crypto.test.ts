@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { MAX_TEXT_MESSAGE_BYTES } from './types';
 import {
   encryptRoomPayload,
   decryptRoomPayload,
@@ -104,8 +105,8 @@ describe('crypto - AES-GCM encryption/decryption', () => {
     expect(decrypted).toBe(unicodeText);
   });
 
-  it('handles large plaintext up to 64KB', async () => {
-    const largeText = 'x'.repeat(64 * 1024);
+  it('handles large plaintext up to MAX_TEXT_MESSAGE_BYTES', async () => {
+    const largeText = 'x'.repeat(MAX_TEXT_MESSAGE_BYTES);
     const ciphertextHex = await encryptRoomPayload(roomKey, aad, largeText);
     const decrypted = await decryptRoomPayload(roomKey, aad, ciphertextHex);
     expect(decrypted).toBe(largeText);

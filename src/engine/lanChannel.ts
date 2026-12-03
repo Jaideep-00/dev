@@ -2,6 +2,7 @@ import {
   MAX_FILE_BYTES,
   MAX_MEMBERS_PER_ROOM,
   MAX_TEXT_MESSAGE_BYTES,
+  MAX_UDP_PACKET_BYTES,
   type AuthorId,
   type Epoch,
   type HaveSummary,
@@ -18,7 +19,7 @@ import {
   subscribeNativeLanPackets,
 } from './tauriBridge';
 
-export const MAX_LAN_PACKET_BYTES = 256 * 1024;
+export const MAX_LAN_PACKET_BYTES = MAX_UDP_PACKET_BYTES;
 export const MAX_ID_LENGTH = 128;
 export const MAX_NAME_LENGTH = 128;
 export const MAX_REASON_LENGTH = 512;
@@ -261,6 +262,25 @@ export interface BrowserLanMeshOptions {
   onRejected?: (reason: string) => void;
 }
 
+export type LanSendResult =
+  | { ok: true; serializedBytes: number }
+  | {
+      ok: false;
+      reason: 'oversized' | 'malformed' | 'transport_error';
+      error: string;
+      serializedBytes?: number;
+    };
+
+export function getPacketSerializedByteLength(pkt: unknown): number | null {
+  try {
+    const serialized = JSON.stringify(pkt);
+    if (typeof serialized !== 'string') return null;
+    return new TextEncoder().encode(serialized).length;
+  } catch {
+    return null;
+  }
+}
+
 export class BrowserLanMesh {
   private channel: BroadcastChannel | null = null;
   private nativeUnlisten: (() => void) | null = null;
@@ -302,7 +322,11 @@ export class BrowserLanMesh {
         handleIncoming(parsed);
       }).then((unlisten) => {
         if (this.closed) {
-          unlisten?.();
+          try {
+            void Promise.resolve(unlisten?.()).catch(() => {});
+          } catch {
+            // ignore unmount/cleanup errors when WebView listener is already gone
+          }
         } else {
           this.nativeUnlisten = unlisten;
         }
@@ -310,12 +334,54 @@ export class BrowserLanMesh {
     }
   }
 
-  send(pkt: LanWirePacket): void {
-    if (!validateLanWirePacket(pkt)) return;
-    this.channel?.postMessage(pkt);
-    if (isTauriRuntime()) {
-      void broadcastNativeLanPacket(pkt);
+  send(pkt: LanWirePacket): Promise<LanSendResult> {
+    const serializedBytes = getPacketSerializedByteLength(pkt);
+    if (serializedBytes === null) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        error: 'Packet could not be serialized.',
+      });
     }
+    if (serializedBytes > MAX_LAN_PACKET_BYTES) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'oversized',
+        serializedBytes,
+        error: `Packet size (${serializedBytes.toLocaleString()} bytes) exceeds the ${MAX_LAN_PACKET_BYTES.toLocaleString()}-byte LAN/UDP limit.`,
+      });
+    }
+    if (!validateLanWirePacket(pkt)) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        serializedBytes,
+        error: 'Outgoing packet failed validation and was not transmitted.',
+      });
+    }
+    try {
+      this.channel?.postMessage(pkt);
+    } catch (err) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        serializedBytes,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (isTauriRuntime()) {
+      return broadcastNativeLanPacket(pkt).then((nativeRes) =>
+        nativeRes.ok
+          ? { ok: true, serializedBytes }
+          : {
+              ok: false,
+              reason: 'transport_error',
+              serializedBytes,
+              error: nativeRes.error,
+            },
+      );
+    }
+    return Promise.resolve({ ok: true, serializedBytes });
   }
 
   close(): void {
@@ -336,15 +402,8 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
   if (!isPlainObject(raw) || typeof raw.type !== 'string') return false;
   const pkt = raw as unknown as LanWirePacket;
 
-  try {
-    const serialized = JSON.stringify(pkt);
-    if (
-      typeof serialized !== 'string' ||
-      new TextEncoder().encode(serialized).length > MAX_LAN_PACKET_BYTES
-    ) {
-      return false;
-    }
-  } catch {
+  const serializedBytes = getPacketSerializedByteLength(pkt);
+  if (serializedBytes === null || serializedBytes > MAX_LAN_PACKET_BYTES) {
     return false;
   }
 

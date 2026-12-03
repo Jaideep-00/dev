@@ -1,16 +1,20 @@
 use devchat_core::safety::select_lan_interface;
+pub use devchat_core::types::MAX_UDP_PACKET_BYTES;
 use devchat_core::types::NetworkInterfaceCandidate;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub const DEVCHAT_LAN_UDP_PORT: u16 = 41739;
-pub const MAX_UDP_PACKET_BYTES: usize = 65_000;
 const INBOUND_UDP_RATE_WINDOW: Duration = Duration::from_secs(1);
 const MAX_INBOUND_UDP_PACKETS_PER_SEC: usize = 400;
+
+fn is_message_too_large_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(10040 | 90 | 40))
+}
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -96,10 +100,12 @@ pub fn selected_lan_interface() -> Option<NetworkInterfaceCandidate> {
     select_lan_interface(&all)
 }
 
+type OutboundPacket = (Vec<u8>, oneshot::Sender<Result<(), NetError>>);
+
 #[derive(Clone)]
 pub struct LanMeshHandle {
     pub local_addr: SocketAddr,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<OutboundPacket>,
 }
 
 impl LanMeshHandle {
@@ -117,18 +123,37 @@ impl LanMeshHandle {
         let local_addr = socket.local_addr()?;
         let socket = Arc::new(socket);
 
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+        let (tx, mut rx) = mpsc::channel::<OutboundPacket>(128);
 
         // Outbound LAN broadcaster task
         let send_sock = Arc::clone(&socket);
         tokio::spawn(async move {
             let broadcast_target = format!("255.255.255.255:{DEVCHAT_LAN_UDP_PORT}");
             let loopback_target = format!("127.0.0.1:{DEVCHAT_LAN_UDP_PORT}");
-            while let Some(payload) = rx.recv().await {
-                if payload.len() <= MAX_UDP_PACKET_BYTES {
-                    let _ = send_sock.send_to(&payload, &broadcast_target).await;
-                    let _ = send_sock.send_to(&payload, &loopback_target).await;
+            while let Some((payload, reply_tx)) = rx.recv().await {
+                if payload.len() > MAX_UDP_PACKET_BYTES {
+                    let _ = reply_tx.send(Err(NetError::PacketTooLarge(payload.len())));
+                    continue;
                 }
+                let bcast_res = send_sock.send_to(&payload, &broadcast_target).await;
+                let loop_ok = if bcast_res.as_ref().err().is_some_and(is_message_too_large_error) {
+                    false
+                } else {
+                    send_sock.send_to(&payload, &loopback_target).await.is_ok()
+                };
+                let outcome = match bcast_res {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        if is_message_too_large_error(&err) || !loop_ok {
+                            Err(NetError::Io(err))
+                        } else {
+                            // Broadcast failed while loopback succeeded; surface LAN send failure
+                            // so the caller does not mark peers as having received the packet.
+                            Err(NetError::Io(err))
+                        }
+                    }
+                };
+                let _ = reply_tx.send(outcome);
             }
         });
 
@@ -155,10 +180,12 @@ impl LanMeshHandle {
         if bytes.len() > MAX_UDP_PACKET_BYTES {
             return Err(NetError::PacketTooLarge(bytes.len()));
         }
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(bytes)
+            .send((bytes, reply_tx))
             .await
-            .map_err(|_| NetError::ChannelClosed)
+            .map_err(|_| NetError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| NetError::ChannelClosed)?
     }
 }
 
@@ -171,11 +198,28 @@ mod tests {
         assert_eq!(validate_inbound_udp_frame(b""), None);
         assert_eq!(validate_inbound_udp_frame(b"not-json"), None);
         assert_eq!(validate_inbound_udp_frame(b"[1,2,3]"), None);
+        let exact_max = format!("{{{}}}", "a".repeat(MAX_UDP_PACKET_BYTES - 2));
+        assert_eq!(exact_max.len(), MAX_UDP_PACKET_BYTES);
+        assert_eq!(validate_inbound_udp_frame(exact_max.as_bytes()), Some(exact_max));
         assert_eq!(validate_inbound_udp_frame(&[b'{'; MAX_UDP_PACKET_BYTES + 1]), None);
         assert_eq!(
             validate_inbound_udp_frame(br#"  {"type":"hello"}  "#),
             Some(r#"{"type":"hello"}"#.to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_outbound_udp_packet_without_silent_drop() {
+        let handle = LanMeshHandle::start(|_, _| {})
+            .await
+            .expect("UDP handle should bind in test");
+        let oversized = format!(r#"{{"type":"hello","pad":"{}"}}"#, "x".repeat(MAX_UDP_PACKET_BYTES));
+        assert!(oversized.len() > MAX_UDP_PACKET_BYTES);
+        let err = handle
+            .broadcast_json(oversized)
+            .await
+            .expect_err("oversized packet must error");
+        assert!(matches!(err, NetError::PacketTooLarge(len) if len > MAX_UDP_PACKET_BYTES));
     }
 
     #[test]

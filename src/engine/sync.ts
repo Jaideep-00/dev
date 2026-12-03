@@ -12,6 +12,11 @@ import {
   type WantRange,
 } from './types';
 
+export const MAX_OUT_OF_ORDER_PER_AUTHOR = 256;
+export const MAX_SEQUENCE_GAP = 10_000;
+export const MAX_SYNC_BATCH = 64;
+export const MAX_SYNC_WANT_RANGES = 32;
+
 export function createEmptyLogState(): AuthorLogStateData {
   return { highestContiguous: 0, outOfOrder: [] };
 }
@@ -22,16 +27,19 @@ export function highestSeen(log: AuthorLogStateData): Sequence {
 }
 
 export function logContains(log: AuthorLogStateData, seq: Sequence): boolean {
-  if (seq <= 0) return false;
+  if (!Number.isSafeInteger(seq) || seq <= 0) return false;
   return seq <= log.highestContiguous || log.outOfOrder.includes(seq);
 }
 
-/** Record a sequence number with contiguous advancement and out-of-order gap tracking. */
+/** Record a sequence number with contiguous advancement and bounded out-of-order gap tracking. */
 export function recordSequence(
   log: AuthorLogStateData,
   seq: Sequence,
 ): { recorded: boolean; next: AuthorLogStateData } {
-  if (seq <= 0 || logContains(log, seq)) {
+  if (!Number.isSafeInteger(seq) || seq <= 0 || logContains(log, seq)) {
+    return { recorded: false, next: log };
+  }
+  if (seq > log.highestContiguous + MAX_SEQUENCE_GAP) {
     return { recorded: false, next: log };
   }
 
@@ -45,6 +53,9 @@ export function recordSequence(
       highest += 1;
     }
   } else {
+    if (ooo.size >= MAX_OUT_OF_ORDER_PER_AUTHOR) {
+      return { recorded: false, next: log };
+    }
     ooo.add(seq);
   }
 
@@ -62,15 +73,25 @@ export function missingRangesUpTo(
   remoteHighest: Sequence,
   batchBudget: number,
 ): Array<[Sequence, Sequence]> {
-  if (remoteHighest <= log.highestContiguous || batchBudget <= 0) return [];
+  if (
+    !Number.isSafeInteger(remoteHighest) ||
+    remoteHighest <= log.highestContiguous ||
+    !Number.isSafeInteger(batchBudget) ||
+    batchBudget <= 0
+  ) {
+    return [];
+  }
 
   const ooo = new Set(log.outOfOrder);
   const ranges: Array<[Sequence, Sequence]> = [];
-  let remaining = batchBudget;
+  let remaining = Math.min(batchBudget, MAX_SYNC_BATCH);
   let cursor = log.highestContiguous + 1;
   let openStart: Sequence | null = null;
+  let iterations = 0;
+  const maxScan = remaining + ooo.size + 1;
 
-  while (cursor <= remoteHighest && remaining > 0) {
+  while (cursor <= remoteHighest && remaining > 0 && iterations < maxScan) {
+    iterations += 1;
     if (ooo.has(cursor)) {
       if (openStart !== null) {
         ranges.push([openStart, cursor - 1]);
@@ -95,12 +116,17 @@ export function computeWants(
   maxMessagesPerBatch: number = 32,
 ): WantRange[] {
   const wants: WantRange[] = [];
-  let budget = maxMessagesPerBatch;
+  let budget = Math.max(0, Math.min(maxMessagesPerBatch, MAX_SYNC_BATCH));
+  if (budget === 0 || !remoteHave || !remoteHave.authors || typeof remoteHave.authors !== 'object') {
+    return wants;
+  }
 
   for (const [authorId, remoteHighest] of Object.entries(remoteHave.authors)) {
-    if (budget <= 0) break;
+    if (budget <= 0 || wants.length >= MAX_SYNC_WANT_RANGES) break;
+    if (!Number.isSafeInteger(remoteHighest) || remoteHighest <= 0) continue;
     const state = localLogs[authorId] ?? createEmptyLogState();
     for (const [start, end] of missingRangesUpTo(state, remoteHighest, budget)) {
+      if (wants.length >= MAX_SYNC_WANT_RANGES) break;
       budget -= end - start + 1;
       wants.push({ authorId, start, end });
     }
@@ -126,26 +152,28 @@ export function filterMessagesForSync(
   room: RoomData,
   requesterId: AuthorId,
   wants: WantRange[],
-  maxTotal: number = 64,
+  maxTotal: number = MAX_SYNC_BATCH,
 ): Message[] {
   const requester = room.members[requesterId];
   if (!requester || requester.status !== 'active') return [];
-  if (maxTotal <= 0) return [];
+  const effectiveMax = Math.max(0, Math.min(maxTotal, MAX_SYNC_BATCH));
+  if (effectiveMax <= 0 || !Array.isArray(wants)) return [];
 
   const result: Message[] = [];
-  for (const w of wants) {
-    if (result.length >= maxTotal) break;
+  for (const w of wants.slice(0, MAX_SYNC_WANT_RANGES)) {
+    if (result.length >= effectiveMax) break;
     if (
       !w ||
       typeof w.authorId !== 'string' ||
       !Number.isSafeInteger(w.start) ||
       !Number.isSafeInteger(w.end) ||
       w.start <= 0 ||
-      w.end < w.start
+      w.end < w.start ||
+      w.end - w.start + 1 > MAX_SYNC_BATCH
     ) {
       continue;
     }
-    const cappedEnd = Math.min(w.end, w.start + (maxTotal - result.length) - 1);
+    const cappedEnd = Math.min(w.end, w.start + (effectiveMax - result.length) - 1);
     for (let seq = w.start; seq <= cappedEnd; seq += 1) {
       const msg = room.messages[`${w.authorId}:${seq}`];
       if (!msg) continue;
@@ -163,7 +191,7 @@ export function filterMessagesForSync(
         continue;
       }
       result.push(msg);
-      if (result.length >= maxTotal) break;
+      if (result.length >= effectiveMax) break;
     }
   }
   return result;
@@ -232,7 +260,8 @@ export function ingestMessage(
   });
 
   if (msg.roomId !== room.roomId) return drop('wrong_room');
-  if (msg.sequence <= 0) return drop('invalid_sequence');
+  if (!Number.isSafeInteger(msg.sequence) || msg.sequence <= 0) return drop('invalid_sequence');
+  if (msg.id !== `${msg.authorId}:${msg.sequence}`) return drop('invalid_sequence');
   if (new TextEncoder().encode(msg.body).length > MAX_TEXT_MESSAGE_BYTES) {
     return drop('oversized_body');
   }
@@ -254,6 +283,16 @@ export function ingestMessage(
   }
 
   const prevLog = room.logs[msg.authorId] ?? createEmptyLogState();
+  if (logContains(prevLog, msg.sequence)) return drop('duplicate');
+  if (msg.sequence > prevLog.highestContiguous + MAX_SEQUENCE_GAP) {
+    return drop('invalid_sequence');
+  }
+  if (
+    msg.sequence !== prevLog.highestContiguous + 1 &&
+    prevLog.outOfOrder.length >= MAX_OUT_OF_ORDER_PER_AUTHOR
+  ) {
+    return drop('invalid_sequence');
+  }
   const { recorded, next: nextLog } = recordSequence(prevLog, msg.sequence);
   if (!recorded) return drop('duplicate');
 

@@ -64,6 +64,7 @@ import {
   type JoinRequestPacket,
 } from './engine/keyExchangePackets';
 import { executeMemberRemoval } from './engine/memberRemoval';
+import { NetworkPacketGuard } from './engine/packetSecurity';
 import { nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
 import {
   createInitialWorkspace,
@@ -94,6 +95,7 @@ import {
   getOrderedMessages,
   highestSeen,
   ingestMessage,
+  logContains,
   recordDrop,
   recordSequence,
 } from './engine/sync';
@@ -423,6 +425,7 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
 
+    const guard = new NetworkPacketGuard();
     const mesh = new BrowserLanMesh((pkt: LanWirePacket) => {
       const { identity: me, rooms: currentRooms, activeRoomId: currentActive, screen: currentScreen } =
         stateRef.current;
@@ -477,6 +480,11 @@ export default function App() {
               }),
             );
           }
+          return;
+        }
+        const existingLog = room.logs[pkt.message.authorId];
+        if (existingLog && logContains(existingLog, pkt.message.sequence)) {
+          setDiagnostics((d) => recordDrop(d, 'duplicate'));
           return;
         }
         const epochKey = room.keys[pkt.message.epoch];
@@ -606,6 +614,11 @@ export default function App() {
             if (now - ts > 5 * 60_000) seen.delete(key);
           }
           if (seen.has(seenKey)) return;
+          while (seen.size >= 2000) {
+            const oldestKey = seen.keys().next().value;
+            if (!oldestKey) break;
+            seen.delete(oldestKey);
+          }
           seen.set(seenKey, now);
 
           const match = await matchJoinRequest({
@@ -778,6 +791,7 @@ export default function App() {
       if (pkt.type === 'member_joined') {
         const room = currentRooms[pkt.roomId];
         if (!room || room.ownerId !== pkt.senderId) return;
+        if (room.members[pkt.member.id]) return;
         void (async () => {
           try {
             const member = await verifyMemberJoined({ room, packet: pkt });
@@ -927,6 +941,17 @@ export default function App() {
         });
         return;
       }
+    }, {
+      guard,
+      onRejected: (reason) => {
+        if (reason === 'oversized') {
+          setDiagnostics((d) => recordDrop(d, 'oversized_body'));
+        } else if (reason === 'replay') {
+          setDiagnostics((d) => recordDrop(d, 'duplicate'));
+        } else {
+          setDiagnostics((d) => recordDrop(d, 'invalid_sequence'));
+        }
+      },
     });
 
     meshRef.current = mesh;

@@ -1,11 +1,35 @@
-import type { AuthorId, Epoch, HaveSummary, Member, Message, RoomId, WantRange } from './types';
-import { isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
+import {
+  MAX_FILE_BYTES,
+  MAX_MEMBERS_PER_ROOM,
+  MAX_TEXT_MESSAGE_BYTES,
+  type AuthorId,
+  type Epoch,
+  type HaveSummary,
+  type Member,
+  type Message,
+  type RoomId,
+  type WantRange,
+} from './types';
+import { isHexString, isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
 import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } from './keyExchange';
 import {
   broadcastNativeLanPacket,
   isTauriRuntime,
   subscribeNativeLanPackets,
 } from './tauriBridge';
+
+export const MAX_LAN_PACKET_BYTES = 256 * 1024;
+export const MAX_ID_LENGTH = 128;
+export const MAX_NAME_LENGTH = 128;
+export const MAX_REASON_LENGTH = 512;
+export const MAX_URL_LENGTH = 512;
+export const MAX_HELLO_ROOMS = 64;
+export const MAX_HAVE_AUTHORS = MAX_MEMBERS_PER_ROOM * 2;
+export const MAX_WANT_RANGES = 32;
+export const MAX_SYNC_RANGE_SPAN = 64;
+export const MAX_SEQUENCE_NUMBER = 1_000_000_000;
+export const MAX_CIPHERTEXT_HEX_CHARS = (MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2;
+export const MAX_SIGNATURE_HEX_CHARS = 256;
 
 /**
  * Minimal room metadata that is safe to include in a `join_accept` packet.
@@ -43,27 +67,80 @@ export interface LanWireMessage {
   // No body field - plaintext never transmitted over LAN
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBoundedNonEmptyString(value: unknown, maxLen: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLen;
+}
+
+function isValidMessageKind(kind: unknown): kind is Message['kind'] {
+  if (!isPlainObject(kind) || typeof kind.type !== 'string') return false;
+  switch (kind.type) {
+    case 'text':
+      return true;
+    case 'code':
+      return isBoundedNonEmptyString(kind.language, 64);
+    case 'system_join':
+      return isBoundedNonEmptyString(kind.memberName, MAX_NAME_LENGTH);
+    case 'system_removal':
+      return (
+        isBoundedNonEmptyString(kind.removedName, MAX_NAME_LENGTH) &&
+        Number.isSafeInteger(kind.newEpoch) &&
+        (kind.newEpoch as number) > 0
+      );
+    case 'system_code_reset':
+      return Number.isSafeInteger(kind.epoch) && (kind.epoch as number) > 0;
+    case 'file_offer':
+      return (
+        isBoundedNonEmptyString(kind.hash, 128) &&
+        isBoundedNonEmptyString(kind.name, 260) &&
+        isBoundedNonEmptyString(kind.rawName, 260) &&
+        typeof kind.size === 'number' &&
+        Number.isSafeInteger(kind.size) &&
+        kind.size >= 0 &&
+        kind.size <= MAX_FILE_BYTES &&
+        (kind.state === 'offered' || kind.state === 'fetching' || kind.state === 'stored') &&
+        (kind.blobUrl === undefined || isBoundedNonEmptyString(kind.blobUrl, MAX_URL_LENGTH))
+      );
+    default:
+      return false;
+  }
+}
+
 export function isValidLanWireMessage(obj: unknown): obj is LanWireMessage {
-  if (!obj || typeof obj !== 'object') return false;
-  const m = obj as Record<string, unknown>;
-  return (
-    typeof m.id === 'string' &&
-    typeof m.roomId === 'string' &&
-    typeof m.epoch === 'number' &&
-    typeof m.authorId === 'string' &&
-    typeof m.authorName === 'string' &&
-    typeof m.sequence === 'number' &&
-    m.hlc !== undefined &&
-    typeof m.hlc === 'object' &&
-    m.hlc !== null &&
-    typeof (m.hlc as Record<string, unknown>).physicalMs === 'number' &&
-    typeof (m.hlc as Record<string, unknown>).logical === 'number' &&
-    typeof m.ciphertextHex === 'string' &&
-    typeof m.signatureHex === 'string' &&
-    m.kind !== undefined &&
-    typeof m.kind === 'object' &&
-    m.kind !== null
-  );
+  if (!isPlainObject(obj)) return false;
+  if ('body' in obj) return false;
+  const m = obj;
+  if (
+    !isBoundedNonEmptyString(m.roomId, MAX_ID_LENGTH) ||
+    !Number.isSafeInteger(m.epoch) ||
+    (m.epoch as number) <= 0 ||
+    !isBoundedNonEmptyString(m.authorId, MAX_ID_LENGTH) ||
+    !isBoundedNonEmptyString(m.authorName, MAX_NAME_LENGTH) ||
+    !Number.isSafeInteger(m.sequence) ||
+    (m.sequence as number) <= 0 ||
+    (m.sequence as number) > MAX_SEQUENCE_NUMBER ||
+    m.id !== `${m.authorId}:${m.sequence}` ||
+    !isPlainObject(m.hlc) ||
+    typeof m.hlc.physicalMs !== 'number' ||
+    !Number.isFinite(m.hlc.physicalMs) ||
+    m.hlc.physicalMs < 0 ||
+    !Number.isSafeInteger(m.hlc.logical) ||
+    (m.hlc.logical as number) < 0 ||
+    !isValidMessageKind(m.kind) ||
+    typeof m.ciphertextHex !== 'string' ||
+    m.ciphertextHex.length === 0 ||
+    m.ciphertextHex.length > MAX_CIPHERTEXT_HEX_CHARS ||
+    !isHexString(m.ciphertextHex) ||
+    typeof m.signatureHex !== 'string' ||
+    m.signatureHex.length === 0 ||
+    m.signatureHex.length > MAX_SIGNATURE_HEX_CHARS
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export type LanWirePacket =
@@ -173,33 +250,56 @@ export type LanWirePacket =
 
 const CHANNEL_NAME = 'devchat-lan-v1';
 
+export interface BrowserLanPacketGuard {
+  evaluate(
+    raw: unknown,
+  ): { accepted: true; packet: LanWirePacket } | { accepted: false; reason: string };
+}
+
+export interface BrowserLanMeshOptions {
+  guard?: BrowserLanPacketGuard;
+  onRejected?: (reason: string) => void;
+}
+
 export class BrowserLanMesh {
   private channel: BroadcastChannel | null = null;
   private nativeUnlisten: (() => void) | null = null;
   private closed = false;
+  private guard: BrowserLanPacketGuard | undefined;
+  private onRejected: ((reason: string) => void) | undefined;
 
-  constructor(private onPacket: (pkt: LanWirePacket) => void) {
+  constructor(private onPacket: (pkt: LanWirePacket) => void, options?: BrowserLanMeshOptions) {
+    this.guard = options?.guard;
+    this.onRejected = options?.onRejected;
+
+    const handleIncoming = (raw: unknown) => {
+      if (this.guard) {
+        const verdict = this.guard.evaluate(raw);
+        if (verdict.accepted) {
+          this.onPacket(verdict.packet);
+        } else {
+          this.onRejected?.(verdict.reason);
+        }
+        return;
+      }
+      if (validateLanWirePacket(raw)) {
+        this.onPacket(raw);
+      } else {
+        this.onRejected?.('malformed');
+      }
+    };
+
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(CHANNEL_NAME);
       this.channel.onmessage = (event) => {
-        if (event.data && typeof event.data === 'object' && 'type' in event.data) {
-          const pkt = event.data as LanWirePacket;
-          if (validateLanWirePacket(pkt)) {
-            this.onPacket(pkt);
-          }
-        }
+        handleIncoming(event.data);
       };
     }
 
     if (isTauriRuntime()) {
       void subscribeNativeLanPackets((parsed) => {
         if (this.closed) return;
-        if (parsed && typeof parsed === 'object' && 'type' in parsed) {
-          const pkt = parsed as LanWirePacket;
-          if (validateLanWirePacket(pkt)) {
-            this.onPacket(pkt);
-          }
-        }
+        handleIncoming(parsed);
       }).then((unlisten) => {
         if (this.closed) {
           unlisten?.();
@@ -211,6 +311,7 @@ export class BrowserLanMesh {
   }
 
   send(pkt: LanWirePacket): void {
+    if (!validateLanWirePacket(pkt)) return;
     this.channel?.postMessage(pkt);
     if (isTauriRuntime()) {
       void broadcastNativeLanPacket(pkt);
@@ -227,42 +328,52 @@ export class BrowserLanMesh {
 }
 
 /**
- * Validates a LAN wire packet structure to prevent malformed packets from being processed.
- * This is a structural validation - cryptographic validation happens in the receive path.
+ * Validates a LAN wire packet structure and enforces size/range bounds to
+ * prevent malformed, oversized, or resource-exhausting packets from being processed.
+ * Cryptographic verification happens in the receive path.
  */
-export function validateLanWirePacket(pkt: LanWirePacket): boolean {
-  if (!pkt || typeof pkt !== 'object' || !('type' in pkt)) return false;
-  
+export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
+  if (!isPlainObject(raw) || typeof raw.type !== 'string') return false;
+  const pkt = raw as unknown as LanWirePacket;
+
+  try {
+    const serialized = JSON.stringify(pkt);
+    if (
+      typeof serialized !== 'string' ||
+      new TextEncoder().encode(serialized).length > MAX_LAN_PACKET_BYTES
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
   switch (pkt.type) {
     case 'hello':
       return (
-        typeof pkt.senderId === 'string' &&
-        typeof pkt.displayName === 'string' &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.displayName, MAX_NAME_LENGTH) &&
         Array.isArray(pkt.roomIds) &&
-        pkt.roomIds.every((r) => typeof r === 'string') &&
+        pkt.roomIds.length <= MAX_HELLO_ROOMS &&
+        pkt.roomIds.every((r) => isBoundedNonEmptyString(r, MAX_ID_LENGTH)) &&
         isValidEcP256PublicJwk(pkt.publicKeyJwk)
       );
     case 'join_request':
       return (
-        typeof pkt.senderId === 'string' &&
-        pkt.senderId.length > 0 &&
-        typeof pkt.displayName === 'string' &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.displayName, MAX_NAME_LENGTH) &&
         isValidEcP256PublicJwk(pkt.publicKeyJwk) &&
-        typeof pkt.requestId === 'string' &&
-        pkt.requestId.length > 0 &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
         Number.isSafeInteger(pkt.timestampMs) &&
         pkt.timestampMs > 0 &&
         isValidHmacProofHex(pkt.proofHex)
       );
     case 'join_accept':
       return (
-        typeof pkt.senderId === 'string' &&
-        pkt.senderId.length > 0 &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
         isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
-        typeof pkt.targetId === 'string' &&
-        pkt.targetId.length > 0 &&
-        typeof pkt.requestId === 'string' &&
-        pkt.requestId.length > 0 &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
         isValidRoomJoinMetadata(pkt.roomMeta) &&
         Number.isSafeInteger(pkt.keyEpoch) &&
         pkt.keyEpoch > 0 &&
@@ -273,64 +384,82 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
       );
     case 'join_reject':
       return (
-        typeof pkt.senderId === 'string' &&
-        pkt.senderId.length > 0 &&
-        typeof pkt.targetId === 'string' &&
-        pkt.targetId.length > 0 &&
-        typeof pkt.requestId === 'string' &&
-        pkt.requestId.length > 0 &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
         typeof pkt.reason === 'string' &&
+        pkt.reason.length > 0 &&
+        pkt.reason.length <= MAX_REASON_LENGTH &&
         Number.isSafeInteger(pkt.attemptsRemaining) &&
         pkt.attemptsRemaining >= 0 &&
+        pkt.attemptsRemaining <= 100 &&
         isValidHmacProofHex(pkt.codeProofHex)
       );
     case 'have': {
-      if (typeof pkt.senderId !== 'string' || typeof pkt.summary !== 'object' || pkt.summary === null) {
+      if (!isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) || !isPlainObject(pkt.summary)) {
         return false;
       }
-      const summary = pkt.summary as unknown as Record<string, unknown>;
-      return (
-        typeof summary.roomId === 'string' &&
-        typeof summary.authors === 'object' &&
-        summary.authors !== null &&
-        (summary.currentEpoch === undefined ||
-          (Number.isSafeInteger(summary.currentEpoch) && (summary.currentEpoch as number) > 0))
+      const summary = pkt.summary;
+      if (
+        !isBoundedNonEmptyString(summary.roomId, MAX_ID_LENGTH) ||
+        !isPlainObject(summary.authors)
+      ) {
+        return false;
+      }
+      if (
+        summary.currentEpoch !== undefined &&
+        (!Number.isSafeInteger(summary.currentEpoch) || (summary.currentEpoch as number) <= 0)
+      ) {
+        return false;
+      }
+      const entries = Object.entries(summary.authors);
+      if (entries.length > MAX_HAVE_AUTHORS) return false;
+      return entries.every(
+        ([authorId, seq]) =>
+          isBoundedNonEmptyString(authorId, MAX_ID_LENGTH) &&
+          Number.isSafeInteger(seq) &&
+          (seq as number) >= 0 &&
+          (seq as number) <= MAX_SEQUENCE_NUMBER,
       );
     }
     case 'want':
       return (
-        typeof pkt.senderId === 'string' &&
-        typeof pkt.targetId === 'string' &&
-        typeof pkt.roomId === 'string' &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
         Array.isArray(pkt.wants) &&
-        pkt.wants.every(
-          (w) =>
-            typeof w === 'object' &&
-            w !== null &&
-            typeof (w as unknown as Record<string, unknown>).authorId === 'string' &&
-            typeof (w as unknown as Record<string, unknown>).start === 'number' &&
-            typeof (w as unknown as Record<string, unknown>).end === 'number'
-        )
+        pkt.wants.length > 0 &&
+        pkt.wants.length <= MAX_WANT_RANGES &&
+        pkt.wants.every((w) => {
+          if (!isPlainObject(w)) return false;
+          const start = w.start;
+          const end = w.end;
+          return (
+            isBoundedNonEmptyString(w.authorId, MAX_ID_LENGTH) &&
+            Number.isSafeInteger(start) &&
+            (start as number) > 0 &&
+            Number.isSafeInteger(end) &&
+            (end as number) >= (start as number) &&
+            (end as number) <= MAX_SEQUENCE_NUMBER &&
+            (end as number) - (start as number) + 1 <= MAX_SYNC_RANGE_SPAN
+          );
+        })
       );
     case 'data':
       return (
-        typeof pkt.senderId === 'string' &&
-        typeof pkt.roomId === 'string' &&
-        isValidLanWireMessage(pkt.message)
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isValidLanWireMessage(pkt.message) &&
+        pkt.message.roomId === pkt.roomId
       );
     case 'key_rotate': {
       if (
-        typeof pkt.senderId !== 'string' ||
-        pkt.senderId.length === 0 ||
-        typeof pkt.roomId !== 'string' ||
-        pkt.roomId.length === 0 ||
-        typeof pkt.removedMemberId !== 'string' ||
-        pkt.removedMemberId.length === 0 ||
+        !isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) ||
+        !isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) ||
+        !isBoundedNonEmptyString(pkt.removedMemberId, MAX_ID_LENGTH) ||
         !Number.isSafeInteger(pkt.newEpoch) ||
         pkt.newEpoch <= 0 ||
-        !pkt.wrappedKeys ||
-        typeof pkt.wrappedKeys !== 'object' ||
-        Array.isArray(pkt.wrappedKeys) ||
+        !isPlainObject(pkt.wrappedKeys) ||
         !isValidEcdsaSignatureHex(pkt.signatureHex)
       ) {
         return false;
@@ -338,9 +467,10 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
       const recipients = Object.entries(pkt.wrappedKeys);
       return (
         recipients.length > 0 &&
+        recipients.length <= MAX_MEMBERS_PER_ROOM &&
         recipients.every(
           ([recipientId, wrapped]) =>
-            recipientId.length > 0 &&
+            isBoundedNonEmptyString(recipientId, MAX_ID_LENGTH) &&
             recipientId !== pkt.removedMemberId &&
             validateWrappedSecret(wrapped),
         )
@@ -348,33 +478,25 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
     }
     case 'key_rotate_ack':
       return (
-        typeof pkt.senderId === 'string' &&
-        pkt.senderId.length > 0 &&
-        typeof pkt.targetId === 'string' &&
-        pkt.targetId.length > 0 &&
-        typeof pkt.roomId === 'string' &&
-        pkt.roomId.length > 0 &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
         Number.isSafeInteger(pkt.epoch) &&
         pkt.epoch > 0 &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'member_joined':
       return (
-        typeof pkt.senderId === 'string' &&
-        pkt.senderId.length > 0 &&
-        typeof pkt.roomId === 'string' &&
-        pkt.roomId.length > 0 &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
         isValidMember(pkt.member) &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'sync_request':
       return (
-        typeof pkt.senderId === 'string' &&
-        pkt.senderId.length > 0 &&
-        typeof pkt.targetId === 'string' &&
-        pkt.targetId.length > 0 &&
-        typeof pkt.roomId === 'string' &&
-        pkt.roomId.length > 0 &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
         (pkt.currentEpoch === undefined ||
           (Number.isSafeInteger(pkt.currentEpoch) && pkt.currentEpoch > 0))
       );
@@ -384,12 +506,11 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
 }
 
 function isValidMember(value: unknown): value is Member {
-  if (!value || typeof value !== 'object') return false;
-  const member = value as Record<string, unknown>;
+  if (!isPlainObject(value)) return false;
+  const member = value;
   return (
-    typeof member.id === 'string' &&
-    member.id.length > 0 &&
-    typeof member.displayName === 'string' &&
+    isBoundedNonEmptyString(member.id, MAX_ID_LENGTH) &&
+    isBoundedNonEmptyString(member.displayName, MAX_NAME_LENGTH) &&
     (member.role === 'owner' || member.role === 'member') &&
     (member.status === 'active' || member.status === 'removed') &&
     Number.isSafeInteger(member.joinedEpoch) &&
@@ -399,34 +520,35 @@ function isValidMember(value: unknown): value is Member {
     (member.presence === 'connected' ||
       member.presence === 'nearby' ||
       member.presence === 'offline') &&
-    (member.lanIp === undefined || typeof member.lanIp === 'string') &&
+    (member.lanIp === undefined ||
+      (typeof member.lanIp === 'string' && member.lanIp.length <= 128)) &&
     (member.publicKeyJwk === undefined || isValidEcP256PublicJwk(member.publicKeyJwk))
   );
 }
 
 function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
-  if (!value || typeof value !== 'object') return false;
-  const meta = value as Record<string, unknown>;
+  if (!isPlainObject(value)) return false;
+  const meta = value;
   if (
-    typeof meta.roomId !== 'string' ||
-    meta.roomId.length === 0 ||
-    typeof meta.name !== 'string' ||
-    typeof meta.ownerId !== 'string' ||
-    meta.ownerId.length === 0 ||
+    !isBoundedNonEmptyString(meta.roomId, MAX_ID_LENGTH) ||
+    !isBoundedNonEmptyString(meta.name, MAX_NAME_LENGTH) ||
+    !isBoundedNonEmptyString(meta.ownerId, MAX_ID_LENGTH) ||
     !Number.isSafeInteger(meta.currentEpoch) ||
     (meta.currentEpoch as number) <= 0 ||
     typeof meta.createdAtMs !== 'number' ||
     !Number.isFinite(meta.createdAtMs) ||
-    (meta.githubRepoUrl !== undefined && typeof meta.githubRepoUrl !== 'string')
+    meta.createdAtMs < 0 ||
+    (meta.githubRepoUrl !== undefined &&
+      (typeof meta.githubRepoUrl !== 'string' || meta.githubRepoUrl.length > MAX_URL_LENGTH))
   ) {
     return false;
   }
-  if (!meta.members || typeof meta.members !== 'object' || Array.isArray(meta.members)) {
+  if (!isPlainObject(meta.members)) {
     return false;
   }
-  const members = meta.members as Record<string, unknown>;
+  const members = meta.members;
   const entries = Object.entries(members);
-  if (entries.length === 0) return false;
+  if (entries.length === 0 || entries.length > MAX_MEMBERS_PER_ROOM) return false;
   for (const [id, member] of entries) {
     if (!isValidMember(member) || member.id !== id) return false;
   }

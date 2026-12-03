@@ -81,6 +81,35 @@ export async function indexNativeMessageFts(
   }
 }
 
+export interface NativeFtsSearchHit {
+  messageId: string;
+  roomId: string;
+  authorName: string;
+  body: string;
+}
+
+export async function searchNativeRoomFts(
+  roomId: string,
+  query: string,
+  limit: number = 50,
+): Promise<NativeFtsSearchHit[] | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<NativeFtsSearchHit[]>('search_room_fts', { roomId, query, limit });
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteNativeRoomFts(roomId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('delete_room_fts', { roomId });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
 export async function broadcastNativeLanPacket(packet: unknown): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

@@ -139,6 +139,17 @@ fn search_room_fts(
 }
 
 #[tauri::command]
+fn delete_room_fts(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    store
+        .delete_room_messages(&room_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn broadcast_lan_packet(
     state: State<'_, AppState>,
     packet_json: String,
@@ -226,6 +237,7 @@ pub fn run() {
             clear_workspace,
             index_message_fts,
             search_room_fts,
+            delete_room_fts,
             broadcast_lan_packet,
             sanitize_filename,
             generate_join_code,

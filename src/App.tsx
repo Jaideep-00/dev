@@ -72,11 +72,16 @@ import {
 } from './engine/seed';
 import {
   clearNativeWorkspace,
+  deleteNativeRoomFts,
   indexNativeMessageFts,
   isTauriRuntime,
   loadNativeWorkspace,
   saveNativeWorkspace,
 } from './engine/tauriBridge';
+import {
+  loadProtectedWorkspace,
+  saveProtectedWorkspace,
+} from './engine/localStorageCrypto';
 import {
   buildHaveSummary,
   computeWants,
@@ -255,6 +260,8 @@ export default function App() {
   const rotationRetryCountRef = useRef<Map<string, number>>(new Map());
   // Per-room lock preventing concurrent member removals / key rotations.
   const removingRoomsRef = useRef<Set<RoomId>>(new Set());
+  // Serializes async workspace encryption & persistence writes to prevent stale overwrites.
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
@@ -284,14 +291,18 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Load persisted workspace (Rust SQLite + Windows DPAPI in Tauri, or localStorage in browser)
+  // Load persisted workspace (Rust SQLite + Windows DPAPI in Tauri, or AES-GCM sealed storage in browser)
   useEffect(() => {
     let cancelled = false;
     async function boot() {
       try {
-        const raw = isTauriRuntime()
-          ? (await loadNativeWorkspace()) ?? localStorage.getItem(STORAGE_KEY)
-          : localStorage.getItem(STORAGE_KEY);
+        const raw = await loadProtectedWorkspace({
+          isTauri: isTauriRuntime(),
+          storageKey: STORAGE_KEY,
+          storage: localStorage,
+          loadNative: loadNativeWorkspace,
+          saveNative: saveNativeWorkspace,
+        });
         if (raw) {
           const parsed = JSON.parse(raw) as PersistedWorkspace;
           if (parsed.identity && parsed.rooms) {
@@ -307,7 +318,7 @@ export default function App() {
           }
         }
       } catch {
-        // fall through to clean seed
+        // fall through to clean seed without deleting existing storage
       }
 
       // First launch: wait for the user to choose a display name.
@@ -326,7 +337,7 @@ export default function App() {
     };
   }, []);
 
-  // Persist workspace to Rust SQLite + DPAPI (Tauri) and localStorage
+  // Persist workspace to Rust SQLite + DPAPI (Tauri) or sealed browser storage (never duplicate plaintext in localStorage)
   useEffect(() => {
     if (!ready || !identity) return;
     try {
@@ -338,12 +349,24 @@ export default function App() {
         diagnostics,
       };
       const serialized = JSON.stringify(payload);
-      if (isTauriRuntime()) {
-        void saveNativeWorkspace(serialized);
-      }
-      localStorage.setItem(STORAGE_KEY, serialized);
+      persistQueueRef.current = persistQueueRef.current
+        .then(async () => {
+          const res = await saveProtectedWorkspace(serialized, {
+            isTauri: isTauriRuntime(),
+            storageKey: STORAGE_KEY,
+            storage: localStorage,
+            loadNative: loadNativeWorkspace,
+            saveNative: saveNativeWorkspace,
+          });
+          if (!res.ok && res.error) {
+            setComposerNotice(res.error);
+          }
+        })
+        .catch(() => {
+          // keep queue alive across transient errors
+        });
     } catch {
-      // ignore storage quota issues
+      // ignore serialization errors
     }
   }, [ready, theme, identity, rooms, activeRoomId, diagnostics]);
 
@@ -453,6 +476,14 @@ export default function App() {
                 queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
               }
               return prev;
+            }
+            if (isTauriRuntime()) {
+              void indexNativeMessageFts(
+                messageForIngest.id,
+                messageForIngest.roomId,
+                messageForIngest.authorName,
+                messageForIngest.body,
+              );
             }
             return { ...prev, [pkt.roomId]: res.room };
           });
@@ -1663,7 +1694,19 @@ export default function App() {
     );
   }
 
-  function handleLeaveRoom(roomId: RoomId, _eraseHistory: boolean) {
+  function handleLeaveRoom(roomId: RoomId, eraseHistory: boolean) {
+    if (eraseHistory) {
+      if (isTauriRuntime()) {
+        void deleteNativeRoomFts(roomId);
+      }
+      setPinnedMessageIds((prev) => {
+        if (!(roomId in prev)) return prev;
+        const next = { ...prev };
+        delete next[roomId];
+        return next;
+      });
+      setPinnedTasks((prev) => prev.filter((task) => task.roomId !== roomId));
+    }
     setRooms((prev) => {
       const next = { ...prev };
       delete next[roomId];
@@ -1870,6 +1913,7 @@ export default function App() {
   }
 
   async function handleResetWorkspace() {
+    await persistQueueRef.current;
     localStorage.removeItem(STORAGE_KEY);
     if (isTauriRuntime()) {
       await clearNativeWorkspace();

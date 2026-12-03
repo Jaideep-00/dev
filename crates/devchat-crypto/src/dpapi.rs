@@ -108,3 +108,23 @@ pub fn protect_secret(plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
 pub fn unprotect_secret(ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     Ok(ciphertext.to_vec())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_roundtrip_and_tamper_rejection() {
+        let secret = br#"{"privateKeyJwk":"super-secret-ecdsa-key"}"#;
+        let protected = protect_secret(secret).unwrap();
+        if is_dpapi_active() {
+            assert_ne!(protected.as_slice(), secret);
+            let mut tampered = protected.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xff;
+            assert!(unprotect_secret(&tampered).is_err());
+        }
+        let recovered = unprotect_secret(&protected).unwrap();
+        assert_eq!(recovered, secret);
+    }
+}

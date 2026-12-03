@@ -11,6 +11,17 @@ pub const MAX_INDEX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_FTS_QUERY_BYTES: usize = 256;
 pub const MAX_FTS_SEARCH_LIMIT: usize = 200;
 
+/// Escapes user search input into safe FTS5 quoted literal terms so punctuation,
+/// hyphens, colons, quotes, or Unicode terms cannot trigger FTS5 syntax errors.
+fn format_safe_fts_query(trimmed: &str) -> String {
+    let terms: Vec<String> = trimmed
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    terms.join(" ")
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -333,6 +344,10 @@ impl LocalStore {
             return Err(StoreError::InvalidInput("search query too long"));
         }
         let capped_limit = limit.clamp(1, MAX_FTS_SEARCH_LIMIT);
+        let safe_query = format_safe_fts_query(trimmed);
+        if safe_query.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut stmt = self.fts_conn.prepare(
             r#"
@@ -343,7 +358,7 @@ impl LocalStore {
             "#,
         )?;
 
-        let rows = stmt.query_map(params![room_id, trimmed, capped_limit as i64], |row| {
+        let rows = stmt.query_map(params![room_id, safe_query, capped_limit as i64], |row| {
             Ok(FtsSearchHit {
                 message_id: row.get(0)?,
                 room_id: row.get(1)?,
@@ -559,5 +574,79 @@ mod tests {
             .search_room_fts("room-cap", "searchterm", usize::MAX)
             .unwrap();
         assert_eq!(hits.len(), MAX_FTS_SEARCH_LIMIT);
+    }
+
+    #[test]
+    fn preserves_existing_workspace_when_oversized_save_is_rejected() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let original = r#"{"version":2,"rooms":{"r1":"preserved"}}"#;
+        store.save_workspace_json(original, 1_000).unwrap();
+
+        // Large legitimate workspace up to exact MAX_WORKSPACE_JSON_BYTES succeeds
+        let prefix = r#"{"version":2,"pad":""#;
+        let suffix = r#""}"#;
+        let large_pad = "a".repeat(MAX_WORKSPACE_JSON_BYTES - prefix.len() - suffix.len());
+        let exact_max = format!("{prefix}{large_pad}{suffix}");
+        assert_eq!(exact_max.len(), MAX_WORKSPACE_JSON_BYTES);
+        store.save_workspace_json(&exact_max, 2_000).unwrap();
+        assert_eq!(store.load_workspace_json().unwrap().as_deref(), Some(exact_max.as_str()));
+
+        // Restore small baseline then attempt > MAX_WORKSPACE_JSON_BYTES save
+        store.save_workspace_json(original, 3_000).unwrap();
+        let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_WORKSPACE_JSON_BYTES));
+        assert!(oversized.len() > MAX_WORKSPACE_JSON_BYTES);
+        assert!(matches!(
+            store.save_workspace_json(&oversized, 4_000),
+            Err(StoreError::InvalidInput(_))
+        ));
+        // Previously saved workspace remains intact and readable
+        assert_eq!(store.load_workspace_json().unwrap().as_deref(), Some(original));
+    }
+
+    #[test]
+    fn fts5_handles_unicode_special_chars_isolation_and_deletion_safely() {
+        let store = LocalStore::open_in_memory().unwrap();
+
+        // Room A has Unicode, hyphenated filenames, code syntax, and a max-length valid message body
+        store
+            .index_message("a:1", "room-a", "Jürgen", "Café résumé naïve — 日本語 🚀 dev-chat.rs")
+            .unwrap();
+        let long_body = format!("{} needle-token-end", "b".repeat(28 * 1024 - 32));
+        store
+            .index_message("a:2", "room-a", "Jürgen", &long_body)
+            .unwrap();
+
+        // Room B has a distinct message with the same keyword to verify room isolation
+        store
+            .index_message("b:1", "room-b", "Alice", "Café discussion in room-b")
+            .unwrap();
+
+        // Unicode, punctuation, and unmatched quotes must succeed without FTS5 syntax errors
+        assert_eq!(store.search_room_fts("room-a", "Café", 10).unwrap().len(), 1);
+        assert_eq!(store.search_room_fts("room-a", "日本語", 10).unwrap().len(), 1);
+        assert_eq!(store.search_room_fts("room-a", "dev-chat.rs", 10).unwrap().len(), 1);
+        assert_eq!(store.search_room_fts("room-a", "needle-token-end", 10).unwrap().len(), 1);
+        assert!(store.search_room_fts("room-a", "\"unclosed", 10).unwrap().is_empty());
+
+        // Empty query returns empty safely
+        assert!(store.search_room_fts("room-a", "   ", 10).unwrap().is_empty());
+
+        // Maximum allowed query length passes cleanly; 1 byte over fails cleanly without hurting index
+        let max_q = "a".repeat(MAX_FTS_QUERY_BYTES);
+        assert!(store.search_room_fts("room-a", &max_q, 10).is_ok());
+        assert!(matches!(
+            store.search_room_fts("room-a", &"a".repeat(MAX_FTS_QUERY_BYTES + 1), 10),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Room isolation
+        let room_b_hits = store.search_room_fts("room-b", "Café", 10).unwrap();
+        assert_eq!(room_b_hits.len(), 1);
+        assert_eq!(room_b_hits[0].message_id, "b:1");
+
+        // Deleting room-a removes room-a hits while preserving room-b
+        store.delete_room_messages("room-a").unwrap();
+        assert!(store.search_room_fts("room-a", "Café", 10).unwrap().is_empty());
+        assert_eq!(store.search_room_fts("room-b", "Café", 10).unwrap().len(), 1);
     }
 }

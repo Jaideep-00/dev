@@ -603,22 +603,36 @@ function isValidMember(value: unknown): value is Member {
   );
 }
 
-export function isSafeExternalHttpsUrl(rawUrl: unknown, requireGithubHost = false): boolean {
+/**
+ * Validates that a URL is strictly an HTTPS GitHub repository URL (`https://github.com/<owner>/<repo>`),
+ * rejecting HTTP, `javascript:`, `file:`, credentials, custom ports, lookalike domains, dots, and query/hash smuggling.
+ */
+export function isValidGitHubRepoUrl(rawUrl: unknown): boolean {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_URL_LENGTH) {
+    return false;
+  }
+  if (rawUrl !== rawUrl.trim()) {
     return false;
   }
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username !== '' || parsed.password !== '') return false;
-    if (requireGithubHost) {
-      if (parsed.hostname.toLowerCase() !== 'github.com') return false;
-      if (!/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/.test(parsed.pathname)) return false;
-    }
+    if (parsed.port !== '') return false;
+    if (parsed.hostname.toLowerCase() !== 'github.com') return false;
+    if (parsed.search !== '' || parsed.hash !== '') return false;
+    const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/?$/.exec(parsed.pathname);
+    if (!match) return false;
+    const [, owner, repo] = match;
+    if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return false;
     return true;
   } catch {
     return false;
   }
+}
+
+export function isSafeExternalHttpsUrl(rawUrl: unknown): boolean {
+  return isValidGitHubRepoUrl(rawUrl);
 }
 
 function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
@@ -633,7 +647,7 @@ function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
     typeof meta.createdAtMs !== 'number' ||
     !Number.isFinite(meta.createdAtMs) ||
     meta.createdAtMs < 0 ||
-    (meta.githubRepoUrl !== undefined && !isSafeExternalHttpsUrl(meta.githubRepoUrl, true))
+    (meta.githubRepoUrl !== undefined && !isValidGitHubRepoUrl(meta.githubRepoUrl))
   ) {
     return false;
   }

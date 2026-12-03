@@ -22,6 +22,7 @@ import {
   buildDataPacket,
   getPacketSerializedByteLength,
   isSafeExternalHttpsUrl,
+  isValidGitHubRepoUrl,
   validateLanWirePacket,
   type LanWireMessage,
   type LanWirePacket,
@@ -979,50 +980,87 @@ describe('Phase 6 failed-message delivery tracking and safe retry', () => {
     expect(Object.keys(secondIngest.room.messages)).toHaveLength(1);
   });
 
-  it('validates external repository URLs at the native opener/wire boundary', () => {
-    expect(isSafeExternalHttpsUrl('https://github.com/Jaideep-00/dev', true)).toBe(true);
-    expect(isSafeExternalHttpsUrl('http://github.com/Jaideep-00/dev', true)).toBe(false);
-    expect(isSafeExternalHttpsUrl('javascript:alert(1)')).toBe(false);
-    expect(isSafeExternalHttpsUrl('file:///C:/Windows/System32/cmd.exe')).toBe(false);
-    expect(isSafeExternalHttpsUrl('https://user:pass@github.com/Jaideep-00/dev', true)).toBe(false);
-    expect(isSafeExternalHttpsUrl('https://evil.example.com/a/b', true)).toBe(false);
+  it('strictly accepts only valid HTTPS github.com repository URLs at opener and wire boundaries', () => {
+    // Valid GitHub repository URLs accepted
+    expect(isValidGitHubRepoUrl('https://github.com/Jaideep-00/dev')).toBe(true);
+    expect(isSafeExternalHttpsUrl('https://github.com/Jaideep-00/dev')).toBe(true);
+    expect(isValidGitHubRepoUrl('https://github.com/owner/repo/')).toBe(true);
 
-    expect(
-      validateLanWirePacket({
-        type: 'join_accept',
-        senderId: 'alice',
-        senderPublicKeyJwk: TEST_JWK_ALICE,
-        targetId: 'bob',
-        requestId: 'req-1',
-        roomMeta: {
-          roomId: 'room-1',
-          name: 'Room',
-          githubRepoUrl: 'javascript:alert(1)',
-          ownerId: 'alice',
-          currentEpoch: 1,
-          createdAtMs: 1000,
-          members: {
-            alice: {
-              id: 'alice',
-              displayName: 'Alice',
-              role: 'owner',
-              status: 'active',
-              joinedEpoch: 1,
-              presence: 'connected',
-              publicKeyJwk: TEST_JWK_ALICE,
-            },
+    // Every unsafe or non-GitHub URL rejected
+    const rejectedUrls = [
+      'http://github.com/owner/repo',
+      'https://evil.example/owner/repo',
+      'https://github.com.evil.example/owner/repo',
+      'https://user:pass@github.com/owner/repo',
+      'https://github.com:8443/owner/repo',
+      'javascript:alert(1)',
+      'file:///C:/Windows/System32/cmd.exe',
+      '',
+      '   ',
+      'not-a-url',
+      'https://github.com',
+      'https://github.com/only-owner',
+      'https://github.com/owner/repo/extra/path',
+      'https://github.com/../repo',
+      'https://github.com/owner/repo?foo=bar',
+      'https://github.com/owner/repo#frag',
+      ' https://github.com/Jaideep-00/dev',
+      `https://github.com/owner/${'a'.repeat(512)}`,
+    ];
+    for (const bad of rejectedUrls) {
+      expect(isValidGitHubRepoUrl(bad)).toBe(false);
+      expect(isSafeExternalHttpsUrl(bad)).toBe(false);
+    }
+
+    const baseJoinAccept = {
+      type: 'join_accept' as const,
+      senderId: 'alice',
+      senderPublicKeyJwk: TEST_JWK_ALICE,
+      targetId: 'bob',
+      requestId: 'req-1',
+      roomMeta: {
+        roomId: 'room-1',
+        name: 'Room',
+        githubRepoUrl: 'https://github.com/Jaideep-00/dev',
+        ownerId: 'alice',
+        currentEpoch: 1,
+        createdAtMs: 1000,
+        members: {
+          alice: {
+            id: 'alice',
+            displayName: 'Alice',
+            role: 'owner' as const,
+            status: 'active' as const,
+            joinedEpoch: 1,
+            presence: 'connected' as const,
+            publicKeyJwk: TEST_JWK_ALICE,
           },
         },
-        keyEpoch: 1,
-        wrappedKey: {
-          version: 1,
-          ephemeralPublicKey: TEST_JWK_EPHEMERAL,
-          ivBase64: 'A'.repeat(16),
-          ciphertextBase64: 'B'.repeat(48),
-        },
-        signatureHex: TEST_PROOF_HEX.repeat(2),
-        codeProofHex: TEST_PROOF_HEX,
-      }),
-    ).toBe(false);
+      },
+      keyEpoch: 1,
+      wrappedKey: {
+        version: 1 as const,
+        ephemeralPublicKey: TEST_JWK_EPHEMERAL,
+        ivBase64: 'A'.repeat(16),
+        ciphertextBase64: 'B'.repeat(48),
+      },
+      signatureHex: TEST_PROOF_HEX.repeat(2),
+      codeProofHex: TEST_PROOF_HEX,
+    };
+
+    expect(validateLanWirePacket(baseJoinAccept)).toBe(true);
+    for (const bad of [
+      'javascript:alert(1)',
+      'file:///C:/Windows/System32/cmd.exe',
+      'https://github.com.evil.example/owner/repo',
+      'http://github.com/owner/repo',
+    ]) {
+      expect(
+        validateLanWirePacket({
+          ...baseJoinAccept,
+          roomMeta: { ...baseJoinAccept.roomMeta, githubRepoUrl: bad },
+        }),
+      ).toBe(false);
+    }
   });
 });

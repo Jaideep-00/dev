@@ -467,4 +467,38 @@ describe('Phase 5 - Task 4: Tauri native persistence, migration, and sealed save
       ciphertextBase64: btoa('0123456789abcdef0123'),
     }, makeMemoryKeyProvider()).catch((e) => e.message)).toContain('not found');
   });
+
+  it('preserves previously saved native workspace and surfaces error when save exceeds native size limit', async () => {
+    const storage = makeMemoryStorage();
+    let nativeBlob: string | null = SAMPLE_WORKSPACE;
+    const maxBytes = 16 * 1024 * 1024;
+    const oversizedJson = JSON.stringify({ data: 'x'.repeat(maxBytes + 10) });
+
+    const res = await saveProtectedWorkspace(oversizedJson, {
+      isTauri: true,
+      storageKey: STORAGE_KEY,
+      storage,
+      loadNative: async () => ({ ok: true, data: nativeBlob }),
+      saveNative: async (json) => {
+        if (json.length > maxBytes) {
+          return { ok: false, error: 'Workspace payload size is out of bounds.' };
+        }
+        nativeBlob = json;
+        return { ok: true };
+      },
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('Workspace payload size is out of bounds.');
+    expect(nativeBlob).toBe(SAMPLE_WORKSPACE);
+
+    const reloaded = await loadProtectedWorkspace({
+      isTauri: true,
+      storageKey: STORAGE_KEY,
+      storage,
+      loadNative: async () => ({ ok: true, data: nativeBlob }),
+      saveNative: async () => ({ ok: true }),
+    });
+    expect(reloaded).toEqual({ status: 'ok', workspaceJson: SAMPLE_WORKSPACE });
+  });
 });

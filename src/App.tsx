@@ -49,7 +49,7 @@ import {
 import {
   BrowserLanMesh,
   buildDataPacket,
-  isSafeExternalHttpsUrl,
+  isValidGitHubRepoUrl,
   type LanWirePacket,
   wireMessageToMessage,
 } from './engine/lanChannel';
@@ -159,9 +159,10 @@ export default function App() {
   const [screen, setScreen] = useState<ScreenKind>('room');
   const [identity, setIdentity] = useState<LocalIdentity | null>(null);
   const [rooms, setRooms] = useState<Record<RoomId, RoomData>>({});
-  const [repoShortcut] = useState(() =>
-    localStorage.getItem('devchat-repository-url-v1') || 'https://github.com/Jaideep-00/dev'
-  );
+  const [repoShortcut] = useState(() => {
+    const saved = localStorage.getItem('devchat-repository-url-v1');
+    return saved && isValidGitHubRepoUrl(saved) ? saved : 'https://github.com/Jaideep-00/dev';
+  });
 
 
   type PinnedTask = {
@@ -420,8 +421,10 @@ export default function App() {
         .catch(() => {
           // keep queue alive across transient errors
         });
-    } catch {
-      // ignore serialization errors
+    } catch (err) {
+      setComposerNotice(
+        `Unable to prepare workspace for saving: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics]);
 
@@ -2639,8 +2642,10 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     const targetUrl = activeRoom.githubRepoUrl || repoShortcut;
-                    if (!isSafeExternalHttpsUrl(targetUrl)) {
-                      setComposerNotice('Blocked unsafe external URL (only HTTPS links are permitted).');
+                    if (!isValidGitHubRepoUrl(targetUrl)) {
+                      setComposerNotice(
+                        'Blocked unsafe or invalid repository URL (only https://github.com/<owner>/<repo> links are permitted).',
+                      );
                       return;
                     }
                     void openUrl(targetUrl).catch((err) => {

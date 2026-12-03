@@ -23,7 +23,7 @@ import {
   wrapSecretForRecipient,
   type WrappedSecret,
 } from './keyExchange';
-import type { LanWirePacket, RoomJoinMetadata } from './lanChannel';
+import { isValidGitHubRepoUrl, type LanWirePacket, type RoomJoinMetadata } from './lanChannel';
 import { getActiveMemberCount } from './sync';
 import {
   MAX_MEMBERS_PER_ROOM,
@@ -365,7 +365,9 @@ export async function buildJoinAcceptPacket(params: {
   const roomMeta: RoomJoinMetadata = {
     roomId: room.roomId,
     name: room.name,
-    ...(room.githubRepoUrl ? { githubRepoUrl: room.githubRepoUrl } : {}),
+    ...(room.githubRepoUrl && isValidGitHubRepoUrl(room.githubRepoUrl)
+      ? { githubRepoUrl: room.githubRepoUrl }
+      : {}),
     ownerId: room.ownerId,
     currentEpoch: room.currentEpoch,
     createdAtMs: room.createdAtMs,
@@ -513,7 +515,7 @@ export async function verifyAndUnwrapJoinAccept(params: {
   return {
     roomId: packet.roomMeta.roomId,
     name: packet.roomMeta.name,
-    ...(packet.roomMeta.githubRepoUrl
+    ...(packet.roomMeta.githubRepoUrl && isValidGitHubRepoUrl(packet.roomMeta.githubRepoUrl)
       ? { githubRepoUrl: packet.roomMeta.githubRepoUrl }
       : {}),
     ownerId: packet.roomMeta.ownerId,

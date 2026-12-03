@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { isValidGitHubRepoUrl } from '../engine/lanChannel';
 
 interface CreateRoomModalProps {
   listenAddr: string;
@@ -30,21 +31,9 @@ export function CreateRoomModal({
     setError('');
     const repo = githubRepoUrl.trim();
 
-    if (repo) {
-      try {
-        const parsed = new URL(repo);
-        if (
-          parsed.protocol !== 'https:' ||
-          parsed.hostname.toLowerCase() !== 'github.com' ||
-          !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/.test(parsed.pathname)
-        ) {
-          setError('Enter a valid GitHub repository URL, e.g. https://github.com/owner/repo.');
-          return;
-        }
-      } catch {
-        setError('Enter a valid GitHub repository URL.');
-        return;
-      }
+    if (repo && !isValidGitHubRepoUrl(repo)) {
+      setError('Enter a valid HTTPS GitHub repository URL, e.g. https://github.com/owner/repo.');
+      return;
     }
 
     const result = await onCreate(trimmed, repo);

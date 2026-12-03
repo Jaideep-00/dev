@@ -1,9 +1,16 @@
 import type { AuthorId, Epoch, HaveSummary, Member, Message, RoomData, RoomId, WantRange } from './types';
+import { validateWrappedSecret, type WrappedSecret } from './keyExchange';
 import {
   broadcastNativeLanPacket,
   isTauriRuntime,
   subscribeNativeLanPackets,
 } from './tauriBridge';
+
+/**
+ * Room metadata that is safe to include in a `join_accept` packet: no key
+ * material, no join code, and no plaintext message bodies.
+ */
+export type RoomJoinMetadata = Omit<RoomData, 'keys' | 'joinCode' | 'messages'>;
 
 /**
  * Wire-format message for LAN transmission.
@@ -67,7 +74,13 @@ export type LanWirePacket =
       type: 'join_accept';
       targetId: AuthorId;
       requestId: string;
-      room: RoomData;
+      /**
+       * Metadata only. The joiner installs the epoch key from `wrappedKey`,
+       * then pulls encrypted history via the normal `have`/`want`/`data` flow.
+       */
+      roomMeta: RoomJoinMetadata;
+      keyEpoch: Epoch;
+      wrappedKey: WrappedSecret;
     }
   | {
       type: 'join_reject';
@@ -100,8 +113,11 @@ export type LanWirePacket =
       roomId: RoomId;
       removedMemberId: AuthorId;
       newEpoch: Epoch;
-      newKeyBase64: string;
-      newJoinCode: string;
+      /**
+       * Per-recipient wrapped `{ roomKeyBase64, joinCode }` payloads.
+       * No plaintext room key or join code is ever placed on the wire.
+       */
+      wrappedKeys: Record<AuthorId, WrappedSecret>;
     }
   | {
       type: 'member_joined';
@@ -195,8 +211,10 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
       return (
         typeof pkt.targetId === 'string' &&
         typeof pkt.requestId === 'string' &&
-        typeof pkt.room === 'object' &&
-        pkt.room !== null
+        typeof pkt.roomMeta === 'object' &&
+        pkt.roomMeta !== null &&
+        typeof pkt.keyEpoch === 'number' &&
+        validateWrappedSecret(pkt.wrappedKey)
       );
     case 'join_reject':
       return (
@@ -240,8 +258,9 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
         typeof pkt.roomId === 'string' &&
         typeof pkt.removedMemberId === 'string' &&
         typeof pkt.newEpoch === 'number' &&
-        typeof pkt.newKeyBase64 === 'string' &&
-        typeof pkt.newJoinCode === 'string'
+        typeof pkt.wrappedKeys === 'object' &&
+        pkt.wrappedKeys !== null &&
+        Object.values(pkt.wrappedKeys).every((wrapped) => validateWrappedSecret(wrapped))
       );
     case 'member_joined':
       return (

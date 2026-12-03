@@ -24,6 +24,125 @@ function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const buffer = new ArrayBuffer(hex.length / 2);
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/** Returns true when `value` is a lowercase/uppercase hex string of `byteLength` bytes. */
+export function isHexString(value: unknown, byteLength?: number): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 2 !== 0) return false;
+  if (byteLength !== undefined && value.length !== byteLength * 2) return false;
+  return /^[0-9a-fA-F]+$/.test(value);
+}
+
+/** ECDSA P-256 signatures produced by Web Crypto are raw r||s (64 bytes / 128 hex chars). */
+export function isValidEcdsaSignatureHex(value: unknown): value is string {
+  return isHexString(value, 64);
+}
+
+/** HMAC-SHA256 proofs are 32 bytes / 64 hex chars. */
+export function isValidHmacProofHex(value: unknown): value is string {
+  return isHexString(value, 32);
+}
+
+/**
+ * Derives a fixed HMAC key from a room join code.
+ *
+ * The join code itself is never placed on the wire. Peers prove knowledge of it
+ * by producing an HMAC over a fresh request nonce, which the host can verify for
+ * each open room it owns.
+ */
+async function deriveJoinCodeKey(
+  canonicalCode: string,
+  usage: KeyUsage[],
+): Promise<CryptoKey> {
+  const normalized = canonicalCode.replace(/[-\s]/g, '').toUpperCase();
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`devchat:join-code:v1:${normalized}`),
+  );
+  return crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, usage);
+}
+
+function joinProofMessage(
+  senderId: AuthorId,
+  displayName: string,
+  requestId: string,
+  timestampMs: number,
+): string {
+  // JSON array encoding is unambiguous for these primitive values.
+  return `devchat:join-request:v1:${JSON.stringify([senderId, displayName, requestId, timestampMs])}`;
+}
+
+/** HMAC-SHA256 over an arbitrary, already-canonical message using the join code. */
+export async function createJoinCodeMac(
+  canonicalCode: string,
+  message: string,
+): Promise<string> {
+  const key = await deriveJoinCodeKey(canonicalCode, ['sign']);
+  const signature = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(message),
+  );
+  return bytesToHex(new Uint8Array(signature));
+}
+
+/** Verifies an HMAC-SHA256 join-code proof in constant time via Web Crypto. */
+export async function verifyJoinCodeMac(
+  canonicalCode: string,
+  message: string,
+  macHex: string,
+): Promise<boolean> {
+  if (!isValidHmacProofHex(macHex)) return false;
+  try {
+    const key = await deriveJoinCodeKey(canonicalCode, ['verify']);
+    return await crypto.subtle.verify(
+      'HMAC',
+      key,
+      hexToBytes(macHex),
+      new TextEncoder().encode(message),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Creates a proof of knowledge of the join code without transmitting the code. */
+export async function createJoinRequestProof(
+  canonicalCode: string,
+  senderId: AuthorId,
+  displayName: string,
+  requestId: string,
+  timestampMs: number,
+): Promise<string> {
+  return createJoinCodeMac(
+    canonicalCode,
+    joinProofMessage(senderId, displayName, requestId, timestampMs),
+  );
+}
+
+/** Verifies a join-code proof in constant time via Web Crypto. */
+export async function verifyJoinRequestProof(
+  canonicalCode: string,
+  senderId: AuthorId,
+  displayName: string,
+  requestId: string,
+  timestampMs: number,
+  proofHex: string,
+): Promise<boolean> {
+  return verifyJoinCodeMac(
+    canonicalCode,
+    joinProofMessage(senderId, displayName, requestId, timestampMs),
+    proofHex,
+  );
+}
+
 export function randomRoomId(): RoomId {
   const buf = new Uint8Array(16);
   crypto.getRandomValues(buf);
@@ -34,6 +153,30 @@ export function generateRoomKeyBase64(): string {
   const raw = new Uint8Array(32);
   crypto.getRandomValues(raw);
   return bytesToBase64(raw);
+}
+
+/**
+ * Derives the stable author id (first 16 bytes of SHA-256 over the P-256
+ * public coordinates) for an identity public key.
+ *
+ * Used both when creating an identity and when verifying that a peer's claimed
+ * `authorId` actually matches the public key they presented.
+ */
+export async function deriveAuthorId(publicKeyJwk: JsonWebKey): Promise<AuthorId> {
+  if (
+    !publicKeyJwk ||
+    publicKeyJwk.kty !== 'EC' ||
+    publicKeyJwk.crv !== 'P-256' ||
+    typeof publicKeyJwk.x !== 'string' ||
+    typeof publicKeyJwk.y !== 'string'
+  ) {
+    throw new Error('Invalid identity public key: expected EC P-256 JWK');
+  }
+  const pubRaw = new TextEncoder().encode(
+    JSON.stringify({ x: publicKeyJwk.x, y: publicKeyJwk.y }),
+  );
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', pubRaw));
+  return bytesToHex(digest.slice(0, 16));
 }
 
 /** Generate an ECDSA P-256 identity keypair using real Web Crypto API. */
@@ -48,9 +191,7 @@ export async function generateIdentityKeypair(
   );
   const publicKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
   const privateKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
-  const pubRaw = new TextEncoder().encode(JSON.stringify({ x: publicKeyJwk.x, y: publicKeyJwk.y }));
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', pubRaw));
-  const authorId: AuthorId = bytesToHex(digest.slice(0, 16));
+  const authorId = await deriveAuthorId(publicKeyJwk);
 
   return {
     authorId,

@@ -29,7 +29,7 @@ export interface SignableMessageFields {
  * Semantics match `JSON.stringify` for primitives and arrays, and object keys
  * whose value is `undefined` are omitted (matching JSON.stringify behaviour).
  */
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   if (value === undefined) return 'null';
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value) ?? 'null';

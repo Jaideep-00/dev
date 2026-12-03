@@ -289,6 +289,22 @@ function makeWrappedSecret(): WrappedSecret {
   };
 }
 
+const VALID_SIGNATURE = 'a'.repeat(128);
+const VALID_PROOF = 'b'.repeat(64);
+const TEST_PUBLIC_KEY = { kty: 'EC', crv: 'P-256', x: 'test-x', y: 'test-y' };
+
+function makeMember(id: string, role: 'owner' | 'member') {
+  return {
+    id,
+    displayName: id,
+    role,
+    status: 'active' as const,
+    joinedEpoch: 1,
+    presence: 'connected' as const,
+    publicKeyJwk: TEST_PUBLIC_KEY,
+  };
+}
+
 describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
   const wrappedKey = makeWrappedSecret();
   const roomKeyBase64 = 'PLAINTEXT_ROOM_KEY_MUST_NOT_LEAK_0123456789';
@@ -296,15 +312,53 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
 
   const validJoinAccept = {
     type: 'join_accept' as const,
+    senderId: 'alice',
+    senderPublicKeyJwk: TEST_PUBLIC_KEY,
     targetId: 'bob',
     requestId: 'req-1',
-    roomMeta: { roomId: 'room1', name: 'Room', ownerId: 'alice' },
+    roomMeta: {
+      roomId: 'room1',
+      name: 'Room',
+      ownerId: 'alice',
+      currentEpoch: 1,
+      createdAtMs: 1000,
+      members: {
+        alice: makeMember('alice', 'owner'),
+        bob: makeMember('bob', 'member'),
+      },
+    },
     keyEpoch: 1,
     wrappedKey,
+    signatureHex: VALID_SIGNATURE,
+    codeProofHex: VALID_PROOF,
   };
 
-  it('accepts join_accept with a wrapped key and metadata', () => {
-    expect(validateLanWirePacket(validJoinAccept as any)).toBe(true);
+  it('accepts join_accept with a wrapped key and safe metadata', () => {
+    expect(validateLanWirePacket(validJoinAccept)).toBe(true);
+  });
+
+  it('rejects join_accept whose epoch disagrees with room metadata', () => {
+    const pkt = { ...validJoinAccept, keyEpoch: 2 };
+    expect(validateLanWirePacket(pkt)).toBe(false);
+  });
+
+  it('rejects join_accept whose owner is not an active owner member', () => {
+    const pkt = {
+      ...validJoinAccept,
+      roomMeta: {
+        ...validJoinAccept.roomMeta,
+        members: {
+          ...validJoinAccept.roomMeta.members,
+          alice: makeMember('alice', 'member'),
+        },
+      },
+    };
+    expect(validateLanWirePacket(pkt)).toBe(false);
+  });
+
+  it('rejects join_accept with a missing signature', () => {
+    const pkt = { ...validJoinAccept, signatureHex: undefined };
+    expect(validateLanWirePacket(pkt as any)).toBe(false);
   });
 
   it('rejects legacy join_accept that carries plaintext room data', () => {
@@ -322,7 +376,46 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
     expect(validateLanWirePacket(pkt as any)).toBe(false);
   });
 
-  it('accepts key_rotate with per-recipient wrapped keys', () => {
+  it('accepts join_request carrying a proof instead of a plaintext join code', () => {
+    const pkt = {
+      type: 'join_request' as const,
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      requestId: 'req-1',
+      timestampMs: 1000,
+      proofHex: VALID_PROOF,
+    };
+    expect(validateLanWirePacket(pkt)).toBe(true);
+    expect(JSON.stringify(pkt)).not.toContain(joinCode);
+  });
+
+  it('rejects legacy join_request that carries a plaintext join code', () => {
+    const legacy = {
+      type: 'join_request',
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      canonicalCode: 'ABCDEFGHJKLM',
+      requestId: 'req-1',
+    };
+    expect(validateLanWirePacket(legacy as any)).toBe(false);
+  });
+
+  it('rejects join_request with a malformed proof', () => {
+    const pkt = {
+      type: 'join_request',
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      requestId: 'req-1',
+      timestampMs: 1000,
+      proofHex: 'not-hex',
+    };
+    expect(validateLanWirePacket(pkt as any)).toBe(false);
+  });
+
+  it('accepts key_rotate with per-recipient wrapped keys and a signature', () => {
     const pkt = {
       type: 'key_rotate' as const,
       senderId: 'alice',
@@ -330,8 +423,22 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
       removedMemberId: 'mallory',
       newEpoch: 2,
       wrappedKeys: { bob: wrappedKey, carol: wrappedKey },
+      signatureHex: VALID_SIGNATURE,
     };
     expect(validateLanWirePacket(pkt)).toBe(true);
+  });
+
+  it('rejects key_rotate that includes a wrapped key for the removed member', () => {
+    const pkt = {
+      type: 'key_rotate' as const,
+      senderId: 'alice',
+      roomId: 'room1',
+      removedMemberId: 'mallory',
+      newEpoch: 2,
+      wrappedKeys: { bob: wrappedKey, mallory: wrappedKey },
+      signatureHex: VALID_SIGNATURE,
+    };
+    expect(validateLanWirePacket(pkt)).toBe(false);
   });
 
   it('rejects legacy key_rotate that carries a plaintext key', () => {
@@ -355,6 +462,7 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
       removedMemberId: 'mallory',
       newEpoch: 2,
       wrappedKeys: { bob: wrappedKey, carol: { version: 1 } },
+      signatureHex: VALID_SIGNATURE,
     };
     expect(validateLanWirePacket(pkt as any)).toBe(false);
   });
@@ -367,6 +475,7 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
       removedMemberId: 'mallory',
       newEpoch: 2,
       wrappedKeys: { bob: wrappedKey },
+      signatureHex: VALID_SIGNATURE,
     };
     const serialized = JSON.stringify(pkt);
     expect(serialized).not.toContain(roomKeyBase64);
@@ -375,9 +484,37 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
     expect(serialized).not.toContain('newJoinCode');
   });
 
-  it('serialized join_accept contains no plaintext room key', () => {
+  it('serialized join_accept contains no plaintext room key or join code', () => {
     const serialized = JSON.stringify(validJoinAccept);
     expect(serialized).not.toContain(roomKeyBase64);
+    expect(serialized).not.toContain(joinCode);
     expect(serialized).not.toContain('"keys"');
+    expect(serialized).not.toContain('joinCode');
+  });
+
+  it('accepts member_joined only with an owner signature', () => {
+    const valid = {
+      type: 'member_joined' as const,
+      senderId: 'alice',
+      roomId: 'room1',
+      member: makeMember('bob', 'member'),
+      signatureHex: VALID_SIGNATURE,
+    };
+    expect(validateLanWirePacket(valid)).toBe(true);
+    expect(validateLanWirePacket({ ...valid, signatureHex: undefined } as any)).toBe(false);
+    expect(
+      validateLanWirePacket({ ...valid, member: { ...valid.member, id: 'bob', publicKeyJwk: { kty: 'RSA' } } } as any),
+    ).toBe(false);
+  });
+
+  it('accepts sync_request and rejects it with missing ids', () => {
+    const valid = {
+      type: 'sync_request' as const,
+      senderId: 'bob',
+      targetId: 'alice',
+      roomId: 'room1',
+    };
+    expect(validateLanWirePacket(valid)).toBe(true);
+    expect(validateLanWirePacket({ ...valid, targetId: '' } as any)).toBe(false);
   });
 });

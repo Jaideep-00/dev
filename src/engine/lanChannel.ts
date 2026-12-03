@@ -1,5 +1,6 @@
-import type { AuthorId, Epoch, HaveSummary, Member, Message, RoomData, RoomId, WantRange } from './types';
-import { validateWrappedSecret, type WrappedSecret } from './keyExchange';
+import type { AuthorId, Epoch, HaveSummary, Member, Message, RoomId, WantRange } from './types';
+import { isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
+import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } from './keyExchange';
 import {
   broadcastNativeLanPacket,
   isTauriRuntime,
@@ -7,10 +8,21 @@ import {
 } from './tauriBridge';
 
 /**
- * Room metadata that is safe to include in a `join_accept` packet: no key
- * material, no join code, and no plaintext message bodies.
+ * Minimal room metadata that is safe to include in a `join_accept` packet.
+ *
+ * Deliberately excludes `keys`, `joinCode`, `messages`, local counters, logs,
+ * unread state, and mute state. The joiner installs the current epoch key from
+ * the wrapped key and then pulls encrypted history via `have`/`want`/`data`.
  */
-export type RoomJoinMetadata = Omit<RoomData, 'keys' | 'joinCode' | 'messages'>;
+export interface RoomJoinMetadata {
+  roomId: RoomId;
+  name: string;
+  githubRepoUrl?: string;
+  ownerId: AuthorId;
+  currentEpoch: Epoch;
+  createdAtMs: number;
+  members: Record<AuthorId, Member>;
+}
 
 /**
  * Wire-format message for LAN transmission.
@@ -67,27 +79,39 @@ export type LanWirePacket =
       senderId: AuthorId;
       displayName: string;
       publicKeyJwk: JsonWebKey;
-      canonicalCode: string;
       requestId: string;
+      /** Wall-clock time bound into the join-code proof to limit replay. */
+      timestampMs: number;
+      /**
+       * HMAC-SHA256 proof of knowledge of the room join code. The code itself
+       * is never transmitted in any LAN packet.
+       */
+      proofHex: string;
     }
   | {
       type: 'join_accept';
+      senderId: AuthorId;
+      /** Host public key, so the joiner can verify the signature and bind `senderId`. */
+      senderPublicKeyJwk: JsonWebKey;
       targetId: AuthorId;
       requestId: string;
-      /**
-       * Metadata only. The joiner installs the epoch key from `wrappedKey`,
-       * then pulls encrypted history via the normal `have`/`want`/`data` flow.
-       */
       roomMeta: RoomJoinMetadata;
       keyEpoch: Epoch;
       wrappedKey: WrappedSecret;
+      /** Signature over the canonical accept payload by the room owner. */
+      signatureHex: string;
+      /** HMAC proof of the join code, authenticating the host to the joiner. */
+      codeProofHex: string;
     }
   | {
       type: 'join_reject';
+      senderId: AuthorId;
       targetId: AuthorId;
       requestId: string;
       reason: string;
       attemptsRemaining: number;
+      /** HMAC proof of the join code, preventing spoofed rejections. */
+      codeProofHex: string;
     }
   | {
       type: 'have';
@@ -116,14 +140,35 @@ export type LanWirePacket =
       /**
        * Per-recipient wrapped `{ roomKeyBase64, joinCode }` payloads.
        * No plaintext room key or join code is ever placed on the wire.
+       * The removed member is deliberately excluded.
        */
       wrappedKeys: Record<AuthorId, WrappedSecret>;
+      /** Signature over the canonical rotation payload by the room owner. */
+      signatureHex: string;
+    }
+  | {
+      type: 'key_rotate_ack';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      epoch: Epoch;
+      /** Signature over the canonical ack payload by the recipient member. */
+      signatureHex: string;
     }
   | {
       type: 'member_joined';
       senderId: AuthorId;
       roomId: RoomId;
       member: Member;
+      /** Signature over the canonical member payload by the room owner. */
+      signatureHex: string;
+    }
+  | {
+      type: 'sync_request';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      currentEpoch?: Epoch;
     };
 
 const CHANNEL_NAME = 'devchat-lan-v1';
@@ -195,42 +240,63 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
         typeof pkt.displayName === 'string' &&
         Array.isArray(pkt.roomIds) &&
         pkt.roomIds.every((r) => typeof r === 'string') &&
-        typeof pkt.publicKeyJwk === 'object' &&
-        pkt.publicKeyJwk !== null
+        isValidEcP256PublicJwk(pkt.publicKeyJwk)
       );
     case 'join_request':
       return (
         typeof pkt.senderId === 'string' &&
+        pkt.senderId.length > 0 &&
         typeof pkt.displayName === 'string' &&
-        typeof pkt.publicKeyJwk === 'object' &&
-        pkt.publicKeyJwk !== null &&
-        typeof pkt.canonicalCode === 'string' &&
-        typeof pkt.requestId === 'string'
+        isValidEcP256PublicJwk(pkt.publicKeyJwk) &&
+        typeof pkt.requestId === 'string' &&
+        pkt.requestId.length > 0 &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
+        isValidHmacProofHex(pkt.proofHex)
       );
     case 'join_accept':
       return (
+        typeof pkt.senderId === 'string' &&
+        pkt.senderId.length > 0 &&
+        isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
         typeof pkt.targetId === 'string' &&
+        pkt.targetId.length > 0 &&
         typeof pkt.requestId === 'string' &&
-        typeof pkt.roomMeta === 'object' &&
-        pkt.roomMeta !== null &&
-        typeof pkt.keyEpoch === 'number' &&
-        validateWrappedSecret(pkt.wrappedKey)
+        pkt.requestId.length > 0 &&
+        isValidRoomJoinMetadata(pkt.roomMeta) &&
+        Number.isSafeInteger(pkt.keyEpoch) &&
+        pkt.keyEpoch > 0 &&
+        pkt.keyEpoch === pkt.roomMeta.currentEpoch &&
+        validateWrappedSecret(pkt.wrappedKey) &&
+        isValidEcdsaSignatureHex(pkt.signatureHex) &&
+        isValidHmacProofHex(pkt.codeProofHex)
       );
     case 'join_reject':
       return (
-        typeof pkt.targetId === 'string' &&
-        typeof pkt.requestId === 'string' &&
-        typeof pkt.reason === 'string' &&
-        typeof pkt.attemptsRemaining === 'number'
-      );
-    case 'have':
-      return (
         typeof pkt.senderId === 'string' &&
-        typeof pkt.summary === 'object' &&
-        pkt.summary !== null &&
-        typeof (pkt.summary as unknown as Record<string, unknown>).roomId === 'string' &&
-        typeof (pkt.summary as unknown as Record<string, unknown>).authors === 'object'
+        pkt.senderId.length > 0 &&
+        typeof pkt.targetId === 'string' &&
+        pkt.targetId.length > 0 &&
+        typeof pkt.requestId === 'string' &&
+        pkt.requestId.length > 0 &&
+        typeof pkt.reason === 'string' &&
+        Number.isSafeInteger(pkt.attemptsRemaining) &&
+        pkt.attemptsRemaining >= 0 &&
+        isValidHmacProofHex(pkt.codeProofHex)
       );
+    case 'have': {
+      if (typeof pkt.senderId !== 'string' || typeof pkt.summary !== 'object' || pkt.summary === null) {
+        return false;
+      }
+      const summary = pkt.summary as unknown as Record<string, unknown>;
+      return (
+        typeof summary.roomId === 'string' &&
+        typeof summary.authors === 'object' &&
+        summary.authors !== null &&
+        (summary.currentEpoch === undefined ||
+          (Number.isSafeInteger(summary.currentEpoch) && (summary.currentEpoch as number) > 0))
+      );
+    }
     case 'want':
       return (
         typeof pkt.senderId === 'string' &&
@@ -252,28 +318,125 @@ export function validateLanWirePacket(pkt: LanWirePacket): boolean {
         typeof pkt.roomId === 'string' &&
         isValidLanWireMessage(pkt.message)
       );
-    case 'key_rotate':
+    case 'key_rotate': {
+      if (
+        typeof pkt.senderId !== 'string' ||
+        pkt.senderId.length === 0 ||
+        typeof pkt.roomId !== 'string' ||
+        pkt.roomId.length === 0 ||
+        typeof pkt.removedMemberId !== 'string' ||
+        pkt.removedMemberId.length === 0 ||
+        !Number.isSafeInteger(pkt.newEpoch) ||
+        pkt.newEpoch <= 0 ||
+        !pkt.wrappedKeys ||
+        typeof pkt.wrappedKeys !== 'object' ||
+        Array.isArray(pkt.wrappedKeys) ||
+        !isValidEcdsaSignatureHex(pkt.signatureHex)
+      ) {
+        return false;
+      }
+      const recipients = Object.entries(pkt.wrappedKeys);
+      return (
+        recipients.length > 0 &&
+        recipients.every(
+          ([recipientId, wrapped]) =>
+            recipientId.length > 0 &&
+            recipientId !== pkt.removedMemberId &&
+            validateWrappedSecret(wrapped),
+        )
+      );
+    }
+    case 'key_rotate_ack':
       return (
         typeof pkt.senderId === 'string' &&
+        pkt.senderId.length > 0 &&
+        typeof pkt.targetId === 'string' &&
+        pkt.targetId.length > 0 &&
         typeof pkt.roomId === 'string' &&
-        typeof pkt.removedMemberId === 'string' &&
-        typeof pkt.newEpoch === 'number' &&
-        typeof pkt.wrappedKeys === 'object' &&
-        pkt.wrappedKeys !== null &&
-        Object.values(pkt.wrappedKeys).every((wrapped) => validateWrappedSecret(wrapped))
+        pkt.roomId.length > 0 &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'member_joined':
       return (
         typeof pkt.senderId === 'string' &&
+        pkt.senderId.length > 0 &&
         typeof pkt.roomId === 'string' &&
-        typeof pkt.member === 'object' &&
-        pkt.member !== null &&
-        typeof (pkt.member as unknown as Record<string, unknown>).id === 'string' &&
-        typeof (pkt.member as unknown as Record<string, unknown>).displayName === 'string'
+        pkt.roomId.length > 0 &&
+        isValidMember(pkt.member) &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'sync_request':
+      return (
+        typeof pkt.senderId === 'string' &&
+        pkt.senderId.length > 0 &&
+        typeof pkt.targetId === 'string' &&
+        pkt.targetId.length > 0 &&
+        typeof pkt.roomId === 'string' &&
+        pkt.roomId.length > 0 &&
+        (pkt.currentEpoch === undefined ||
+          (Number.isSafeInteger(pkt.currentEpoch) && pkt.currentEpoch > 0))
       );
     default:
       return false;
   }
+}
+
+function isValidMember(value: unknown): value is Member {
+  if (!value || typeof value !== 'object') return false;
+  const member = value as Record<string, unknown>;
+  return (
+    typeof member.id === 'string' &&
+    member.id.length > 0 &&
+    typeof member.displayName === 'string' &&
+    (member.role === 'owner' || member.role === 'member') &&
+    (member.status === 'active' || member.status === 'removed') &&
+    Number.isSafeInteger(member.joinedEpoch) &&
+    (member.joinedEpoch as number) > 0 &&
+    (member.removedEpoch === undefined ||
+      (Number.isSafeInteger(member.removedEpoch) && (member.removedEpoch as number) > 0)) &&
+    (member.presence === 'connected' ||
+      member.presence === 'nearby' ||
+      member.presence === 'offline') &&
+    (member.lanIp === undefined || typeof member.lanIp === 'string') &&
+    (member.publicKeyJwk === undefined || isValidEcP256PublicJwk(member.publicKeyJwk))
+  );
+}
+
+function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
+  if (!value || typeof value !== 'object') return false;
+  const meta = value as Record<string, unknown>;
+  if (
+    typeof meta.roomId !== 'string' ||
+    meta.roomId.length === 0 ||
+    typeof meta.name !== 'string' ||
+    typeof meta.ownerId !== 'string' ||
+    meta.ownerId.length === 0 ||
+    !Number.isSafeInteger(meta.currentEpoch) ||
+    (meta.currentEpoch as number) <= 0 ||
+    typeof meta.createdAtMs !== 'number' ||
+    !Number.isFinite(meta.createdAtMs) ||
+    (meta.githubRepoUrl !== undefined && typeof meta.githubRepoUrl !== 'string')
+  ) {
+    return false;
+  }
+  if (!meta.members || typeof meta.members !== 'object' || Array.isArray(meta.members)) {
+    return false;
+  }
+  const members = meta.members as Record<string, unknown>;
+  const entries = Object.entries(members);
+  if (entries.length === 0) return false;
+  for (const [id, member] of entries) {
+    if (!isValidMember(member) || member.id !== id) return false;
+  }
+  const owner = members[meta.ownerId] as Member | undefined;
+  return (
+    !!owner &&
+    owner.role === 'owner' &&
+    owner.status === 'active' &&
+    isValidEcP256PublicJwk(owner.publicKeyJwk)
+  );
 }
 
 /**

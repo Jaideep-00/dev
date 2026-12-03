@@ -113,7 +113,60 @@ export function buildHaveSummary(room: RoomData): HaveSummary {
   for (const [authorId, log] of Object.entries(room.logs)) {
     authors[authorId] = highestSeen(log);
   }
-  return { roomId: room.roomId, authors };
+  return { roomId: room.roomId, currentEpoch: room.currentEpoch, authors };
+}
+
+/**
+ * Filters stored room messages for a `want` sync request.
+ *
+ * Enforces member removal and epoch boundaries so removed or unknown peers
+ * can never pull post-removal history or metadata via synchronization.
+ */
+export function filterMessagesForSync(
+  room: RoomData,
+  requesterId: AuthorId,
+  wants: WantRange[],
+  maxTotal: number = 64,
+): Message[] {
+  const requester = room.members[requesterId];
+  if (!requester || requester.status !== 'active') return [];
+  if (maxTotal <= 0) return [];
+
+  const result: Message[] = [];
+  for (const w of wants) {
+    if (result.length >= maxTotal) break;
+    if (
+      !w ||
+      typeof w.authorId !== 'string' ||
+      !Number.isSafeInteger(w.start) ||
+      !Number.isSafeInteger(w.end) ||
+      w.start <= 0 ||
+      w.end < w.start
+    ) {
+      continue;
+    }
+    const cappedEnd = Math.min(w.end, w.start + (maxTotal - result.length) - 1);
+    for (let seq = w.start; seq <= cappedEnd; seq += 1) {
+      const msg = room.messages[`${w.authorId}:${seq}`];
+      if (!msg) continue;
+      if (requester.removedEpoch !== undefined && msg.epoch >= requester.removedEpoch) {
+        continue;
+      }
+      if (msg.epoch < requester.joinedEpoch) {
+        continue;
+      }
+      const author = room.members[msg.authorId];
+      if (
+        author?.status === 'removed' &&
+        (author.removedEpoch === undefined || msg.epoch >= author.removedEpoch)
+      ) {
+        continue;
+      }
+      result.push(msg);
+      if (result.length >= maxTotal) break;
+    }
+  }
+  return result;
 }
 
 export function getAuthorsWithGaps(room: RoomData): AuthorId[] {
@@ -189,9 +242,15 @@ export function ingestMessage(
   if (!member) return drop('unknown_author');
 
   if (member.status === 'removed') {
-    if (member.removedEpoch !== undefined && msg.epoch >= member.removedEpoch) {
+    if (member.removedEpoch === undefined || msg.epoch >= member.removedEpoch) {
       return drop('removed_author');
     }
+  }
+
+  // Reject messages with epoch older or newer than the current room epoch to prevent
+  // rollback and unauthenticated future-epoch injection.
+  if (!Number.isSafeInteger(msg.epoch) || msg.epoch <= 0 || msg.epoch !== room.currentEpoch) {
+    return drop('stale_epoch');
   }
 
   const prevLog = room.logs[msg.authorId] ?? createEmptyLogState();

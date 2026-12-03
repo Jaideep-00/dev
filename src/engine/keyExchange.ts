@@ -22,6 +22,29 @@ const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 const MAX_SECRET_BYTES = 64 * 1024;
 
+/** Structural check for an EC P-256 public JWK (x/y present, no private material required). */
+export function isValidEcP256PublicJwk(value: unknown): value is JsonWebKey {
+  if (!value || typeof value !== 'object') return false;
+  const jwk = value as Record<string, unknown>;
+  return (
+    jwk.kty === 'EC' &&
+    jwk.crv === 'P-256' &&
+    typeof jwk.x === 'string' &&
+    jwk.x.length > 0 &&
+    typeof jwk.y === 'string' &&
+    jwk.y.length > 0
+  );
+}
+
+/**
+ * Returns true when two EC P-256 JWKs describe the same public point.
+ * Ignores optional fields such as `key_ops`, `alg`, and `ext`.
+ */
+export function sameEcPublicKey(a: unknown, b: unknown): boolean {
+  if (!isValidEcP256PublicJwk(a) || !isValidEcP256PublicJwk(b)) return false;
+  return a.x === b.x && a.y === b.y;
+}
+
 function toBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {

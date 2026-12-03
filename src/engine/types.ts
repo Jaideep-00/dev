@@ -1,3 +1,5 @@
+import type { WrappedSecret } from './keyExchange';
+
 export const MAX_TEXT_MESSAGE_BYTES = 64 * 1024;
 export const MAX_MEMBERS_PER_ROOM = 50;
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
@@ -73,6 +75,7 @@ export interface WantRange {
 
 export interface HaveSummary {
   roomId: RoomId;
+  currentEpoch?: Epoch;
   authors: Record<AuthorId, Sequence>;
 }
 
@@ -101,6 +104,24 @@ export interface EpochKeyRecord {
   createdAtMs: number;
 }
 
+export interface StoredKeyRotationPacket {
+  type: 'key_rotate';
+  senderId: AuthorId;
+  roomId: RoomId;
+  removedMemberId: AuthorId;
+  newEpoch: Epoch;
+  wrappedKeys: Record<AuthorId, WrappedSecret>;
+  signatureHex: string;
+}
+
+export interface StoredMemberJoinedPacket {
+  type: 'member_joined';
+  senderId: AuthorId;
+  roomId: RoomId;
+  member: Member;
+  signatureHex: string;
+}
+
 export interface RoomData {
   roomId: RoomId;
   name: string;
@@ -121,6 +142,9 @@ export interface RoomData {
   messages: Record<string, Message>;
   clock: HlcTimestamp;
   localNextSeq: Sequence;
+  rotationHistory?: Record<Epoch, StoredKeyRotationPacket>;
+  pendingRotationAcks?: Record<Epoch, AuthorId[]>;
+  memberAnnouncements?: Record<AuthorId, StoredMemberJoinedPacket>;
 }
 
 export interface LocalIdentity {

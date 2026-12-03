@@ -32,6 +32,7 @@ import { StatusDot } from './components/StatusDot';
 import { createClock, tickLocal } from './engine/clock';
 import {
   decryptRoomPayload,
+  deriveAuthorId,
   encryptRoomPayload,
   generateIdentityKeypair,
   generateRoomKeyBase64,
@@ -41,6 +42,28 @@ import {
 import { generateJoinCode } from './engine/joinCode';
 import { signMessage, verifyMessage } from './engine/messageAuth';
 import { BrowserLanMesh, type LanWirePacket, buildDataPacket, wireMessageToMessage } from './engine/lanChannel';
+import {
+  applyKeyRotation,
+  applySelfRemovalNotice,
+  buildJoinAcceptPacket,
+  buildJoinRejectPacket,
+  buildKeyRotateAckPacket,
+  buildKeyRotationPacket,
+  buildMemberJoinedPacket,
+  createJoinRequest,
+  createSyncRequest,
+  getCatchUpPacketsForPeer,
+  getPendingRotationPacketsForRetry,
+  markRotationAcked,
+  matchJoinRequest,
+  verifyAndUnwrapJoinAccept,
+  verifyJoinRejectPacket,
+  verifyKeyRotateAckPacket,
+  verifyKeyRotation,
+  verifyMemberJoined,
+  verifySelfRemovalNotice,
+  type JoinRequestPacket,
+} from './engine/keyExchangePackets';
 import { nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
 import {
   createInitialWorkspace,
@@ -58,6 +81,7 @@ import {
   buildHaveSummary,
   computeWants,
   createEmptyLogState,
+  filterMessagesForSync,
   getActiveMemberCount,
   getAuthorsWithGaps,
   getConnectedPeerCount,
@@ -223,6 +247,13 @@ export default function App() {
       (res: { ok: true; roomId: string } | { ok: false; kind: 'wrong-code'; message: string }) => void
     >
   >(new Map());
+  // Join code typed by the local user, keyed by request id (never transmitted).
+  const pendingJoinMetaRef = useRef<Map<string, { canonicalCode: string }>>(new Map());
+  // Recently handled join request ids, used to reject exact replays.
+  const seenJoinRequestsRef = useRef<Map<string, number>>(new Map());
+  // Bounded automatic retry counter for unacknowledged key rotations: `${roomId}:${epoch}` -> attempts.
+  const rotationRetryCountRef = useRef<Map<string, number>>(new Map());
+  const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -334,8 +365,53 @@ export default function App() {
       if (pkt.type === 'data') {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
+        const relaySender = room.members[pkt.senderId];
+        if (!relaySender) {
+          setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+          return;
+        }
+        if (relaySender.status !== 'active') {
+          setDiagnostics((d) => recordDrop(d, 'removed_author'));
+          return;
+        }
         const member = room.members[pkt.message.authorId];
-        if (!member) return;
+        if (!member) {
+          setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+          return;
+        }
+        if (
+          member.status === 'removed' &&
+          (member.removedEpoch === undefined || pkt.message.epoch >= member.removedEpoch)
+        ) {
+          setDiagnostics((d) => recordDrop(d, 'removed_author'));
+          return;
+        }
+        if (!Number.isSafeInteger(pkt.message.epoch) || pkt.message.epoch <= 0 || pkt.message.epoch < room.currentEpoch) {
+          setDiagnostics((d) => recordDrop(d, 'stale_epoch'));
+          return;
+        }
+        if (pkt.message.epoch > room.currentEpoch && !room.keys[pkt.message.epoch]) {
+          // Active peer is at a newer epoch; request catch-up rotations from the sender and owner.
+          mesh.send(
+            createSyncRequest({
+              senderId: me.authorId,
+              targetId: pkt.senderId,
+              roomId: room.roomId,
+              currentEpoch: room.currentEpoch,
+            }),
+          );
+          if (room.ownerId !== pkt.senderId && room.ownerId !== me.authorId) {
+            mesh.send(
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: room.ownerId,
+                roomId: room.roomId,
+                currentEpoch: room.currentEpoch,
+              }),
+            );
+          }
+          return;
+        }
         const epochKey = room.keys[pkt.message.epoch];
         if (!epochKey) return;
         const aad = `${pkt.message.roomId}:${pkt.message.epoch}:${pkt.message.authorId}:${pkt.message.sequence}`;
@@ -345,22 +421,7 @@ export default function App() {
             ? await verifyMessage(member.publicKeyJwk, pkt.message, pkt.message.signatureHex)
             : false;
           if (!sigValid) {
-            setRooms((prev) => {
-              const target = prev[pkt.roomId];
-              if (!target) return prev;
-              // Create a minimal message for diagnostics tracking
-              const wireMsg = pkt.message;
-              const msgForDiag = wireMessageToMessage(wireMsg, '');
-              const res = ingestMessage(
-                target,
-                stateRef.current.diagnostics,
-                msgForDiag,
-                false,
-                false,
-              );
-              setDiagnostics(res.diagnostics);
-              return prev;
-            });
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
 
@@ -368,21 +429,7 @@ export default function App() {
           try {
             decryptedBody = await decryptRoomPayload(epochKey.keyBase64, aad, pkt.message.ciphertextHex);
           } catch {
-            setRooms((prev) => {
-              const target = prev[pkt.roomId];
-              if (!target) return prev;
-              const wireMsg = pkt.message;
-              const msgForDiag = wireMessageToMessage(wireMsg, '');
-              const res = ingestMessage(
-                target,
-                stateRef.current.diagnostics,
-                msgForDiag,
-                false,
-                false,
-              );
-              setDiagnostics(res.diagnostics);
-              return prev;
-            });
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
 
@@ -398,8 +445,13 @@ export default function App() {
               true,
               isViewing,
             );
-            setDiagnostics(res.diagnostics);
-            if (!res.accepted) return prev;
+            if (!res.accepted) {
+              if (res.dropReason) {
+                const reason = res.dropReason;
+                queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
+              }
+              return prev;
+            }
             return { ...prev, [pkt.roomId]: res.room };
           });
           pulseSync(pkt.roomId);
@@ -410,6 +462,30 @@ export default function App() {
       if (pkt.type === 'have') {
         const room = currentRooms[pkt.summary.roomId];
         if (!room) return;
+        const sender = room.members[pkt.senderId];
+        if (!sender || sender.status !== 'active') return;
+        if (pkt.summary.currentEpoch !== undefined) {
+          if (pkt.summary.currentEpoch > room.currentEpoch) {
+            mesh.send(
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: pkt.senderId,
+                roomId: room.roomId,
+                currentEpoch: room.currentEpoch,
+              }),
+            );
+            return;
+          }
+          if (pkt.summary.currentEpoch < room.currentEpoch) {
+            for (const catchUp of getCatchUpPacketsForPeer(
+              room,
+              pkt.senderId,
+              pkt.summary.currentEpoch,
+            )) {
+              mesh.send(catchUp);
+            }
+          }
+        }
         const wants = computeWants(room.logs, pkt.summary, 32);
         if (wants.length > 0) {
           mesh.send({
@@ -426,15 +502,352 @@ export default function App() {
       if (pkt.type === 'want' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
-        for (const w of pkt.wants) {
-          for (let seq = w.start; seq <= w.end; seq++) {
-            const msg = room.messages[`${w.authorId}:${seq}`];
-            if (msg) {
-              // Wire format: use dedicated LanWireMessage type (no plaintext body)
-              mesh.send(buildDataPacket(me.authorId, room.roomId, msg));
+        const messages = filterMessagesForSync(room, pkt.senderId, pkt.wants, 64);
+        for (const msg of messages) {
+          // Wire format: use dedicated LanWireMessage type (no plaintext body)
+          mesh.send(buildDataPacket(me.authorId, room.roomId, msg));
+        }
+        return;
+      }
+
+      if (pkt.type === 'join_request') {
+        void (async () => {
+          const host = stateRef.current.identity;
+          if (!host) return;
+          // Bind the claimed author id to the presented public key.
+          let requesterId: string;
+          try {
+            requesterId = await deriveAuthorId(pkt.publicKeyJwk);
+          } catch {
+            return;
+          }
+          if (requesterId !== pkt.senderId) return;
+
+          // Reject exact replays of a recently handled request id.
+          const now = Date.now();
+          const seenKey = `${pkt.senderId}:${pkt.requestId}`;
+          const seen = seenJoinRequestsRef.current;
+          for (const [key, ts] of seen) {
+            if (now - ts > 5 * 60_000) seen.delete(key);
+          }
+          if (seen.has(seenKey)) return;
+          seen.set(seenKey, now);
+
+          const match = await matchJoinRequest({
+            rooms: stateRef.current.rooms,
+            hostId: host.authorId,
+            senderId: pkt.senderId,
+            displayName: pkt.displayName,
+            requestId: pkt.requestId,
+            timestampMs: pkt.timestampMs,
+            proofHex: pkt.proofHex,
+            nowMs: now,
+          });
+          // A broadcast request that matches no room is ignored so unrelated
+          // hosts cannot race a valid accept with a spoofed reject.
+          if (match.status === 'no-match') return;
+          if (match.status !== 'ok') {
+            const reason =
+              match.status === 'removed'
+                ? 'You were removed from this room.'
+                : match.status === 'full'
+                  ? 'This room is full.'
+                  : 'Invite mode is closed for this room.';
+            const reject = await buildJoinRejectPacket({
+              room: match.room,
+              senderId: host.authorId,
+              targetId: pkt.senderId,
+              requestId: pkt.requestId,
+              reason,
+              attemptsRemaining: 0,
+            });
+            mesh.send(reject);
+            return;
+          }
+
+          try {
+            const accept = await buildJoinAcceptPacket({
+              room: match.room,
+              senderIdentity: host,
+              request: pkt,
+            });
+            mesh.send(accept);
+
+            const joiner = accept.roomMeta.members[pkt.senderId];
+            const announcement = await buildMemberJoinedPacket({
+              room: match.room,
+              senderIdentity: host,
+              member: joiner,
+            });
+            setRooms((prev) => {
+              const target = prev[match.room.roomId];
+              if (!target) return prev;
+              if (target.members[pkt.senderId]?.status === 'active') return prev;
+              if (target.members[pkt.senderId]?.status === 'removed') return prev;
+              return {
+                ...prev,
+                [match.room.roomId]: {
+                  ...target,
+                  members: { ...target.members, [joiner.id]: joiner },
+                  logs: {
+                    ...target.logs,
+                    [joiner.id]: target.logs[joiner.id] ?? createEmptyLogState(),
+                  },
+                  memberAnnouncements: {
+                    ...(target.memberAnnouncements ?? {}),
+                    [joiner.id]: announcement,
+                  },
+                },
+              };
+            });
+
+            mesh.send(announcement);
+            mesh.send({
+              type: 'have',
+              senderId: host.authorId,
+              summary: buildHaveSummary(match.room),
+            });
+          } catch {
+            // Ignore malformed or unsupported join attempts.
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'join_accept' && pkt.targetId === me.authorId) {
+        const pending = pendingJoinMetaRef.current.get(pkt.requestId);
+        // Only accept an accept for a request this tab actually made. This
+        // rejects unsolicited packets and replayed accepts.
+        if (!pending) return;
+        void (async () => {
+          try {
+            const joinedRoom = await verifyAndUnwrapJoinAccept({
+              identity: me,
+              packet: pkt,
+              localJoinCode: pending.canonicalCode,
+              expectedRequestId: pkt.requestId,
+            });
+            pendingJoinMetaRef.current.delete(pkt.requestId);
+            setRooms((prev) => {
+              const existing = prev[joinedRoom.roomId];
+              if (!existing) return { ...prev, [joinedRoom.roomId]: joinedRoom };
+              // Never downgrade an already-installed newer epoch.
+              if (joinedRoom.currentEpoch < existing.currentEpoch) return prev;
+              return {
+                ...prev,
+                [joinedRoom.roomId]: {
+                  ...existing,
+                  name: joinedRoom.name,
+                  ownerId: joinedRoom.ownerId,
+                  currentEpoch: joinedRoom.currentEpoch,
+                  joinCode: joinedRoom.joinCode,
+                  keys: { ...existing.keys, ...joinedRoom.keys },
+                  members: { ...existing.members, ...joinedRoom.members },
+                },
+              };
+            });
+            setActiveRoomId(joinedRoom.roomId);
+            setScreen('room');
+            pulseSync(joinedRoom.roomId);
+            const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
+            pendingJoinResolversRef.current.delete(pkt.requestId);
+            failedJoinAttemptsRef.current = 0;
+            resolver?.({ ok: true, roomId: joinedRoom.roomId });
+
+            // Ask the host for its have summary once the room state is installed.
+            window.setTimeout(() => {
+              meshRef.current?.send(
+                createSyncRequest({
+                  senderId: me.authorId,
+                  targetId: pkt.senderId,
+                  roomId: joinedRoom.roomId,
+                  currentEpoch: joinedRoom.currentEpoch,
+                }),
+              );
+            }, 50);
+          } catch {
+            // Leave the pending request open; another host may still accept.
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'join_reject' && pkt.targetId === me.authorId) {
+        const pending = pendingJoinMetaRef.current.get(pkt.requestId);
+        if (!pending) return;
+        void (async () => {
+          // Only a host that knows the join code can produce a valid rejection.
+          const valid = await verifyJoinRejectPacket({
+            packet: pkt,
+            localJoinCode: pending.canonicalCode,
+          });
+          if (!valid) return;
+          const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
+          if (!resolver) return;
+          pendingJoinResolversRef.current.delete(pkt.requestId);
+          pendingJoinMetaRef.current.delete(pkt.requestId);
+          failedJoinAttemptsRef.current += 1;
+          const remaining = Math.max(0, 5 - failedJoinAttemptsRef.current);
+          resolver({
+            ok: false,
+            kind: 'wrong-code',
+            message:
+              remaining === 0
+                ? 'Rate limited: 5 failed join attempts reached. Wait before retrying or confirm the code with your teammate.'
+                : `${pkt.reason} (${remaining} tries remaining).`,
+          });
+        })();
+        return;
+      }
+
+      if (pkt.type === 'member_joined') {
+        const room = currentRooms[pkt.roomId];
+        if (!room || room.ownerId !== pkt.senderId) return;
+        void (async () => {
+          try {
+            const member = await verifyMemberJoined({ room, packet: pkt });
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target) return prev;
+              if (target.members[member.id]) return prev;
+              return {
+                ...prev,
+                [pkt.roomId]: {
+                  ...target,
+                  members: {
+                    ...target.members,
+                    [member.id]: { ...member, presence: 'connected' },
+                  },
+                  memberAnnouncements: {
+                    ...(target.memberAnnouncements ?? {}),
+                    [member.id]: pkt,
+                  },
+                },
+              };
+            });
+          } catch {
+            // Ignore unauthenticated member announcements.
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'key_rotate') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        if (pkt.senderId !== room.ownerId) {
+          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          return;
+        }
+        if (pkt.newEpoch <= room.currentEpoch) {
+          if (room.rotationHistory?.[pkt.newEpoch]?.signatureHex === pkt.signatureHex) {
+            // Duplicate retry of an already-applied rotation: re-acknowledge idempotently.
+            if (room.members[me.authorId]?.status === 'active') {
+              void buildKeyRotateAckPacket({
+                roomId: room.roomId,
+                targetId: room.ownerId,
+                epoch: pkt.newEpoch,
+                senderIdentity: me,
+              }).then((ack) => mesh.send(ack));
             }
+            return;
+          }
+          setDiagnostics((d) => recordDrop(d, 'stale_epoch'));
+          return;
+        }
+        if (pkt.removedMemberId === me.authorId) {
+          void (async () => {
+            try {
+              const notice = await verifySelfRemovalNotice({ room, packet: pkt, identity: me });
+              setRooms((prev) => {
+                const target = prev[pkt.roomId];
+                if (!target) return prev;
+                return { ...prev, [pkt.roomId]: applySelfRemovalNotice(target, notice) };
+              });
+            } catch {
+              setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            }
+          })();
+          return;
+        }
+        if (pkt.newEpoch > room.currentEpoch + 1) {
+          // Missed one or more earlier rotations while offline; ask for ordered catch-up.
+          mesh.send(
+            createSyncRequest({
+              senderId: me.authorId,
+              targetId: room.ownerId,
+              roomId: room.roomId,
+              currentEpoch: room.currentEpoch,
+            }),
+          );
+          return;
+        }
+        void (async () => {
+          try {
+            const rotation = await verifyKeyRotation({ room, packet: pkt, identity: me });
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target) return prev;
+              if (target.currentEpoch !== rotation.fromEpoch) return prev;
+              return {
+                ...prev,
+                [pkt.roomId]: applyKeyRotation(target, rotation, Date.now(), { packet: pkt }),
+              };
+            });
+            const ack = await buildKeyRotateAckPacket({
+              roomId: room.roomId,
+              targetId: room.ownerId,
+              epoch: rotation.newEpoch,
+              senderIdentity: me,
+            });
+            mesh.send(ack);
+            mesh.send(
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: room.ownerId,
+                roomId: room.roomId,
+                currentEpoch: rotation.newEpoch,
+              }),
+            );
+            pulseSync(pkt.roomId);
+          } catch {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'key_rotate_ack' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room || room.ownerId !== me.authorId) return;
+        void (async () => {
+          const valid = await verifyKeyRotateAckPacket({ room, packet: pkt });
+          if (!valid) return;
+          setRooms((prev) => {
+            const target = prev[pkt.roomId];
+            if (!target) return prev;
+            return { ...prev, [pkt.roomId]: markRotationAcked(target, pkt.senderId, pkt.epoch) };
+          });
+        })();
+        return;
+      }
+
+      if (pkt.type === 'sync_request' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        const sender = room.members[pkt.senderId];
+        if (!sender || sender.status !== 'active') return;
+        if (pkt.currentEpoch !== undefined && pkt.currentEpoch < room.currentEpoch) {
+          for (const catchUp of getCatchUpPacketsForPeer(room, pkt.senderId, pkt.currentEpoch)) {
+            mesh.send(catchUp);
           }
         }
+        mesh.send({
+          type: 'have',
+          senderId: me.authorId,
+          summary: buildHaveSummary(room),
+        });
+        return;
       }
     });
 
@@ -444,6 +857,61 @@ export default function App() {
       meshRef.current = null;
     };
   }, [ready, pulseSync]);
+
+  // Bounded retries for unacknowledged key rotations and recovery when coming back online.
+  useEffect(() => {
+    if (!ready || !identity) return;
+    const wasOffline = prevAllPeersOfflineRef.current;
+    prevAllPeersOfflineRef.current = allPeersOffline;
+
+    if (allPeersOffline) return;
+
+    const mesh = meshRef.current;
+    if (wasOffline && mesh) {
+      rotationRetryCountRef.current.clear();
+      for (const room of Object.values(stateRef.current.rooms)) {
+        const selfMember = room.members[identity.authorId];
+        if (!selfMember || selfMember.status !== 'active') continue;
+        if (room.ownerId === identity.authorId) {
+          for (const rot of getPendingRotationPacketsForRetry(room)) {
+            mesh.send(rot);
+          }
+        } else {
+          mesh.send(
+            createSyncRequest({
+              senderId: identity.authorId,
+              targetId: room.ownerId,
+              roomId: room.roomId,
+              currentEpoch: room.currentEpoch,
+            }),
+          );
+        }
+        mesh.send({
+          type: 'have',
+          senderId: identity.authorId,
+          summary: buildHaveSummary(room),
+        });
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      const currentMesh = meshRef.current;
+      const me = stateRef.current.identity;
+      if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
+      for (const room of Object.values(stateRef.current.rooms)) {
+        if (room.ownerId !== me.authorId) continue;
+        for (const rot of getPendingRotationPacketsForRetry(room)) {
+          const retryKey = `${room.roomId}:${rot.newEpoch}`;
+          const count = rotationRetryCountRef.current.get(retryKey) ?? 0;
+          if (count >= 12) continue;
+          rotationRetryCountRef.current.set(retryKey, count + 1);
+          currentMesh.send(rot);
+        }
+      }
+    }, 5000);
+
+    return () => window.clearInterval(timer);
+  }, [ready, identity, allPeersOffline]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+/, Ctrl+F, Escape)
   useEffect(() => {
@@ -685,28 +1153,42 @@ export default function App() {
 
     // 1. Check live multi-tab peers first via BroadcastChannel
     if (meshRef.current) {
-      const requestId = `${identity.authorId}-${Date.now()}`;
+      const requestId = randomRoomId();
+      let request: JoinRequestPacket;
+      try {
+        request = await createJoinRequest({
+          identity,
+          canonicalCode,
+          requestId,
+          timestampMs: Date.now(),
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          kind: 'wrong-code',
+          message: err instanceof Error ? err.message : 'Invalid join code.',
+        };
+      }
+
+      pendingJoinMetaRef.current.set(requestId, { canonicalCode });
+
       const tabResult = await new Promise<
         { ok: true; roomId: string } | { ok: false; kind: 'wrong-code'; message: string } | null
       >((resolve) => {
         const timeout = window.setTimeout(() => {
           pendingJoinResolversRef.current.delete(requestId);
+          pendingJoinMetaRef.current.delete(requestId);
           resolve(null);
-        }, 350);
+        }, 1500);
 
         pendingJoinResolversRef.current.set(requestId, (res) => {
           window.clearTimeout(timeout);
           resolve(res);
         });
 
-        meshRef.current?.send({
-          type: 'join_request',
-          senderId: identity.authorId,
-          displayName: identity.displayName,
-          publicKeyJwk: identity.publicKeyJwk,
-          canonicalCode,
-          requestId,
-        });
+        // Only a proof of the join code is sent; the code itself never leaves
+        // this device in a LAN packet.
+        meshRef.current?.send(request);
       });
 
       if (tabResult) return tabResult;
@@ -870,6 +1352,16 @@ export default function App() {
     if (!identity) return;
     const room = rooms[roomId];
     if (!room) return;
+    const selfMember = room.members[identity.authorId];
+    if (!selfMember || selfMember.status !== 'active') {
+      setComposerNotice('You were removed from this room and cannot send messages.');
+      return;
+    }
+    const epochKey = room.keys[room.currentEpoch];
+    if (!epochKey) {
+      setComposerNotice('Missing encryption key for the current epoch.');
+      return;
+    }
 
     const byteLen = new TextEncoder().encode(body).length;
     if (byteLen > MAX_TEXT_MESSAGE_BYTES) {
@@ -881,7 +1373,7 @@ export default function App() {
     const seq = room.localNextSeq;
     const hlc = tickLocal(room.clock, Date.now());
     const aad = `${room.roomId}:${room.currentEpoch}:${identity.authorId}:${seq}`;
-    const roomKey = room.keys[room.currentEpoch].keyBase64;
+    const roomKey = epochKey.keyBase64;
     const ciphertextHex = await encryptRoomPayload(roomKey, aad, body);
 
     const connectedPeers = allPeersOffline ? 0 : getConnectedPeerCount(room, identity.authorId);
@@ -1108,6 +1600,9 @@ export default function App() {
     if (!identity) return;
     const room = rooms[roomId];
     if (!room || room.ownerId !== identity.authorId) return;
+    if (targetId === room.ownerId) return;
+    const selfMember = room.members[identity.authorId];
+    if (!selfMember || selfMember.status !== 'active') return;
     const target = room.members[targetId];
     if (!target || target.status === 'removed') return;
 
@@ -1117,6 +1612,26 @@ export default function App() {
     const now = Date.now();
     const hlc = tickLocal(room.clock, now);
     const seq = room.localNextSeq;
+
+    // Build the per-recipient wrapped rotation before mutating local state. The
+    // removed member is excluded, so they can never unwrap the new epoch key.
+    let rotationPacket: Awaited<ReturnType<typeof buildKeyRotationPacket>>;
+    try {
+      rotationPacket = await buildKeyRotationPacket({
+        room,
+        senderIdentity: identity,
+        removedMemberId: targetId,
+        newEpoch,
+        newKeyBase64: newKey,
+        newJoinCode: newCode,
+      });
+    } catch (err) {
+      setComposerNotice(
+        err instanceof Error ? err.message : 'Unable to rotate the room key.',
+      );
+      return;
+    }
+
     const body = `${target.displayName} was removed by ${identity.displayName}. Room key rotated to Epoch ${newEpoch} and join code reset.`;
     const aad = `${room.roomId}:${newEpoch}:${identity.authorId}:${seq}`;
     const ct = await encryptRoomPayload(newKey, aad, body);
@@ -1139,34 +1654,45 @@ export default function App() {
     sysMsg.signatureHex = await signMessage(identity.privateKeyJwk, sysMsg);
 
     const nextLog = recordSequence(room.logs[identity.authorId] ?? createEmptyLogState(), seq).next;
+    const pendingAckIds = Object.values(room.members)
+      .filter((m) => m.status === 'active' && m.id !== identity.authorId && m.id !== targetId)
+      .map((m) => m.id);
 
-    setRooms((prev) => ({
-      ...prev,
-      [roomId]: {
-        ...room,
-        currentEpoch: newEpoch,
-        joinCode: newCode,
-        inviteActive: false,
-        inviteExpiresAtMs: null,
-        clock: hlc,
-        localNextSeq: seq + 1,
-        keys: {
-          ...room.keys,
-          [newEpoch]: { epoch: newEpoch, keyBase64: newKey, createdAtMs: now },
+    setRooms((prev) => {
+      const current = prev[roomId];
+      if (!current || current.currentEpoch !== room.currentEpoch) return prev;
+      const rotated = applyKeyRotation(
+        current,
+        {
+          roomId,
+          fromEpoch: room.currentEpoch,
+          newEpoch,
+          keyBase64: newKey,
+          joinCode: newCode,
+          removedMemberId: targetId,
         },
-        members: {
-          ...room.members,
-          [targetId]: {
-            ...target,
-            status: 'removed',
-            removedEpoch: newEpoch,
-            presence: 'offline',
-          },
+        now,
+        { packet: rotationPacket, pendingAckIds },
+      );
+      return {
+        ...prev,
+        [roomId]: {
+          ...rotated,
+          clock: hlc,
+          localNextSeq: seq + 1,
+          logs: { ...rotated.logs, [identity.authorId]: nextLog },
+          messages: { ...rotated.messages, [sysMsg.id]: sysMsg },
         },
-        logs: { ...room.logs, [identity.authorId]: nextLog },
-        messages: { ...room.messages, [sysMsg.id]: sysMsg },
-      },
-    }));
+      };
+    });
+
+    if (isTauriRuntime()) {
+      void indexNativeMessageFts(sysMsg.id, sysMsg.roomId, sysMsg.authorName, sysMsg.body);
+    }
+
+    // Rotation must be sent before the system message encrypted with the new key.
+    meshRef.current?.send(rotationPacket);
+    meshRef.current?.send(buildDataPacket(identity.authorId, roomId, sysMsg));
   }
 
   function handleLeaveRoom(roomId: RoomId, _eraseHistory: boolean) {
@@ -1205,6 +1731,23 @@ export default function App() {
 
   function handleRunHaveWantSync() {
     if (!activeRoom || !identity) return;
+    const selfMember = activeRoom.members[identity.authorId];
+    if (!selfMember || selfMember.status !== 'active') return;
+    rotationRetryCountRef.current.clear();
+    if (activeRoom.ownerId === identity.authorId) {
+      for (const rot of getPendingRotationPacketsForRetry(activeRoom)) {
+        meshRef.current?.send(rot);
+      }
+    } else {
+      meshRef.current?.send(
+        createSyncRequest({
+          senderId: identity.authorId,
+          targetId: activeRoom.ownerId,
+          roomId: activeRoom.roomId,
+          currentEpoch: activeRoom.currentEpoch,
+        }),
+      );
+    }
     // Broadcast real Have summary to any open tabs
     meshRef.current?.send({
       type: 'have',
@@ -2150,6 +2693,7 @@ export default function App() {
                 <textarea
                   rows={codeMode ? 4 : 2}
                   value={draft}
+                  disabled={activeRoom.members[identity.authorId]?.status === 'removed'}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
@@ -2160,11 +2704,13 @@ export default function App() {
                     }
                   }}
                   placeholder={
-                    codeMode
-                      ? `Paste or type ${codeLanguage} code…`
-                      : `Message #${activeRoom.name} (encrypted with Epoch ${activeRoom.currentEpoch} key)`
+                    activeRoom.members[identity.authorId]?.status === 'removed'
+                      ? 'You were removed from this room (read-only archive).'
+                      : codeMode
+                        ? `Paste or type ${codeLanguage} code…`
+                        : `Message #${activeRoom.name} (encrypted with Epoch ${activeRoom.currentEpoch} key)`
                   }
-                  className={`flex-1 resize-none p-2.5 rounded-[4px] border text-sm leading-5 ${
+                  className={`flex-1 resize-none p-2.5 rounded-[4px] border text-sm leading-5 disabled:opacity-55 ${
                     codeMode ? 'font-mono text-[13px]' : ''
                   }`}
                   style={{
@@ -2176,7 +2722,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void handleSendComposer()}
-                  disabled={!draft.trim()}
+                  disabled={!draft.trim() || activeRoom.members[identity.authorId]?.status === 'removed'}
                   className="h-9 px-4 text-sm font-semibold rounded-[4px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-45"
                   style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
                 >

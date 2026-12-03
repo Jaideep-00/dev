@@ -27,6 +27,7 @@ pub enum NetError {
 }
 
 /// Validates raw inbound UDP bytes before forwarding to the WebView IPC bridge.
+/// Enforces byte bounds, UTF-8 decoding, JSON object parsing, and a non-empty `type` discriminator.
 pub fn validate_inbound_udp_frame(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_UDP_PACKET_BYTES {
         return None;
@@ -34,6 +35,11 @@ pub fn validate_inbound_udp_frame(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim();
     if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let packet_type = parsed.as_object()?.get("type")?.as_str()?;
+    if packet_type.is_empty() || packet_type.len() > 32 {
         return None;
     }
     Some(trimmed.to_string())
@@ -198,7 +204,13 @@ mod tests {
         assert_eq!(validate_inbound_udp_frame(b""), None);
         assert_eq!(validate_inbound_udp_frame(b"not-json"), None);
         assert_eq!(validate_inbound_udp_frame(b"[1,2,3]"), None);
-        let exact_max = format!("{{{}}}", "a".repeat(MAX_UDP_PACKET_BYTES - 2));
+        assert_eq!(validate_inbound_udp_frame(b"{malformed json}"), None);
+        assert_eq!(validate_inbound_udp_frame(br#"{"foo":"bar"}"#), None);
+        assert_eq!(validate_inbound_udp_frame(br#"{"type":""}"#), None);
+        let exact_max = format!(
+            r#"{{"type":"hello","pad":"{}"}}"#,
+            "a".repeat(MAX_UDP_PACKET_BYTES - r#"{"type":"hello","pad":""}"#.len())
+        );
         assert_eq!(exact_max.len(), MAX_UDP_PACKET_BYTES);
         assert_eq!(validate_inbound_udp_frame(exact_max.as_bytes()), Some(exact_max));
         assert_eq!(validate_inbound_udp_frame(&[b'{'; MAX_UDP_PACKET_BYTES + 1]), None);

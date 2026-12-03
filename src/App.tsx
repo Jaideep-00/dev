@@ -49,6 +49,7 @@ import {
 import {
   BrowserLanMesh,
   buildDataPacket,
+  isSafeExternalHttpsUrl,
   type LanWirePacket,
   wireMessageToMessage,
 } from './engine/lanChannel';
@@ -2636,7 +2637,18 @@ export default function App() {
                 <h1 className="text-[18px] font-semibold m-0 truncate">{activeRoom.name}</h1>
                 <button
                   type="button"
-                  onClick={() => void openUrl(activeRoom.githubRepoUrl || repoShortcut)}
+                  onClick={() => {
+                    const targetUrl = activeRoom.githubRepoUrl || repoShortcut;
+                    if (!isSafeExternalHttpsUrl(targetUrl)) {
+                      setComposerNotice('Blocked unsafe external URL (only HTTPS links are permitted).');
+                      return;
+                    }
+                    void openUrl(targetUrl).catch((err) => {
+                      setComposerNotice(
+                        `Unable to open external link: ${err instanceof Error ? err.message : String(err)}`,
+                      );
+                    });
+                  }}
                   title="Open GitHub repository in your default browser"
                   className="min-h-[26px] px-2 py-1 text-[11px] font-semibold rounded-[4px] border inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}

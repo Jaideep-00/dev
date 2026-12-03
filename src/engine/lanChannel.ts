@@ -603,6 +603,24 @@ function isValidMember(value: unknown): value is Member {
   );
 }
 
+export function isSafeExternalHttpsUrl(rawUrl: unknown, requireGithubHost = false): boolean {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_URL_LENGTH) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username !== '' || parsed.password !== '') return false;
+    if (requireGithubHost) {
+      if (parsed.hostname.toLowerCase() !== 'github.com') return false;
+      if (!/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/.test(parsed.pathname)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
   if (!isPlainObject(value)) return false;
   const meta = value;
@@ -615,8 +633,7 @@ function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
     typeof meta.createdAtMs !== 'number' ||
     !Number.isFinite(meta.createdAtMs) ||
     meta.createdAtMs < 0 ||
-    (meta.githubRepoUrl !== undefined &&
-      (typeof meta.githubRepoUrl !== 'string' || meta.githubRepoUrl.length > MAX_URL_LENGTH))
+    (meta.githubRepoUrl !== undefined && !isSafeExternalHttpsUrl(meta.githubRepoUrl, true))
   ) {
     return false;
   }

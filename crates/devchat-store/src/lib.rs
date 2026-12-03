@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
+pub const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INDEX_ID_BYTES: usize = 128;
+pub const MAX_INDEX_AUTHOR_BYTES: usize = 128;
+pub const MAX_INDEX_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_FTS_QUERY_BYTES: usize = 256;
+pub const MAX_FTS_SEARCH_LIMIT: usize = 200;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -12,6 +19,8 @@ pub enum StoreError {
     Crypto(#[from] devchat_crypto::CryptoError),
     #[error("invalid protected payload encoding")]
     InvalidPayload,
+    #[error("invalid store input: {0}")]
+    InvalidInput(&'static str),
     #[error("utf-8 decode error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
 }
@@ -228,6 +237,9 @@ impl LocalStore {
 
     /// Saves the full workspace JSON encrypted via Windows DPAPI on Windows hosts.
     pub fn save_workspace_json(&self, workspace_json: &str, now_ms: i64) -> Result<(), StoreError> {
+        if workspace_json.is_empty() || workspace_json.len() > MAX_WORKSPACE_JSON_BYTES {
+            return Err(StoreError::InvalidInput("workspace JSON length out of bounds"));
+        }
         let protected = protect_secret(workspace_json.as_bytes())?;
         self.conn.execute(
             r#"
@@ -270,6 +282,18 @@ impl LocalStore {
         author_name: &str,
         body: &str,
     ) -> Result<(), StoreError> {
+        if message_id.is_empty() || message_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("message id length out of bounds"));
+        }
+        if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("room id length out of bounds"));
+        }
+        if author_name.is_empty() || author_name.len() > MAX_INDEX_AUTHOR_BYTES {
+            return Err(StoreError::InvalidInput("author name length out of bounds"));
+        }
+        if body.len() > MAX_INDEX_BODY_BYTES {
+            return Err(StoreError::InvalidInput("message body exceeds index ceiling"));
+        }
         let payload_bytes = encode_protected_payload(author_name, body)?;
         let protected = protect_secret(&payload_bytes)?;
         self.conn.execute(
@@ -298,10 +322,17 @@ impl LocalStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<FtsSearchHit>, StoreError> {
+        if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("room id length out of bounds"));
+        }
         let trimmed = query.trim();
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        if trimmed.len() > MAX_FTS_QUERY_BYTES {
+            return Err(StoreError::InvalidInput("search query too long"));
+        }
+        let capped_limit = limit.clamp(1, MAX_FTS_SEARCH_LIMIT);
 
         let mut stmt = self.fts_conn.prepare(
             r#"
@@ -312,7 +343,7 @@ impl LocalStore {
             "#,
         )?;
 
-        let rows = stmt.query_map(params![room_id, trimmed, limit as i64], |row| {
+        let rows = stmt.query_map(params![room_id, trimmed, capped_limit as i64], |row| {
             Ok(FtsSearchHit {
                 message_id: row.get(0)?,
                 room_id: row.get(1)?,
@@ -330,6 +361,9 @@ impl LocalStore {
 
     /// Deletes indexed history for a specific room from both disk and memory.
     pub fn delete_room_messages(&self, room_id: &str) -> Result<(), StoreError> {
+        if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("room id length out of bounds"));
+        }
         self.conn.execute(
             "DELETE FROM protected_message_index WHERE room_id = ?1",
             params![room_id],
@@ -489,5 +523,41 @@ mod tests {
             )
             .unwrap();
         assert!(store.load_workspace_json().is_err());
+    }
+
+    #[test]
+    fn enforces_store_input_and_limit_bounds() {
+        let store = LocalStore::open_in_memory().unwrap();
+        assert!(matches!(
+            store.save_workspace_json("", 1),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.index_message("", "room-1", "Alice", "hi"),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.index_message(
+                "a:1",
+                "room-1",
+                "Alice",
+                &"x".repeat(MAX_INDEX_BODY_BYTES + 1)
+            ),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.search_room_fts("room-1", &"a".repeat(MAX_FTS_QUERY_BYTES + 1), 10),
+            Err(StoreError::InvalidInput(_))
+        ));
+        // usize::MAX must clamp cleanly to MAX_FTS_SEARCH_LIMIT without overflowing to SQLite LIMIT -1
+        for i in 1..=(MAX_FTS_SEARCH_LIMIT + 5) {
+            store
+                .index_message(&format!("a:{i}"), "room-cap", "Alice", "searchterm")
+                .unwrap();
+        }
+        let hits = store
+            .search_room_fts("room-cap", "searchterm", usize::MAX)
+            .unwrap();
+        assert_eq!(hits.len(), MAX_FTS_SEARCH_LIMIT);
     }
 }

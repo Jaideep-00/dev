@@ -331,58 +331,6 @@ export default function App() {
       if (!me) return;
       if ('senderId' in pkt && pkt.senderId === me.authorId) return;
 
-      if (pkt.type === 'join_request') {
-        const matchingRoom = Object.values(currentRooms).find(
-          (r) =>
-            r.inviteActive &&
-            r.joinCode.replace(/-/g, '').toUpperCase() === pkt.canonicalCode.toUpperCase(),
-        );
-        if (!matchingRoom) return;
-
-        const newMember: Member = {
-          id: pkt.senderId,
-          displayName: pkt.displayName,
-          role: 'member',
-          status: 'active',
-          joinedEpoch: matchingRoom.currentEpoch,
-          presence: 'connected',
-          lanIp: 'LAN Tab Peer',
-          publicKeyJwk: pkt.publicKeyJwk,
-        };
-
-        const updatedRoom: RoomData = {
-          ...matchingRoom,
-          members: { ...matchingRoom.members, [newMember.id]: newMember },
-        };
-
-        setRooms((prev) => ({ ...prev, [updatedRoom.roomId]: updatedRoom }));
-        mesh.send({
-          type: 'join_accept',
-          targetId: pkt.senderId,
-          requestId: pkt.requestId,
-          room: {
-            ...updatedRoom,
-            inviteActive: false,
-            inviteExpiresAtMs: null,
-            unreadCount: 0,
-            localNextSeq: 1,
-          },
-        });
-        return;
-      }
-
-      if (pkt.type === 'join_accept' && pkt.targetId === me.authorId) {
-        const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
-        setRooms((prev) => ({ ...prev, [pkt.room.roomId]: pkt.room }));
-        setActiveRoomId(pkt.room.roomId);
-        setScreen('room');
-        if (resolver) {
-          resolver({ ok: true, roomId: pkt.room.roomId });
-          pendingJoinResolversRef.current.delete(pkt.requestId);
-        }
-        return;
-      }
-
       if (pkt.type === 'data') {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
@@ -396,7 +344,7 @@ export default function App() {
                 `${aad}:${pkt.message.ciphertextHex}`,
                 pkt.message.signatureHex,
               )
-            : true;
+            : false;
           const isViewing = currentScreen === 'room' && currentActive === pkt.roomId;
           setRooms((prev) => {
             const target = prev[pkt.roomId];
@@ -1044,93 +992,19 @@ export default function App() {
   }
 
   async function handleFileOffer(file: File) {
-    if (!activeRoom) return;
-    if (file.size > MAX_FILE_BYTES) {
-      setComposerNotice(`"${file.name}" exceeds the 100 MB file attachment limit.`);
-      return;
-    }
-    const safeName = sanitizeWindowsFilename(file.name);
-    const buf = await file.arrayBuffer();
-    const hash = await sha256Hex(buf);
-    const blobUrl = URL.createObjectURL(file);
-
-    await appendLocalMessage(
-      activeRoom.roomId,
-      {
-        type: 'file_offer',
-        hash,
-        name: safeName,
-        rawName: file.name,
-        size: file.size,
-        state: 'stored',
-        blobUrl,
-      },
-      safeName !== file.name
-        ? `Filename sanitized for Windows safety ("${file.name}" → "${safeName}").`
-        : '',
-    );
+  // TEMPORARY SAFETY: browser blob URLs cannot be transferred to LAN peers.
+  void file;
+  setComposerNotice(
+    'File sharing is temporarily disabled until secure LAN file transfer is implemented.',
+  );
   }
 
   function handleFetchFile(msg: Message) {
-    if (!activeRoom || msg.kind.type !== 'file_offer') return;
-    const fileKind = msg.kind;
-
-    if (fileKind.state === 'stored') {
-      // Explicit user-initiated download — never auto-opened
-      const url =
-        fileKind.blobUrl ??
-        URL.createObjectURL(
-          new Blob(
-            [
-              `DevChat verified attachment\nFile: ${fileKind.name}\nSHA-256: ${fileKind.hash}\nSize: ${fileKind.size} bytes\n`,
-            ],
-            { type: 'text/plain' },
-          ),
-        );
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileKind.name;
-      a.click();
-      if (!fileKind.blobUrl) URL.revokeObjectURL(url);
-      return;
-    }
-
-    // Transition offered -> fetching -> stored
-    setRooms((prev) => {
-      const r = prev[activeRoom.roomId];
-      if (!r) return prev;
-      const target = r.messages[msg.id];
-      if (!target || target.kind.type !== 'file_offer') return prev;
-      return {
-        ...prev,
-        [r.roomId]: {
-          ...r,
-          messages: {
-            ...r.messages,
-            [msg.id]: { ...target, kind: { ...target.kind, state: 'fetching' } },
-          },
-        },
-      };
-    });
-
-    window.setTimeout(() => {
-      setRooms((prev) => {
-        const r = prev[activeRoom.roomId];
-        if (!r) return prev;
-        const target = r.messages[msg.id];
-        if (!target || target.kind.type !== 'file_offer') return prev;
-        return {
-          ...prev,
-          [r.roomId]: {
-            ...r,
-            messages: {
-              ...r.messages,
-              [msg.id]: { ...target, kind: { ...target.kind, state: 'stored' } },
-            },
-          },
-        };
-      });
-    }, 650);
+  // TEMPORARY SAFETY: do not download placeholder data as an attachment.
+  void msg;
+  setComposerNotice(
+    'File downloads are temporarily disabled until secure LAN file transfer is implemented.',
+  );
   }
 
   function handleToggleInvite(roomId: RoomId) {

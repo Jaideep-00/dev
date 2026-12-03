@@ -137,7 +137,12 @@ describe('lanChannel - packet validation', () => {
     senderId: 'author1',
     displayName: 'Alice',
     roomIds: ['room1', 'room2'],
-    publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y' },
+    publicKeyJwk: {
+      kty: 'EC',
+      crv: 'P-256',
+      x: 'LsmxAuRPxSubPtJo1gLybGQOKIVgJyC3jV0nt4Y7HHk',
+      y: 'nFXlQlj2IcJQIDzIHR2WIbfPI81iZwtp0k_jCw2h2a8',
+    },
   };
 
   it('accepts valid hello packet', () => {
@@ -283,7 +288,12 @@ function makeWrappedSecret(): WrappedSecret {
   };
   return {
     version: 1,
-    ephemeralPublicKey: { kty: 'EC', crv: 'P-256', x: 'ephemeral-x', y: 'ephemeral-y' },
+    ephemeralPublicKey: {
+      kty: 'EC',
+      crv: 'P-256',
+      x: 'M-RGq14CRgM_iOfOi-tBO2va9NMOqGaiq55PFoY2xNI',
+      y: 'H63QISQ3m3GZfJdoXRPom03JnQ_MtKxalD01n0l22Pk',
+    },
     ivBase64: toBase64(new Uint8Array(12)),
     ciphertextBase64: toBase64(new Uint8Array(48)),
   };
@@ -291,7 +301,12 @@ function makeWrappedSecret(): WrappedSecret {
 
 const VALID_SIGNATURE = 'a'.repeat(128);
 const VALID_PROOF = 'b'.repeat(64);
-const TEST_PUBLIC_KEY = { kty: 'EC', crv: 'P-256', x: 'test-x', y: 'test-y' };
+const TEST_PUBLIC_KEY = {
+  kty: 'EC',
+  crv: 'P-256',
+  x: 'LsmxAuRPxSubPtJo1gLybGQOKIVgJyC3jV0nt4Y7HHk',
+  y: 'nFXlQlj2IcJQIDzIHR2WIbfPI81iZwtp0k_jCw2h2a8',
+};
 
 function makeMember(id: string, role: 'owner' | 'member') {
   return {

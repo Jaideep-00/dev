@@ -42,12 +42,14 @@ import {
 import { generateJoinCode } from './engine/joinCode';
 import { signMessage, verifyMessage } from './engine/messageAuth';
 import {
+  applySendOutcomeToRoom,
+  markMessageDeliveryPending,
+  prepareDataPacketForSend,
+} from './engine/delivery';
+import {
   BrowserLanMesh,
-  MAX_LAN_PACKET_BYTES,
   buildDataPacket,
-  getPacketSerializedByteLength,
   type LanWirePacket,
-  validateLanWirePacket,
   wireMessageToMessage,
 } from './engine/lanChannel';
 import {
@@ -110,7 +112,6 @@ import {
 import {
   MAX_FILE_BYTES,
   MAX_TEXT_MESSAGE_BYTES,
-  MAX_UDP_PACKET_BYTES,
   type AuthorId,
   type DiagnosticsCounters,
   type DiscoveryStage,
@@ -609,6 +610,25 @@ export default function App() {
               );
               setComposerNotice(`Sync retransmission failed: ${sendRes.error}`);
               break;
+            }
+            if (
+              msg.authorId === me.authorId &&
+              (msg.deliveryStatus === 'pending' || msg.deliveryStatus === 'failed')
+            ) {
+              setRooms((prev) => {
+                const target = prev[pkt.roomId];
+                if (!target) return prev;
+                return {
+                  ...prev,
+                  [pkt.roomId]: applySendOutcomeToRoom(
+                    target,
+                    msg.id,
+                    sendRes,
+                    me.authorId,
+                    stateRef.current.allPeersOffline,
+                  ),
+                };
+              });
             }
           }
         })();
@@ -1473,23 +1493,23 @@ export default function App() {
     roomId: RoomId,
     kind: MessageKind,
     body: string,
-  ): Promise<boolean> {
-    if (!identity) return false;
+  ): Promise<{ acceptedLocal: boolean; transmitted: boolean }> {
+    if (!identity) return { acceptedLocal: false, transmitted: false };
     if (removingRoomsRef.current.has(roomId)) {
       setComposerNotice('Key rotation is in progress; please try again.');
-      return false;
+      return { acceptedLocal: false, transmitted: false };
     }
     const room = stateRef.current.rooms[roomId];
-    if (!room) return false;
+    if (!room) return { acceptedLocal: false, transmitted: false };
     const selfMember = room.members[identity.authorId];
     if (!selfMember || selfMember.status !== 'active') {
       setComposerNotice('You were removed from this room and cannot send messages.');
-      return false;
+      return { acceptedLocal: false, transmitted: false };
     }
     const epochKey = room.keys[room.currentEpoch];
     if (!epochKey) {
       setComposerNotice('Missing encryption key for the current epoch.');
-      return false;
+      return { acceptedLocal: false, transmitted: false };
     }
 
     const byteLen = new TextEncoder().encode(body).length;
@@ -1498,7 +1518,7 @@ export default function App() {
       setComposerNotice(
         `Message (${byteLen.toLocaleString()} bytes) exceeds the ${MAX_TEXT_MESSAGE_BYTES.toLocaleString()}-byte (28 KB) plaintext limit and was blocked.`,
       );
-      return false;
+      return { acceptedLocal: false, transmitted: false };
     }
 
     const seq = room.localNextSeq;
@@ -1507,7 +1527,6 @@ export default function App() {
     const roomKey = epochKey.keyBase64;
     const ciphertextHex = await encryptRoomPayload(roomKey, aad, body);
 
-    const connectedPeers = allPeersOffline ? 0 : getConnectedPeerCount(room, identity.authorId);
     const msg: Message = {
       id: `${identity.authorId}:${seq}`,
       roomId: room.roomId,
@@ -1521,22 +1540,16 @@ export default function App() {
       ciphertextHex,
       signatureHex: '',
       verified: true,
-      deliveredTo: connectedPeers === 0 ? 1 : 0,
+      deliveredTo: 0,
+      deliveryStatus: 'pending',
     };
     msg.signatureHex = await signMessage(identity.privateKeyJwk, msg);
 
-    const wirePacket = buildDataPacket(identity.authorId, roomId, msg);
-    const wireBytes = getPacketSerializedByteLength(wirePacket);
-    if (
-      wireBytes === null ||
-      wireBytes > MAX_LAN_PACKET_BYTES ||
-      !validateLanWirePacket(wirePacket)
-    ) {
+    const prep = prepareDataPacketForSend(identity.authorId, roomId, msg);
+    if (!prep.ok) {
       setDiagnostics((d) => recordDrop(d, 'oversized_body'));
-      setComposerNotice(
-        `Encrypted message packet (${wireBytes !== null ? `${wireBytes.toLocaleString()} bytes` : 'invalid'}) exceeds the ${MAX_UDP_PACKET_BYTES.toLocaleString()}-byte UDP limit and was not sent.`,
-      );
-      return false;
+      setComposerNotice(prep.error);
+      return { acceptedLocal: false, transmitted: false };
     }
 
     setRooms((prev) => {
@@ -1561,52 +1574,104 @@ export default function App() {
       void indexNativeMessageFts(msg.id, msg.roomId, msg.authorName, msg.body);
     }
 
-    // Broadcast to live browser tabs or native LAN UDP peers and check transport result
-    if (meshRef.current) {
-      const sendRes = await meshRef.current.send(wirePacket);
-      if (!sendRes.ok) {
-        setDiagnostics((d) =>
-          recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
-        );
-        setRooms((prev) => {
-          const target = prev[roomId];
-          const existing = target?.messages[msg.id];
-          if (!target || !existing) return prev;
-          return {
-            ...prev,
-            [roomId]: {
-              ...target,
-              messages: {
-                ...target.messages,
-                [msg.id]: { ...existing, deliveredTo: 0 },
-              },
-            },
-          };
-        });
-        setComposerNotice(`Failed to send message over LAN: ${sendRes.error}`);
-        return true;
-      }
+    if (allPeersOffline || !meshRef.current) {
+      return { acceptedLocal: true, transmitted: false };
     }
 
-    if (connectedPeers > 0) {
-      setRooms((prev) => {
-        const target = prev[roomId];
-        const existing = target?.messages[msg.id];
-        if (!target || !existing) return prev;
-        return {
-          ...prev,
-          [roomId]: {
-            ...target,
-            messages: {
-              ...target.messages,
-              [msg.id]: { ...existing, deliveredTo: 1 + connectedPeers },
-            },
-          },
-        };
-      });
+    // Broadcast to live browser tabs or native LAN UDP peers and record explicit outcome
+    const sendRes = await meshRef.current.send(prep.packet);
+    setRooms((prev) => {
+      const target = prev[roomId];
+      if (!target) return prev;
+      return {
+        ...prev,
+        [roomId]: applySendOutcomeToRoom(
+          target,
+          msg.id,
+          sendRes,
+          identity.authorId,
+          stateRef.current.allPeersOffline,
+        ),
+      };
+    });
+
+    if (!sendRes.ok) {
+      setDiagnostics((d) =>
+        recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
+      );
+      setComposerNotice(`Failed to send message over LAN: ${sendRes.error}`);
+      return { acceptedLocal: true, transmitted: false };
+    }
+
+    if (getConnectedPeerCount(room, identity.authorId) > 0) {
       pulseSync(roomId);
     }
 
+    return { acceptedLocal: true, transmitted: true };
+  }
+
+  async function handleRetryMessage(roomId: RoomId, msgId: string): Promise<boolean> {
+    if (!identity) return false;
+    if (stateRef.current.allPeersOffline) {
+      setComposerNotice('Go back online to retry sending pending or failed messages.');
+      return false;
+    }
+    const mesh = meshRef.current;
+    if (!mesh) {
+      setComposerNotice('LAN mesh is not ready yet.');
+      return false;
+    }
+    const room = stateRef.current.rooms[roomId];
+    if (!room) return false;
+    const selfMember = room.members[identity.authorId];
+    if (!selfMember || selfMember.status !== 'active') {
+      setComposerNotice('You were removed from this room and cannot retry messages.');
+      return false;
+    }
+    const existing = room.messages[msgId];
+    if (!existing) return false;
+
+    const prep = prepareDataPacketForSend(identity.authorId, roomId, existing);
+    if (!prep.ok) {
+      setDiagnostics((d) => recordDrop(d, 'oversized_body'));
+      setComposerNotice(prep.error);
+      return false;
+    }
+
+    setRooms((prev) => {
+      const target = prev[roomId];
+      if (!target) return prev;
+      return { ...prev, [roomId]: markMessageDeliveryPending(target, msgId) };
+    });
+
+    const sendRes = await mesh.send(prep.packet);
+    setRooms((prev) => {
+      const target = prev[roomId];
+      if (!target) return prev;
+      return {
+        ...prev,
+        [roomId]: applySendOutcomeToRoom(
+          target,
+          msgId,
+          sendRes,
+          identity.authorId,
+          stateRef.current.allPeersOffline,
+        ),
+      };
+    });
+
+    if (!sendRes.ok) {
+      setDiagnostics((d) =>
+        recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
+      );
+      setComposerNotice(`Retry failed: ${sendRes.error}`);
+      return false;
+    }
+
+    setComposerNotice(null);
+    if (getConnectedPeerCount(room, identity.authorId) > 0) {
+      pulseSync(roomId);
+    }
     return true;
   }
 
@@ -1701,8 +1766,8 @@ export default function App() {
     const kind: MessageKind = codeMode
       ? { type: 'code', language: codeLanguage }
       : { type: 'text' };
-    const sent = await appendLocalMessage(activeRoom.roomId, kind, draft);
-    if (sent) {
+    const result = await appendLocalMessage(activeRoom.roomId, kind, draft);
+    if (result.acceptedLocal) {
       setDraft('');
       setCodeMode(false);
     }
@@ -2866,6 +2931,7 @@ export default function App() {
                       hasGapBefore={hasGapBefore}
                       highlightQuery={searchOpen ? searchQuery : undefined}
                       onFetchFile={handleFetchFile}
+                      onRetryMessage={(m) => void handleRetryMessage(activeRoom.roomId, m.id)}
             isPinnedMessage={(pinnedMessageIds[activeRoom.roomId] || []).includes(msg.id)}
             onTogglePinnedMessage={() => togglePinnedMessage(msg.id)}
                       isPinnedTask={pinnedTasks.some((task) => task.messageId === msg.id)}

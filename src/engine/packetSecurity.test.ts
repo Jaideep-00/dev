@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applySendOutcomeToRoom,
+  markMessageDeliveryPending,
+  prepareDataPacketForSend,
+} from './delivery';
+import {
   decryptRoomPayload,
   encryptRoomPayload,
   generateIdentityKeypair,
   generateRoomKeyBase64,
 } from './crypto';
+import { wrapRoomKeyForRecipient, keyExchangeContext } from './keyExchange';
 import { JOIN_REQUEST_MAX_SKEW_MS } from './keyExchangePackets';
 import {
   BrowserLanMesh,
@@ -43,8 +49,24 @@ import {
   type RoomData,
 } from './types';
 
-const TEST_JWK_ALICE: JsonWebKey = { kty: 'EC', crv: 'P-256', x: 'alice-x', y: 'alice-y' };
-const TEST_JWK_BOB: JsonWebKey = { kty: 'EC', crv: 'P-256', x: 'bob-x', y: 'bob-y' };
+const TEST_JWK_ALICE: JsonWebKey = {
+  kty: 'EC',
+  crv: 'P-256',
+  x: 'LsmxAuRPxSubPtJo1gLybGQOKIVgJyC3jV0nt4Y7HHk',
+  y: 'nFXlQlj2IcJQIDzIHR2WIbfPI81iZwtp0k_jCw2h2a8',
+};
+const TEST_JWK_BOB: JsonWebKey = {
+  kty: 'EC',
+  crv: 'P-256',
+  x: 'pmsgX8DsOjAHTKYd-kaXdkLDoenqQANktv7Q4_INkCA',
+  y: 'c8irAqXxX9T9Zs_-Rj5tP811pxltPkGPtXmjeSRZIVM',
+};
+const TEST_JWK_EPHEMERAL: JsonWebKey = {
+  kty: 'EC',
+  crv: 'P-256',
+  x: 'M-RGq14CRgM_iOfOi-tBO2va9NMOqGaiq55PFoY2xNI',
+  y: 'H63QISQ3m3GZfJdoXRPom03JnQ_MtKxalD01n0l22Pk',
+};
 const TEST_PROOF_HEX = '0123456789abcdef'.repeat(4);
 
 function makeValidWireMessage(overrides: Partial<LanWireMessage> = {}): LanWireMessage {
@@ -608,43 +630,48 @@ describe('Phase 6 UDP packet size consistency & outbound delivery guarantees', (
     expect(baseLen).toBeLessThan(MAX_UDP_PACKET_BYTES);
     expect(getPacketSerializedByteLength(nearLimitHave)).toBeLessThan(MAX_UDP_PACKET_BYTES);
 
-    // Exact 65,000-byte JSON packet via 'hello' roomIds (within MAX_HELLO_ROOMS=64, each <= MAX_ID_LENGTH=128)
-    // Max possible hello bytes = ~64 * 131 = ~8.5 KB, so test exact 65,000B vs 65,001B using join_accept/key_rotate wrappedKeys.
+    // Build a valid key_rotate packet using real NIST P-256 ephemeral keys and valid 4-byte-aligned Base64 ciphertexts,
+    // adjusting bounded roomId length (<= MAX_ID_LENGTH = 128) to hit exact 65,000 and 65,001 bytes without malformed JWKs.
     const makeKeyRotateOfBytes = (targetBytes: number): LanWirePacket => {
-      const wrappedKeys: Record<string, { version: 1; ephemeralPublicKey: JsonWebKey; ivBase64: string; ciphertextBase64: string }> = {};
+      const wrappedKeys: Record<
+        string,
+        { version: 1; ephemeralPublicKey: JsonWebKey; ivBase64: string; ciphertextBase64: string }
+      > = {};
       for (let i = 0; i < 20; i += 1) {
         wrappedKeys[`member-${String(i).padStart(2, '0')}`] = {
           version: 1,
-          ephemeralPublicKey: { kty: 'EC', crv: 'P-256', x: 'x'.repeat(43), y: 'y'.repeat(43) },
+          ephemeralPublicKey: TEST_JWK_EPHEMERAL,
           ivBase64: 'A'.repeat(16),
-          ciphertextBase64: 'B'.repeat(2900),
+          ciphertextBase64: 'B'.repeat(3008),
         };
       }
       const pkt: LanWirePacket = {
         type: 'key_rotate',
         senderId: 'alice',
-        roomId: 'room-1',
+        roomId: 'r',
         removedMemberId: 'eve',
         newEpoch: 2,
         wrappedKeys,
         signatureHex: TEST_PROOF_HEX.repeat(2),
       };
-      const currentBytes = getPacketSerializedByteLength(pkt)!;
-      const diff = targetBytes - currentBytes;
-      expect(diff).toBeGreaterThan(0);
-      wrappedKeys['member-00'].ephemeralPublicKey.x = 'x'.repeat(43 + diff);
+      const baseBytes = getPacketSerializedByteLength(pkt)!;
+      const diff = targetBytes - baseBytes;
+      expect(diff).toBeGreaterThanOrEqual(0);
+      expect(1 + diff).toBeLessThanOrEqual(128);
+      pkt.roomId = 'r'.repeat(1 + diff);
       return pkt;
     };
 
-    const exact65k = makeKeyRotateOfBytes(MAX_UDP_PACKET_BYTES);
-    expect(getPacketSerializedByteLength(exact65k)).toBe(MAX_UDP_PACKET_BYTES);
-    expect(validateLanWirePacket(exact65k)).toBe(true);
+    // Baseline is ~64,955 bytes, so both 65,000 and 65,001 fit inside valid roomId <= 128 chars
+    const baseline = makeKeyRotateOfBytes(MAX_UDP_PACKET_BYTES);
+    expect(getPacketSerializedByteLength(baseline)).toBe(MAX_UDP_PACKET_BYTES);
+    expect(validateLanWirePacket(baseline)).toBe(true);
 
     const guard = new NetworkPacketGuard({}, 5_000);
-    expect(guard.evaluate(exact65k, 5_000).accepted).toBe(true);
+    expect(guard.evaluate(baseline, 5_000).accepted).toBe(true);
 
     const mesh = new BrowserLanMesh(() => {});
-    expect(await mesh.send(exact65k)).toEqual({
+    expect(await mesh.send(baseline)).toMatchObject({
       ok: true,
       serializedBytes: MAX_UDP_PACKET_BYTES,
     });
@@ -664,6 +691,62 @@ describe('Phase 6 UDP packet size consistency & outbound delivery guarantees', (
       serializedBytes: MAX_UDP_PACKET_BYTES + 1,
     });
     mesh.close();
+  });
+
+  it('validates realistic 50-member key_rotate with genuine P-256 wrapped keys and rejects malformed P-256 keys on packets', async () => {
+    const roomKey = generateRoomKeyBase64();
+    const wrappedKeys: Record<
+      string,
+      { version: 1; ephemeralPublicKey: JsonWebKey; ivBase64: string; ciphertextBase64: string }
+    > = {};
+    for (let i = 0; i < 49; i += 1) {
+      wrappedKeys[`m-${i}`] = await wrapRoomKeyForRecipient(
+        TEST_JWK_BOB,
+        roomKey,
+        keyExchangeContext('key_rotate', 'room-1', 2, `m-${i}`, 'alice'),
+      );
+    }
+    const maxMembersRotate: LanWirePacket = {
+      type: 'key_rotate',
+      senderId: 'alice',
+      roomId: 'room-1',
+      removedMemberId: 'eve',
+      newEpoch: 2,
+      wrappedKeys,
+      signatureHex: TEST_PROOF_HEX.repeat(2),
+    };
+    const bytes = getPacketSerializedByteLength(maxMembersRotate)!;
+    expect(bytes).toBeLessThan(MAX_UDP_PACKET_BYTES);
+    expect(validateLanWirePacket(maxMembersRotate)).toBe(true);
+
+    // Reject malformed, oversized, or off-curve P-256 keys in wire packets
+    expect(
+      validateLanWirePacket({
+        type: 'hello',
+        senderId: 'alice',
+        displayName: 'Alice',
+        roomIds: ['room-1'],
+        publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'short', y: TEST_JWK_ALICE.y! },
+      }),
+    ).toBe(false);
+    expect(
+      validateLanWirePacket({
+        type: 'hello',
+        senderId: 'alice',
+        displayName: 'Alice',
+        roomIds: ['room-1'],
+        publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'A'.repeat(256), y: TEST_JWK_ALICE.y! },
+      }),
+    ).toBe(false);
+    expect(
+      validateLanWirePacket({
+        type: 'hello',
+        senderId: 'alice',
+        displayName: 'Alice',
+        roomIds: ['room-1'],
+        publicKeyJwk: { ...TEST_JWK_ALICE, d: TEST_JWK_BOB.x },
+      }),
+    ).toBe(false);
   });
 
   it('drops oversized stored messages during sync retransmission in filterMessagesForSync', () => {
@@ -696,8 +779,21 @@ describe('Phase 6 UDP packet size consistency & outbound delivery guarantees', (
     expect(synced[0].id).toBe('alice:1');
   });
 
-  it('propagates native Tauri UDP transport errors instead of silently dropping outbound packets', async () => {
+  it('reports native Tauri UDP transport failure as overall send failure even when BroadcastChannel runs', async () => {
     const prevWindow = (globalThis as { window?: unknown }).window;
+    const originalBC = globalThis.BroadcastChannel;
+    const bcSent: unknown[] = [];
+
+    class MockBC {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor(public name: string) {}
+      postMessage(data: unknown) {
+        bcSent.push(data);
+      }
+      close() {}
+    }
+    globalThis.BroadcastChannel = MockBC as unknown as typeof BroadcastChannel;
+
     const mockInvoke = async (cmd: string) => {
       if (cmd === 'broadcast_lan_packet') {
         throw new Error('packet exceeds maximum UDP datagram limit (65001 bytes)');
@@ -730,14 +826,17 @@ describe('Phase 6 UDP packet size consistency & outbound delivery guarantees', (
 
       const mesh = new BrowserLanMesh(() => {});
       const sendRes = await mesh.send(helloPkt);
+      expect(bcSent).toHaveLength(1);
       expect(sendRes.ok).toBe(false);
       if (!sendRes.ok) {
         expect(sendRes.reason).toBe('transport_error');
         expect(sendRes.error).toContain('65001');
+        expect(sendRes.transports).toEqual({ broadcastChannel: true, nativeUdp: false });
       }
       mesh.close();
       await Promise.resolve();
     } finally {
+      globalThis.BroadcastChannel = originalBC;
       if (prevWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;
       } else {
@@ -747,3 +846,135 @@ describe('Phase 6 UDP packet size consistency & outbound delivery guarantees', (
   });
 });
 
+describe('Phase 6 failed-message delivery tracking and safe retry', () => {
+  it('tracks pending -> failed -> retry reusing original id, ciphertext, and signature without duplicate local or remote messages', async () => {
+    const alice = await generateIdentityKeypair('Alice');
+    const roomKey = generateRoomKeyBase64();
+    const seq = 1;
+    const msgId = `${alice.authorId}:${seq}`;
+    const aad = `room-1:1:${alice.authorId}:${seq}`;
+    const body = 'Important build update';
+    const ciphertextHex = await encryptRoomPayload(roomKey, aad, body);
+
+    const pendingMsg: Message = {
+      id: msgId,
+      roomId: 'room-1',
+      epoch: 1,
+      authorId: alice.authorId,
+      authorName: 'Alice',
+      sequence: seq,
+      hlc: { physicalMs: 1_700_000_000_000, logical: 0 },
+      kind: { type: 'text' },
+      body,
+      ciphertextHex,
+      signatureHex: '',
+      verified: true,
+      deliveredTo: 0,
+      deliveryStatus: 'pending',
+    };
+    pendingMsg.signatureHex = await signMessage(alice.privateKeyJwk, pendingMsg);
+
+    // Reject oversized outgoing packets before creating local room entries
+    const oversizedMsg: Message = {
+      ...pendingMsg,
+      ciphertextHex: 'aa'.repeat(MAX_CIPHERTEXT_HEX_CHARS / 2 + 10),
+    };
+    expect(prepareDataPacketForSend(alice.authorId, 'room-1', oversizedMsg).ok).toBe(false);
+
+    // Commit valid pending message locally without falsely marking delivered
+    let senderRoom = makeRoom({
+      ownerId: alice.authorId,
+      members: {
+        [alice.authorId]: {
+          id: alice.authorId,
+          displayName: 'Alice',
+          role: 'owner',
+          publicKeyJwk: alice.publicKeyJwk,
+          joinedEpoch: 1,
+          presence: 'connected',
+          status: 'active',
+        },
+        bob: {
+          id: 'bob',
+          displayName: 'Bob',
+          role: 'member',
+          publicKeyJwk: TEST_JWK_BOB,
+          joinedEpoch: 1,
+          presence: 'connected',
+          status: 'active',
+        },
+      },
+      messages: { [msgId]: pendingMsg },
+      logs: { [alice.authorId]: { highestContiguous: 1, outOfOrder: [] } },
+      localNextSeq: 2,
+    });
+    expect(senderRoom.messages[msgId].deliveryStatus).toBe('pending');
+    expect(senderRoom.messages[msgId].deliveredTo).toBe(0);
+
+    // Simulate failed native UDP delivery
+    senderRoom = applySendOutcomeToRoom(
+      senderRoom,
+      msgId,
+      {
+        ok: false,
+        reason: 'transport_error',
+        error: 'UDP network unreachable',
+        transports: { broadcastChannel: true, nativeUdp: false },
+      },
+      alice.authorId,
+      false,
+    );
+    expect(senderRoom.messages[msgId].deliveryStatus).toBe('failed');
+    expect(senderRoom.messages[msgId].deliveryError).toBe('UDP network unreachable');
+    expect(senderRoom.messages[msgId].deliveredTo).toBe(0);
+    expect(Object.keys(senderRoom.messages)).toHaveLength(1);
+
+    // Retry uses exact same message id, sequence, ciphertext, signature, and does not advance localNextSeq
+    senderRoom = markMessageDeliveryPending(senderRoom, msgId);
+    expect(senderRoom.messages[msgId].deliveryStatus).toBe('pending');
+    const retryPrep = prepareDataPacketForSend(alice.authorId, 'room-1', senderRoom.messages[msgId]);
+    expect(retryPrep.ok).toBe(true);
+    if (!retryPrep.ok) return;
+
+    expect(retryPrep.packet.message.id).toBe(msgId);
+    expect(retryPrep.packet.message.sequence).toBe(seq);
+    expect(retryPrep.packet.message.ciphertextHex).toBe(ciphertextHex);
+    expect(retryPrep.packet.message.signatureHex).toBe(pendingMsg.signatureHex);
+    expect(senderRoom.localNextSeq).toBe(2);
+    expect(Object.keys(senderRoom.messages)).toHaveLength(1);
+
+    // Successful retry transitions message to sent
+    senderRoom = applySendOutcomeToRoom(
+      senderRoom,
+      msgId,
+      {
+        ok: true,
+        serializedBytes: retryPrep.serializedBytes,
+        transports: { broadcastChannel: true, nativeUdp: true },
+      },
+      alice.authorId,
+      false,
+    );
+    expect(senderRoom.messages[msgId].deliveryStatus).toBe('sent');
+    expect(senderRoom.messages[msgId].deliveryError).toBeUndefined();
+    expect(senderRoom.messages[msgId].deliveredTo).toBe(2);
+
+    // Duplicate delivery at receiver is safely rejected without duplicating history
+    const receiverRoom = makeRoom({
+      ownerId: alice.authorId,
+      members: senderRoom.members,
+    });
+    const firstIngest = ingestMessage(receiverRoom, emptyDiagnostics, pendingMsg, true, true);
+    expect(firstIngest.accepted).toBe(true);
+    const secondIngest = ingestMessage(
+      firstIngest.room,
+      firstIngest.diagnostics,
+      senderRoom.messages[msgId],
+      true,
+      true,
+    );
+    expect(secondIngest.accepted).toBe(false);
+    expect(secondIngest.dropReason).toBe('duplicate');
+    expect(Object.keys(secondIngest.room.messages)).toHaveLength(1);
+  });
+});

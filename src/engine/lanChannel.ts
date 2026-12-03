@@ -262,13 +262,19 @@ export interface BrowserLanMeshOptions {
   onRejected?: (reason: string) => void;
 }
 
+export interface LanTransportOutcome {
+  broadcastChannel: boolean;
+  nativeUdp?: boolean;
+}
+
 export type LanSendResult =
-  | { ok: true; serializedBytes: number }
+  | { ok: true; serializedBytes: number; transports: LanTransportOutcome }
   | {
       ok: false;
       reason: 'oversized' | 'malformed' | 'transport_error';
       error: string;
       serializedBytes?: number;
+      transports?: LanTransportOutcome;
     };
 
 export function getPacketSerializedByteLength(pkt: unknown): number | null {
@@ -359,29 +365,41 @@ export class BrowserLanMesh {
         error: 'Outgoing packet failed validation and was not transmitted.',
       });
     }
+    let broadcastChannelSent = false;
     try {
       this.channel?.postMessage(pkt);
+      broadcastChannelSent = true;
     } catch (err) {
       return Promise.resolve({
         ok: false,
         reason: 'transport_error',
         serializedBytes,
+        transports: { broadcastChannel: false },
         error: err instanceof Error ? err.message : String(err),
       });
     }
     if (isTauriRuntime()) {
       return broadcastNativeLanPacket(pkt).then((nativeRes) =>
         nativeRes.ok
-          ? { ok: true, serializedBytes }
+          ? {
+              ok: true,
+              serializedBytes,
+              transports: { broadcastChannel: broadcastChannelSent, nativeUdp: true },
+            }
           : {
               ok: false,
               reason: 'transport_error',
               serializedBytes,
+              transports: { broadcastChannel: broadcastChannelSent, nativeUdp: false },
               error: nativeRes.error,
             },
       );
     }
-    return Promise.resolve({ ok: true, serializedBytes });
+    return Promise.resolve({
+      ok: true,
+      serializedBytes,
+      transports: { broadcastChannel: broadcastChannelSent },
+    });
   }
 
   close(): void {

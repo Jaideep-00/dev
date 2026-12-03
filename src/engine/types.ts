@@ -35,6 +35,8 @@ export type MessageKind =
       blobUrl?: string;
     };
 
+export type MessageDeliveryStatus = 'pending' | 'sent' | 'failed';
+
 export interface Message {
   id: string; // `${authorId}:${sequence}`
   roomId: RoomId;
@@ -49,6 +51,8 @@ export interface Message {
   signatureHex: string;
   verified: boolean;
   deliveredTo: number;
+  deliveryStatus?: MessageDeliveryStatus;
+  deliveryError?: string;
 }
 
 export type MemberRole = 'owner' | 'member';

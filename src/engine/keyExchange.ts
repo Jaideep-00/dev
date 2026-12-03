@@ -21,19 +21,109 @@ const P256 = { name: 'ECDH', namedCurve: 'P-256' } as const;
 const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 const MAX_SECRET_BYTES = 64 * 1024;
+const P256_COORDINATE_BYTES = 32;
+const P256_BASE64URL_LEN = 43;
+const BASE64URL_COORDINATE_RE = /^[A-Za-z0-9_-]{43}$/;
+const PRIVATE_OR_SYMMETRIC_JWK_FIELDS = ['d', 'k', 'p', 'q', 'dp', 'dq', 'qi', 'oth'] as const;
 
-/** Structural check for an EC P-256 public JWK (x/y present, no private material required). */
+// NIST P-256 (secp256r1) prime field and curve constant b (a = -3 mod p).
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+
+function toBase64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+/**
+ * Decodes an unpadded 43-character Base64URL string into exactly 32 bytes.
+ * Rejects standard Base64 ('+', '/', '='), non-canonical trailing padding bits,
+ * and truncated or oversized coordinates.
+ */
+function decodeBase64UrlFixed32(value: unknown): Uint8Array | null {
+  if (typeof value !== 'string' || value.length !== P256_BASE64URL_LEN) return null;
+  if (!BASE64URL_COORDINATE_RE.test(value)) return null;
+  const standard = `${value.replace(/-/g, '+').replace(/_/g, '/')}=`;
+  let bytes: Uint8Array;
+  try {
+    bytes = fromBase64(standard);
+  } catch {
+    return null;
+  }
+  if (bytes.length !== P256_COORDINATE_BYTES) return null;
+  if (toBase64Url(bytes) !== value) return null;
+  return bytes;
+}
+
+function bytesToBigInt(bytes: Uint8Array): bigint {
+  let acc = 0n;
+  for (let i = 0; i < bytes.length; i += 1) {
+    acc = (acc << 8n) | BigInt(bytes[i]);
+  }
+  return acc;
+}
+
+function isOnP256Curve(xBytes: Uint8Array, yBytes: Uint8Array): boolean {
+  const x = bytesToBigInt(xBytes);
+  const y = bytesToBigInt(yBytes);
+  if (x >= P256_P || y >= P256_P) return false;
+  if (x === 0n && y === 0n) return false;
+  const lhs = (y * y) % P256_P;
+  const x3 = (((x * x) % P256_P) * x) % P256_P;
+  const ax = (3n * x) % P256_P;
+  const rhs = (x3 - ax + P256_B + P256_P) % P256_P;
+  return lhs === rhs;
+}
+
+/**
+ * Strict validation for an EC P-256 public JWK:
+ * - Requires plain object with `kty === 'EC'` and `crv === 'P-256'`.
+ * - Rejects any embedded private or symmetric key fields (`d`, `k`, etc.).
+ * - Enforces canonical 43-char Base64URL encoding decoding to exact 32-byte x/y.
+ * - Verifies `(x, y)` lies on the NIST P-256 elliptic curve.
+ */
 export function isValidEcP256PublicJwk(value: unknown): value is JsonWebKey {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const jwk = value as Record<string, unknown>;
-  return (
-    jwk.kty === 'EC' &&
-    jwk.crv === 'P-256' &&
-    typeof jwk.x === 'string' &&
-    jwk.x.length > 0 &&
-    typeof jwk.y === 'string' &&
-    jwk.y.length > 0
+  for (const secretField of PRIVATE_OR_SYMMETRIC_JWK_FIELDS) {
+    if (secretField in jwk && jwk[secretField] !== undefined) {
+      return false;
+    }
+  }
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256') return false;
+  const xBytes = decodeBase64UrlFixed32(jwk.x);
+  const yBytes = decodeBase64UrlFixed32(jwk.y);
+  if (!xBytes || !yBytes) return false;
+  return isOnP256Curve(xBytes, yBytes);
+}
+
+/**
+ * Imports and validates a candidate EC P-256 public JWK via Web Crypto before
+ * trusting it for ECDH key agreement or ECDSA signature verification.
+ */
+export async function importVerifiedEcP256PublicJwk(
+  value: unknown,
+  usage: 'ecdh' | 'ecdsa' = 'ecdh',
+): Promise<CryptoKey> {
+  const normalized = ecPublicJwk(value as JsonWebKey);
+  if (usage === 'ecdh') {
+    return crypto.subtle.importKey('jwk', normalized, P256, false, []);
+  }
+  return crypto.subtle.importKey(
+    'jwk',
+    normalized,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['verify'],
   );
+}
+
+export async function verifyEcP256PublicJwkImport(value: unknown): Promise<boolean> {
+  try {
+    await importVerifiedEcP256PublicJwk(value, 'ecdh');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -69,14 +159,8 @@ function fromBase64(b64: string): Uint8Array<ArrayBuffer> {
  * even though it was originally generated for ECDSA.
  */
 function ecPublicJwk(jwk: JsonWebKey): JsonWebKey {
-  if (
-    !jwk ||
-    jwk.kty !== 'EC' ||
-    jwk.crv !== 'P-256' ||
-    typeof jwk.x !== 'string' ||
-    typeof jwk.y !== 'string'
-  ) {
-    throw new Error('Invalid recipient public key: expected EC P-256 JWK');
+  if (!isValidEcP256PublicJwk(jwk)) {
+    throw new Error('Invalid recipient public key: expected public EC P-256 JWK');
   }
   return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, ext: true };
 }
@@ -279,16 +363,7 @@ export function validateWrappedSecret(value: unknown): value is WrappedSecret {
     return false;
   }
   const epk = record.ephemeralPublicKey;
-  if (!epk || typeof epk !== 'object') return false;
-  const key = epk as Record<string, unknown>;
-  if (
-    key.kty !== 'EC' ||
-    key.crv !== 'P-256' ||
-    typeof key.x !== 'string' ||
-    typeof key.y !== 'string'
-  ) {
-    return false;
-  }
+  if (!isValidEcP256PublicJwk(epk)) return false;
   try {
     if (fromBase64(record.ivBase64).length !== GCM_IV_BYTES) return false;
     const ciphertext = fromBase64(record.ciphertextBase64);

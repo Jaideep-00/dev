@@ -18,6 +18,7 @@ import {
   unwrapRoomKeyFromRecipient,
   unwrapSecretFromRecipient,
   validateWrappedSecret,
+  verifyEcP256PublicJwkImport,
   wrapRoomKeyForRecipient,
   wrapSecretForRecipient,
   type WrappedSecret,
@@ -319,7 +320,7 @@ export async function buildJoinAcceptPacket(params: {
   if (!isValidEcP256PublicJwk(senderIdentity.publicKeyJwk)) {
     throw new Error('Owner has no valid EC P-256 public key');
   }
-  if (!isValidEcP256PublicJwk(request.publicKeyJwk)) {
+  if (!isValidEcP256PublicJwk(request.publicKeyJwk) || !(await verifyEcP256PublicJwkImport(request.publicKeyJwk))) {
     throw new Error('Joiner has no valid EC P-256 public key');
   }
   const derivedJoiner = await deriveAuthorId(request.publicKeyJwk);
@@ -436,7 +437,10 @@ export async function verifyAndUnwrapJoinAccept(params: {
   if (packet.senderId !== packet.roomMeta.ownerId) {
     throw new Error('Join accept sender is not the room owner');
   }
-  if (!isValidEcP256PublicJwk(packet.senderPublicKeyJwk)) {
+  if (
+    !isValidEcP256PublicJwk(packet.senderPublicKeyJwk) ||
+    !(await verifyEcP256PublicJwkImport(packet.senderPublicKeyJwk))
+  ) {
     throw new Error('Join accept has no valid host public key');
   }
   const derivedHost = await deriveAuthorId(packet.senderPublicKeyJwk);
@@ -1296,7 +1300,10 @@ export async function verifyMemberJoined(params: {
   if (!signatureValid) {
     throw new Error('Member announcement signature is invalid');
   }
-  if (!isValidEcP256PublicJwk(packet.member.publicKeyJwk)) {
+  if (
+    !isValidEcP256PublicJwk(packet.member.publicKeyJwk) ||
+    !(await verifyEcP256PublicJwkImport(packet.member.publicKeyJwk))
+  ) {
     throw new Error('Member has no valid public key');
   }
   const derived = await deriveAuthorId(packet.member.publicKeyJwk);

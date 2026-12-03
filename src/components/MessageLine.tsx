@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Download, FileCode2, ShieldCheck, Pin } from 'lucide-react';
+import { Check, Copy, Download, FileCode2, ShieldCheck, Pin, RotateCw, AlertTriangle } from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
 import { formatBytes } from '../engine/safety';
 import type { Message } from '../engine/types';
@@ -12,6 +12,7 @@ interface MessageLineProps {
   hasGapBefore: boolean;
   highlightQuery?: string;
   onFetchFile: (msg: Message) => void;
+  onRetryMessage?: (msg: Message) => void;
   isPinnedTask: boolean;
   onTogglePinnedTask: () => void;
   isPinnedMessage: boolean;
@@ -45,6 +46,7 @@ export function MessageLine({
   hasGapBefore,
   highlightQuery,
   onFetchFile,
+  onRetryMessage,
   isPinnedTask,
   onTogglePinnedTask,
   isPinnedMessage,
@@ -237,10 +239,46 @@ export function MessageLine({
             </div>
           )}
 
-          {showDelivery && !isSystem && (
-            <div className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--muted)' }}>
-              delivered to {Math.min(msg.deliveredTo, totalActive)} of {totalActive}
+          {!isSystem && isSelf && msg.deliveryStatus === 'failed' ? (
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+              <span
+                className="inline-flex items-center gap-1 font-medium"
+                style={{ color: 'var(--danger)' }}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Failed to send{msg.deliveryError ? `: ${msg.deliveryError}` : ' over LAN'}
+                </span>
+              </span>
+              {onRetryMessage && (
+                <button
+                  type="button"
+                  onClick={() => onRetryMessage(msg)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                  style={{
+                    borderColor: 'var(--danger)',
+                    color: 'var(--danger)',
+                    backgroundColor: 'var(--surface)',
+                  }}
+                >
+                  <RotateCw className="w-3 h-3" />
+                  <span>Retry</span>
+                </button>
+              )}
             </div>
+          ) : !isSystem && isSelf && msg.deliveryStatus === 'pending' ? (
+            <div className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--warning)' }}>
+              Pending transmission · queued locally for sync
+            </div>
+          ) : (
+            showDelivery &&
+            !isSystem && (
+              <div className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--muted)' }}>
+                {msg.deliveryStatus === 'sent' && msg.deliveredTo === 0
+                  ? `sent to LAN broadcast · awaiting peers (0 of ${totalActive})`
+                  : `delivered to ${Math.min(msg.deliveredTo, totalActive)} of ${totalActive}`}
+              </div>
+            )
           )}
 
           {inspectOpen && (

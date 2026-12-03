@@ -6,6 +6,9 @@ import {
   unwrapRoomKeyFromRecipient,
   validateWrappedSecret,
   keyExchangeContext,
+  isValidEcP256PublicJwk,
+  importVerifiedEcP256PublicJwk,
+  verifyEcP256PublicJwkImport,
 } from './keyExchange';
 import { generateIdentityKeypair, generateRoomKeyBase64 } from './crypto';
 import type { LocalIdentity } from './types';
@@ -167,6 +170,113 @@ describe('keyExchange - ECDH + HKDF + AES-GCM secret wrapping', () => {
         forBob,
         keyExchangeContext('key_rotate', 'room1', 2, bob.authorId, alice.authorId),
       ),
+    ).rejects.toThrow();
+  });
+});
+
+describe('keyExchange - strict EC P-256 public JWK validation', () => {
+  const validPub: JsonWebKey = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: 'LsmxAuRPxSubPtJo1gLybGQOKIVgJyC3jV0nt4Y7HHk',
+    y: 'nFXlQlj2IcJQIDzIHR2WIbfPI81iZwtp0k_jCw2h2a8',
+  };
+
+  it('1. accepts a valid EC P-256 public JWK and imports it cleanly', async () => {
+    const generated = await generateIdentityKeypair('GeneratedPeer');
+    expect(isValidEcP256PublicJwk(validPub)).toBe(true);
+    expect(isValidEcP256PublicJwk(generated.publicKeyJwk)).toBe(true);
+    await expect(verifyEcP256PublicJwkImport(generated.publicKeyJwk)).resolves.toBe(true);
+    const key = await importVerifiedEcP256PublicJwk(validPub, 'ecdh');
+    expect(key.type).toBe('public');
+  });
+
+  it('2. rejects missing x coordinate', async () => {
+    const bad = { kty: 'EC', crv: 'P-256', y: validPub.y };
+    expect(isValidEcP256PublicJwk(bad)).toBe(false);
+    await expect(verifyEcP256PublicJwkImport(bad)).resolves.toBe(false);
+  });
+
+  it('3. rejects missing y coordinate', async () => {
+    const bad = { kty: 'EC', crv: 'P-256', x: validPub.x };
+    expect(isValidEcP256PublicJwk(bad)).toBe(false);
+    await expect(verifyEcP256PublicJwkImport(bad)).resolves.toBe(false);
+  });
+
+  it('4. rejects incorrect coordinate byte length (truncated or 33 bytes)', () => {
+    expect(
+      isValidEcP256PublicJwk({ kty: 'EC', crv: 'P-256', x: 'AAAA', y: validPub.y }),
+    ).toBe(false);
+    expect(
+      isValidEcP256PublicJwk({
+        kty: 'EC',
+        crv: 'P-256',
+        x: 'LsmxAuRPxSubPtJo1gLybGQOKIVgJyC3jV0nt4Y7HHkA',
+        y: validPub.y,
+      }),
+    ).toBe(false);
+  });
+
+  it('5. rejects invalid Base64URL characters (standard Base64, padding, or arbitrary labels)', () => {
+    const plusChar = validPub.x!.slice(0, 42) + '+';
+    const slashChar = validPub.x!.slice(0, 42) + '/';
+    const padded = validPub.x! + '=';
+    expect(
+      isValidEcP256PublicJwk({ kty: 'EC', crv: 'P-256', x: plusChar, y: validPub.y }),
+    ).toBe(false);
+    expect(
+      isValidEcP256PublicJwk({ kty: 'EC', crv: 'P-256', x: slashChar, y: validPub.y }),
+    ).toBe(false);
+    expect(
+      isValidEcP256PublicJwk({ kty: 'EC', crv: 'P-256', x: padded, y: validPub.y }),
+    ).toBe(false);
+    expect(
+      isValidEcP256PublicJwk({ kty: 'EC', crv: 'P-256', x: 'test-x', y: 'test-y' }),
+    ).toBe(false);
+  });
+
+  it('6. rejects oversized coordinate strings', () => {
+    expect(
+      isValidEcP256PublicJwk({
+        kty: 'EC',
+        crv: 'P-256',
+        x: 'A'.repeat(2048),
+        y: validPub.y,
+      }),
+    ).toBe(false);
+  });
+
+  it('7. rejects invalid curve name', () => {
+    for (const crv of ['P-384', 'P-521', 'secp256k1', 'Ed25519', '']) {
+      expect(
+        isValidEcP256PublicJwk({ kty: 'EC', crv, x: validPub.x, y: validPub.y }),
+      ).toBe(false);
+    }
+  });
+
+  it('8. rejects invalid key type', () => {
+    for (const kty of ['RSA', 'OKP', 'oct', '']) {
+      expect(
+        isValidEcP256PublicJwk({ kty, crv: 'P-256', x: validPub.x, y: validPub.y }),
+      ).toBe(false);
+    }
+  });
+
+  it('9. rejects private-key material embedded in a public JWK', async () => {
+    const kp = await generateIdentityKeypair('PrivLeak');
+    expect(isValidEcP256PublicJwk(kp.privateKeyJwk)).toBe(false);
+    await expect(verifyEcP256PublicJwkImport(kp.privateKeyJwk)).resolves.toBe(false);
+  });
+
+  it('10. rejects an off-curve point with valid 32-byte Base64URL syntax that Web Crypto cannot import', async () => {
+    // Bump last valid Base64URL char of y so x/y remain valid 32-byte Base64URL but (x, y) is off P-256 curve
+    const offCurveY = `${validPub.y!.slice(0, 41)}gQ`;
+    expect(offCurveY.length).toBe(43);
+    const offCurve = { kty: 'EC', crv: 'P-256', x: validPub.x, y: offCurveY };
+    expect(isValidEcP256PublicJwk(offCurve)).toBe(false);
+    await expect(verifyEcP256PublicJwkImport(offCurve)).resolves.toBe(false);
+    await expect(
+      wrapSecretForRecipient(offCurve, 'secret', keyExchangeContext('join_accept', 'r', 1, 'b', 'a')),
     ).rejects.toThrow();
   });
 });

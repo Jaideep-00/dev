@@ -1,3 +1,5 @@
+import type { NativeLoadResult, NativeSaveResult } from './tauriBridge';
+
 const IDB_DB_NAME = 'devchat-keystore-v1';
 const IDB_STORE_NAME = 'device-keys';
 const IDB_KEY_ID = 'workspace-wrap-v1';
@@ -20,6 +22,23 @@ export interface DeviceWrapKeyProvider {
   getOrCreateKey(): Promise<CryptoKey>;
   getExistingKey(): Promise<CryptoKey | null>;
 }
+
+export type WorkspaceLoadReason =
+  | 'missing_browser_key'
+  | 'indexeddb_unavailable'
+  | 'corrupted_workspace'
+  | 'migration_failed'
+  | 'native_storage_error';
+
+export type WorkspaceLoadResult =
+  | { status: 'empty' }
+  | { status: 'ok'; workspaceJson: string }
+  | {
+      status: 'recovery_required';
+      reason: WorkspaceLoadReason;
+      message: string;
+      dataPreserved: boolean;
+    };
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -49,6 +68,26 @@ export function isSealedWorkspaceEnvelope(value: unknown): value is SealedWorksp
     typeof record.ciphertextBase64 === 'string' &&
     record.ciphertextBase64.length > 0
   );
+}
+
+function isLegacyWorkspaceObject(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    record.identity !== null &&
+    typeof record.identity === 'object' &&
+    typeof (record.identity as Record<string, unknown>).authorId === 'string' &&
+    record.rooms !== null &&
+    typeof record.rooms === 'object'
+  );
+}
+
+function isValidWorkspaceJson(raw: string): boolean {
+  try {
+    return isLegacyWorkspaceObject(JSON.parse(raw));
+  } catch {
+    return false;
+  }
 }
 
 function openKeyDatabase(): Promise<IDBDatabase> {
@@ -124,6 +163,9 @@ export async function sealWorkspacePayload(
   plaintextJson: string,
   keyProvider: DeviceWrapKeyProvider = indexedDbWrapKeyProvider,
 ): Promise<SealedWorkspaceEnvelope> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Web Crypto API is unavailable');
+  }
   const key = await keyProvider.getOrCreateKey();
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
@@ -143,16 +185,15 @@ export async function sealWorkspacePayload(
   };
 }
 
-export async function unsealWorkspacePayload(
+async function unsealWithKey(
   envelope: SealedWorkspaceEnvelope,
-  keyProvider: DeviceWrapKeyProvider = indexedDbWrapKeyProvider,
+  key: CryptoKey,
 ): Promise<string> {
   if (!isSealedWorkspaceEnvelope(envelope)) {
     throw new Error('Invalid sealed workspace envelope');
   }
-  const key = await keyProvider.getExistingKey();
-  if (!key) {
-    throw new Error('Device wrapping key not found in IndexedDB');
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Web Crypto API is unavailable');
   }
   const iv = base64ToBytes(envelope.ivBase64);
   if (iv.length !== 12) {
@@ -171,96 +212,245 @@ export async function unsealWorkspacePayload(
   return new TextDecoder().decode(plain);
 }
 
+export async function unsealWorkspacePayload(
+  envelope: SealedWorkspaceEnvelope,
+  keyProvider: DeviceWrapKeyProvider = indexedDbWrapKeyProvider,
+): Promise<string> {
+  if (!isSealedWorkspaceEnvelope(envelope)) {
+    throw new Error('Invalid sealed workspace envelope');
+  }
+  const key = await keyProvider.getExistingKey();
+  if (!key) {
+    throw new Error('Device wrapping key not found in IndexedDB');
+  }
+  return unsealWithKey(envelope, key);
+}
+
 export interface WorkspacePersistenceAdapters {
   isTauri: boolean;
   storageKey: string;
   storage: KeyValueStorage;
-  loadNative: () => Promise<string | null>;
-  saveNative: (json: string) => Promise<boolean>;
+  loadNative: () => Promise<NativeLoadResult>;
+  saveNative: (json: string) => Promise<NativeSaveResult>;
   keyProvider?: DeviceWrapKeyProvider;
 }
 
+async function unsealBrowserEnvelopeResult(
+  envelope: SealedWorkspaceEnvelope,
+  keyProvider: DeviceWrapKeyProvider,
+): Promise<WorkspaceLoadResult> {
+  let key: CryptoKey | null;
+  try {
+    key = await keyProvider.getExistingKey();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'IndexedDB error';
+    return {
+      status: 'recovery_required',
+      reason: 'indexeddb_unavailable',
+      message: `Encrypted workspace data exists, but browser secure key storage could not be accessed (${detail}). Your encrypted workspace has been preserved.`,
+      dataPreserved: true,
+    };
+  }
+
+  if (!key) {
+    return {
+      status: 'recovery_required',
+      reason: 'missing_browser_key',
+      message:
+        'Encrypted workspace data was found in local storage, but its IndexedDB wrapping key is missing. Your encrypted workspace has been preserved and will not be overwritten.',
+      dataPreserved: true,
+    };
+  }
+
+  try {
+    const plain = await unsealWithKey(envelope, key);
+    if (!isValidWorkspaceJson(plain)) {
+      return {
+        status: 'recovery_required',
+        reason: 'corrupted_workspace',
+        message:
+          'Decrypted workspace data has an invalid structure. Your stored data has been preserved.',
+        dataPreserved: true,
+      };
+    }
+    return { status: 'ok', workspaceJson: plain };
+  } catch {
+    return {
+      status: 'recovery_required',
+      reason: 'corrupted_workspace',
+      message:
+        'Encrypted workspace data could not be decrypted (the wrapping key may be unusable or the ciphertext is corrupted). Your existing data has been preserved.',
+      dataPreserved: true,
+    };
+  }
+}
+
 /**
- * Loads the persisted workspace without discarding existing user data.
- *
- * - In Tauri mode: prefers DPAPI-encrypted SQLite (`loadNative`), migrates any
- *   legacy `localStorage` entry into DPAPI SQLite, and removes the redundant
- *   plaintext `localStorage` copy only after native persistence succeeds.
- * - In browser mode: unseals `devchat-workspace-sealed-v1` using the
- *   non-extractable IndexedDB key, or transparently upgrades legacy plaintext
- *   JSON to a sealed envelope in-place.
+ * Loads the persisted workspace fail-closed without ever discarding or
+ * overwriting existing user data on decryption, keystore, or migration failures.
  */
 export async function loadProtectedWorkspace(
   adapters: WorkspacePersistenceAdapters,
-): Promise<string | null> {
+): Promise<WorkspaceLoadResult> {
   const keyProvider = adapters.keyProvider ?? indexedDbWrapKeyProvider;
 
   if (adapters.isTauri) {
-    const nativeRaw = await adapters.loadNative();
+    const nativeRes = await adapters.loadNative();
+    if (!nativeRes.ok) {
+      return {
+        status: 'recovery_required',
+        reason: 'native_storage_error',
+        message: `Secure native storage failed to load: ${nativeRes.error}. Existing data has been preserved.`,
+        dataPreserved: true,
+      };
+    }
+
     const browserRaw = adapters.storage.getItem(adapters.storageKey);
 
-    if (nativeRaw) {
+    if (nativeRes.data !== null) {
+      if (!isValidWorkspaceJson(nativeRes.data)) {
+        return {
+          status: 'recovery_required',
+          reason: 'corrupted_workspace',
+          message:
+            'Stored native workspace data could not be parsed. Your database has been preserved.',
+          dataPreserved: true,
+        };
+      }
       if (browserRaw !== null) {
-        // Remove redundant duplicate plaintext copy from localStorage now that
-        // DPAPI-protected native SQLite holds the authoritative state.
+        // Safe to scrub redundant localStorage duplicate because DPAPI SQLite already holds valid data.
         adapters.storage.removeItem(adapters.storageKey);
       }
-      return nativeRaw;
+      return { status: 'ok', workspaceJson: nativeRes.data };
     }
 
-    if (browserRaw) {
+    if (browserRaw !== null && browserRaw.length > 0) {
       let unsealed = browserRaw;
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(browserRaw) as unknown;
-        if (isSealedWorkspaceEnvelope(parsed)) {
-          unsealed = await unsealWorkspacePayload(parsed, keyProvider);
-        }
+        parsed = JSON.parse(browserRaw);
       } catch {
-        return null;
+        return {
+          status: 'recovery_required',
+          reason: 'corrupted_workspace',
+          message:
+            'Legacy local workspace data is malformed and could not be migrated. Your stored data has been preserved.',
+          dataPreserved: true,
+        };
       }
-      const migrated = await adapters.saveNative(unsealed);
-      if (migrated) {
-        adapters.storage.removeItem(adapters.storageKey);
+
+      if (isSealedWorkspaceEnvelope(parsed)) {
+        const unsealRes = await unsealBrowserEnvelopeResult(parsed, keyProvider);
+        if (unsealRes.status !== 'ok') return unsealRes;
+        unsealed = unsealRes.workspaceJson;
+      } else if (!isLegacyWorkspaceObject(parsed)) {
+        return {
+          status: 'recovery_required',
+          reason: 'corrupted_workspace',
+          message:
+            'Unrecognized local workspace data found during migration. Your stored data has been preserved.',
+          dataPreserved: true,
+        };
       }
-      return unsealed;
+
+      const saveRes = await adapters.saveNative(unsealed);
+      if (!saveRes.ok) {
+        return {
+          status: 'recovery_required',
+          reason: 'migration_failed',
+          message: `Failed to migrate existing workspace to secure DPAPI storage: ${saveRes.error}. Your original workspace data has been preserved.`,
+          dataPreserved: true,
+        };
+      }
+
+      const verifyRes = await adapters.loadNative();
+      if (!verifyRes.ok || verifyRes.data !== unsealed) {
+        return {
+          status: 'recovery_required',
+          reason: 'migration_failed',
+          message:
+            'Secure DPAPI migration verification failed. Your original workspace data has been preserved.',
+          dataPreserved: true,
+        };
+      }
+
+      adapters.storage.removeItem(adapters.storageKey);
+      return { status: 'ok', workspaceJson: unsealed };
     }
 
-    return null;
+    return { status: 'empty' };
   }
 
   // Browser mode
   const raw = adapters.storage.getItem(adapters.storageKey);
-  if (!raw) return null;
+  if (raw === null || raw.length === 0) {
+    return { status: 'empty' };
+  }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return {
+      status: 'recovery_required',
+      reason: 'corrupted_workspace',
+      message:
+        'Existing local workspace data is corrupted and cannot be parsed. Your stored data has been preserved.',
+      dataPreserved: true,
+    };
   }
 
   if (isSealedWorkspaceEnvelope(parsed)) {
-    return unsealWorkspacePayload(parsed, keyProvider);
+    return unsealBrowserEnvelopeResult(parsed, keyProvider);
   }
 
-  // Legacy plaintext workspace: preserve existing user data and immediately
-  // upgrade it to a sealed envelope in-place if the keystore is available.
-  if (
-    parsed &&
-    typeof parsed === 'object' &&
-    'identity' in parsed &&
-    'rooms' in parsed
-  ) {
+  if (isLegacyWorkspaceObject(parsed)) {
+    // Task 2: Must migrate and verify encrypted persistence before running.
+    // Never fall back to operating with unencrypted legacy plaintext data.
     try {
       const sealed = await sealWorkspacePayload(raw, keyProvider);
-      adapters.storage.setItem(adapters.storageKey, JSON.stringify(sealed));
-    } catch {
-      // Keep returning the legacy data without deleting it if IndexedDB is unavailable.
+      const sealedSerialized = JSON.stringify(sealed);
+      adapters.storage.setItem(adapters.storageKey, sealedSerialized);
+
+      const readBack = adapters.storage.getItem(adapters.storageKey);
+      if (!readBack) {
+        throw new Error('Verification read-back returned empty storage');
+      }
+      const readBackParsed = JSON.parse(readBack) as unknown;
+      if (!isSealedWorkspaceEnvelope(readBackParsed)) {
+        throw new Error('Verification read-back is not a valid sealed envelope');
+      }
+      const roundtrip = await unsealWorkspacePayload(readBackParsed, keyProvider);
+      if (roundtrip !== raw) {
+        throw new Error('Verification roundtrip mismatch');
+      }
+      return { status: 'ok', workspaceJson: raw };
+    } catch (err) {
+      // Ensure original plaintext data is preserved if write verification failed.
+      try {
+        if (adapters.storage.getItem(adapters.storageKey) !== raw) {
+          adapters.storage.setItem(adapters.storageKey, raw);
+        }
+      } catch {
+        // Ignore secondary write error if storage quota was the root cause.
+      }
+      const detail = err instanceof Error ? err.message : 'Unknown encryption error';
+      return {
+        status: 'recovery_required',
+        reason: 'migration_failed',
+        message: `Secure local storage could not be initialized for your existing workspace (${detail}). Your original workspace data has been preserved and insecure plaintext mode is blocked.`,
+        dataPreserved: true,
+      };
     }
-    return raw;
   }
 
-  return null;
+  return {
+    status: 'recovery_required',
+    reason: 'corrupted_workspace',
+    message:
+      'Unrecognized workspace data exists in local storage. Your stored data has been preserved.',
+    dataPreserved: true,
+  };
 }
 
 /**
@@ -275,11 +465,11 @@ export async function saveProtectedWorkspace(
   const keyProvider = adapters.keyProvider ?? indexedDbWrapKeyProvider;
 
   if (adapters.isTauri) {
-    const ok = await adapters.saveNative(workspaceJson);
-    if (!ok) {
+    const res = await adapters.saveNative(workspaceJson);
+    if (!res.ok) {
       return {
         ok: false,
-        error: 'Failed to save encrypted workspace to local DPAPI store.',
+        error: `Failed to save encrypted workspace to local DPAPI store: ${res.error}`,
       };
     }
     if (adapters.storage.getItem(adapters.storageKey) !== null) {

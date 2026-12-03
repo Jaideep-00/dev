@@ -39,23 +39,50 @@ export async function listNativeWindowsAdapters(): Promise<NetworkInterfaceCandi
   }
 }
 
-export async function loadNativeWorkspace(): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
+export type NativeLoadResult =
+  | { ok: true; data: string | null }
+  | { ok: false; error: string };
+
+export type NativeSaveResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export async function loadNativeWorkspaceResult(): Promise<NativeLoadResult> {
+  if (!isTauriRuntime()) return { ok: true, data: null };
   try {
-    return await invoke<string | null>('load_workspace');
-  } catch {
-    return null;
+    const data = await invoke<string | null>('load_workspace');
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
-export async function saveNativeWorkspace(workspaceJson: string): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+export async function saveNativeWorkspaceResult(workspaceJson: string): Promise<NativeSaveResult> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Tauri native runtime is unavailable' };
+  }
   try {
     await invoke('save_workspace', { workspaceJson });
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function loadNativeWorkspace(): Promise<string | null> {
+  const res = await loadNativeWorkspaceResult();
+  return res.ok ? res.data : null;
+}
+
+export async function saveNativeWorkspace(workspaceJson: string): Promise<boolean> {
+  const res = await saveNativeWorkspaceResult(workspaceJson);
+  return res.ok;
 }
 
 export async function clearNativeWorkspace(): Promise<void> {

@@ -75,12 +75,13 @@ import {
   deleteNativeRoomFts,
   indexNativeMessageFts,
   isTauriRuntime,
-  loadNativeWorkspace,
-  saveNativeWorkspace,
+  loadNativeWorkspaceResult,
+  saveNativeWorkspaceResult,
 } from './engine/tauriBridge';
 import {
   loadProtectedWorkspace,
   saveProtectedWorkspace,
+  type WorkspaceLoadReason,
 } from './engine/localStorageCrypto';
 import {
   buildHaveSummary,
@@ -135,6 +136,12 @@ const CODE_LANGUAGES = ['rust', 'typescript', 'sql', 'powershell', 'bash', 'json
 
 export default function App() {
   const [ready, setReady] = useState(false);
+  const [storageRecovery, setStorageRecovery] = useState<{
+    reason: WorkspaceLoadReason;
+    message: string;
+    dataPreserved: boolean;
+  } | null>(null);
+  const [confirmResetChecked, setConfirmResetChecked] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [screen, setScreen] = useState<ScreenKind>('room');
   const [identity, setIdentity] = useState<LocalIdentity | null>(null);
@@ -291,55 +298,90 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  const runWorkspaceBoot = useCallback(async (isCancelled?: () => boolean) => {
+    try {
+      const result = await loadProtectedWorkspace({
+        isTauri: isTauriRuntime(),
+        storageKey: STORAGE_KEY,
+        storage: localStorage,
+        loadNative: loadNativeWorkspaceResult,
+        saveNative: saveNativeWorkspaceResult,
+      });
+      if (isCancelled?.()) return;
+
+      if (result.status === 'ok') {
+        const parsed = JSON.parse(result.workspaceJson) as PersistedWorkspace;
+        if (parsed.identity && parsed.rooms) {
+          setStorageRecovery(null);
+          setConfirmResetChecked(false);
+          setTheme(parsed.theme ?? 'dark');
+          setIdentity(parsed.identity);
+          setRooms(parsed.rooms);
+          setActiveRoomId(parsed.activeRoomId ?? Object.keys(parsed.rooms)[0] ?? null);
+          setDiagnostics(parsed.diagnostics ?? INITIAL_DIAGNOSTICS);
+          setReady(true);
+          return;
+        }
+        setStorageRecovery({
+          reason: 'corrupted_workspace',
+          message:
+            'Stored workspace data is missing required identity or room fields. Your existing data has been preserved.',
+          dataPreserved: true,
+        });
+        setIdentity(null);
+        setReady(true);
+        return;
+      }
+
+      if (result.status === 'recovery_required') {
+        setStorageRecovery({
+          reason: result.reason,
+          message: result.message,
+          dataPreserved: result.dataPreserved,
+        });
+        setIdentity(null);
+        setReady(true);
+        return;
+      }
+    } catch (err) {
+      if (isCancelled?.()) return;
+      setStorageRecovery({
+        reason: 'corrupted_workspace',
+        message:
+          err instanceof Error
+            ? `Unable to load protected local workspace: ${err.message}`
+            : 'Unable to load protected local workspace. Existing data has been preserved.',
+        dataPreserved: true,
+      });
+      setIdentity(null);
+      setReady(true);
+      return;
+    }
+
+    // First launch (truly empty storage): wait for the user to choose a display name.
+    if (!isCancelled?.()) {
+      setStorageRecovery(null);
+      setIdentity(null);
+      setRooms({});
+      setActiveRoomId(null);
+      setDiagnostics(INITIAL_DIAGNOSTICS);
+      setScreen('first-run');
+      setReady(true);
+    }
+  }, []);
+
   // Load persisted workspace (Rust SQLite + Windows DPAPI in Tauri, or AES-GCM sealed storage in browser)
   useEffect(() => {
     let cancelled = false;
-    async function boot() {
-      try {
-        const raw = await loadProtectedWorkspace({
-          isTauri: isTauriRuntime(),
-          storageKey: STORAGE_KEY,
-          storage: localStorage,
-          loadNative: loadNativeWorkspace,
-          saveNative: saveNativeWorkspace,
-        });
-        if (raw) {
-          const parsed = JSON.parse(raw) as PersistedWorkspace;
-          if (parsed.identity && parsed.rooms) {
-            if (!cancelled) {
-              setTheme(parsed.theme ?? 'dark');
-              setIdentity(parsed.identity);
-              setRooms(parsed.rooms);
-              setActiveRoomId(parsed.activeRoomId ?? Object.keys(parsed.rooms)[0] ?? null);
-              setDiagnostics(parsed.diagnostics ?? INITIAL_DIAGNOSTICS);
-              setReady(true);
-            }
-            return;
-          }
-        }
-      } catch {
-        // fall through to clean seed without deleting existing storage
-      }
-
-      // First launch: wait for the user to choose a display name.
-      if (!cancelled) {
-        setIdentity(null);
-        setRooms({});
-        setActiveRoomId(null);
-        setDiagnostics(INITIAL_DIAGNOSTICS);
-        setScreen('first-run');
-        setReady(true);
-      }
-    }
-    void boot();
+    void runWorkspaceBoot(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [runWorkspaceBoot]);
 
   // Persist workspace to Rust SQLite + DPAPI (Tauri) or sealed browser storage (never duplicate plaintext in localStorage)
   useEffect(() => {
-    if (!ready || !identity) return;
+    if (!ready || !identity || storageRecovery) return;
     try {
       const payload: PersistedWorkspace = {
         theme,
@@ -355,8 +397,8 @@ export default function App() {
             isTauri: isTauriRuntime(),
             storageKey: STORAGE_KEY,
             storage: localStorage,
-            loadNative: loadNativeWorkspace,
-            saveNative: saveNativeWorkspace,
+            loadNative: loadNativeWorkspaceResult,
+            saveNative: saveNativeWorkspaceResult,
           });
           if (!res.ok && res.error) {
             setComposerNotice(res.error);
@@ -368,7 +410,7 @@ export default function App() {
     } catch {
       // ignore serialization errors
     }
-  }, [ready, theme, identity, rooms, activeRoomId, diagnostics]);
+  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics]);
 
   const pulseSync = useCallback((roomId: RoomId) => {
     setSyncingRooms((prev) => ({ ...prev, [roomId]: true }));
@@ -1903,13 +1945,54 @@ export default function App() {
   }
 
   async function handleFirstRunComplete(newName: string) {
+    if (storageRecovery) {
+      throw new Error(
+        'Cannot create a new workspace while existing local storage is awaiting recovery or reset.',
+      );
+    }
     const fresh = await createInitialWorkspace(newName);
+    const initialPayload: PersistedWorkspace = {
+      theme,
+      identity: fresh.identity,
+      rooms: fresh.rooms,
+      activeRoomId: fresh.activeRoomId,
+      diagnostics: INITIAL_DIAGNOSTICS,
+    };
+    const saveRes = await saveProtectedWorkspace(JSON.stringify(initialPayload), {
+      isTauri: isTauriRuntime(),
+      storageKey: STORAGE_KEY,
+      storage: localStorage,
+      loadNative: loadNativeWorkspaceResult,
+      saveNative: saveNativeWorkspaceResult,
+    });
+    if (!saveRes.ok) {
+      throw new Error(
+        saveRes.error ?? 'Secure local storage could not be initialized.',
+      );
+    }
     setIdentity(fresh.identity);
     setRooms(fresh.rooms);
     setActiveRoomId(fresh.activeRoomId);
     setDiagnostics(INITIAL_DIAGNOSTICS);
     setReady(true);
     setScreen('room');
+  }
+
+  async function handleDestructiveRecoveryReset() {
+    if (!confirmResetChecked) return;
+    await persistQueueRef.current;
+    localStorage.removeItem(STORAGE_KEY);
+    if (isTauriRuntime()) {
+      await clearNativeWorkspace();
+    }
+    setStorageRecovery(null);
+    setConfirmResetChecked(false);
+    setIdentity(null);
+    setRooms({});
+    setActiveRoomId(null);
+    setDiagnostics(INITIAL_DIAGNOSTICS);
+    setScreen('first-run');
+    setReady(true);
   }
 
   async function handleResetWorkspace() {
@@ -1927,6 +2010,72 @@ export default function App() {
     setDiagnostics(INITIAL_DIAGNOSTICS);
     setAllPeersOffline(false);
     setScreen('room');
+  }
+
+  if (ready && storageRecovery) {
+    return (
+      <div className="h-full overflow-y-auto px-4 py-8 flex items-start justify-center" style={{ backgroundColor: 'var(--bg)' }}>
+        <div
+          role="alert"
+          className="max-w-[560px] w-full p-6 rounded-[6px] border space-y-5"
+          style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--danger)' }}
+        >
+          <div className="space-y-1.5">
+            <h1 className="text-[20px] font-semibold m-0" style={{ color: 'var(--danger)' }}>
+              Protected local storage recovery required
+            </h1>
+            <p className="text-sm m-0" style={{ color: 'var(--text)' }}>
+              {storageRecovery.message}
+            </p>
+            <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+              Reason code: <code className="font-mono">{storageRecovery.reason}</code> · Normal workspace creation and overwriting are blocked to prevent data loss.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void runWorkspaceBoot()}
+              className="px-4 py-2 text-xs font-semibold rounded-[4px] cursor-pointer"
+              style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+            >
+              Retry recovery
+            </button>
+          </div>
+
+          <div
+            className="p-4 rounded-[4px] border space-y-3"
+            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+          >
+            <h2 className="text-sm font-semibold m-0" style={{ color: 'var(--danger)' }}>
+              Destructive reset (only if recovery is impossible)
+            </h2>
+            <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+              Resetting will permanently erase the preserved local workspace data on this device. Any rooms, keys, and local message history that were not backed up will become inaccessible.
+            </p>
+            <label className="flex items-start gap-2 text-xs cursor-pointer" style={{ color: 'var(--text)' }}>
+              <input
+                type="checkbox"
+                checked={confirmResetChecked}
+                onChange={(e) => setConfirmResetChecked(e.target.checked)}
+              />
+              <span>
+                I understand that erasing local storage will permanently destroy my existing inaccessible workspace data on this device.
+              </span>
+            </label>
+            <button
+              type="button"
+              disabled={!confirmResetChecked}
+              onClick={() => void handleDestructiveRecoveryReset()}
+              className="px-3.5 py-2 text-xs font-semibold rounded-[4px] border cursor-pointer disabled:opacity-45"
+              style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+            >
+              Erase local data &amp; start fresh
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (ready && !identity && screen === 'first-run') {

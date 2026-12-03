@@ -69,7 +69,7 @@ impl LocalStore {
         }
         let conn = Connection::open(path)?;
         let fts_conn = Connection::open_in_memory()?;
-        let store = Self { conn, fts_conn };
+        let mut store = Self { conn, fts_conn };
         store.init_schema()?;
         store.migrate_legacy_plaintext_index()?;
         store.hydrate_memory_fts()?;
@@ -79,7 +79,7 @@ impl LocalStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         let fts_conn = Connection::open_in_memory()?;
-        let store = Self { conn, fts_conn };
+        let mut store = Self { conn, fts_conn };
         store.init_schema()?;
         store.migrate_legacy_plaintext_index()?;
         store.hydrate_memory_fts()?;
@@ -131,10 +131,12 @@ impl LocalStore {
         Ok(count > 0)
     }
 
-    /// Migrates any legacy plaintext `message_index` rows into DPAPI-protected
-    /// `protected_message_index` without deleting user data, then drops the
-    /// plaintext `message_index` and `messages_fts` tables from disk and vacuums.
-    fn migrate_legacy_plaintext_index(&self) -> Result<(), StoreError> {
+    /// Atomically migrates any legacy plaintext `message_index` rows into
+    /// DPAPI-protected `protected_message_index` without deleting user data,
+    /// then drops the plaintext `message_index` and `messages_fts` tables from
+    /// disk and vacuums. If encryption fails on any row, the transaction rolls
+    /// back and legacy data remains intact.
+    fn migrate_legacy_plaintext_index(&mut self) -> Result<(), StoreError> {
         let has_legacy_index = self.table_exists("message_index")?;
         let has_legacy_fts = self.table_exists("messages_fts")?;
 
@@ -142,8 +144,9 @@ impl LocalStore {
             return Ok(());
         }
 
+        let tx = self.conn.transaction()?;
         if has_legacy_index {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT message_id, room_id, author_name, body FROM message_index",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -164,7 +167,7 @@ impl LocalStore {
             for (message_id, room_id, author_name, body) in migrated {
                 let payload_bytes = encode_protected_payload(&author_name, &body)?;
                 let protected = protect_secret(&payload_bytes)?;
-                self.conn.execute(
+                tx.execute(
                     r#"
                     INSERT OR IGNORE INTO protected_message_index (message_id, room_id, protected_payload)
                     VALUES (?1, ?2, ?3)
@@ -174,10 +177,16 @@ impl LocalStore {
             }
         }
 
-        self.conn.execute_batch(
+        tx.execute_batch(
             r#"
             DROP TABLE IF EXISTS messages_fts;
             DROP TABLE IF EXISTS message_index;
+            "#,
+        )?;
+        tx.commit()?;
+
+        self.conn.execute_batch(
+            r#"
             PRAGMA wal_checkpoint(TRUNCATE);
             VACUUM;
             "#,
@@ -199,8 +208,12 @@ impl LocalStore {
 
         for row in rows {
             let (message_id, room_id, blob) = row?;
-            let Ok(raw) = unprotect_secret(&blob) else {
-                continue;
+            let raw = match unprotect_secret(&blob) {
+                Ok(bytes) => bytes,
+                Err(err @ devchat_crypto::CryptoError::UnsupportedPlatform) => {
+                    return Err(StoreError::Crypto(err));
+                }
+                Err(_) => continue,
             };
             let Ok((author_name, body)) = decode_protected_payload(&raw) else {
                 continue;
@@ -463,5 +476,18 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn corrupted_workspace_blob_fails_closed_with_error() {
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO workspace_state (id, protected_blob, updated_at_ms) VALUES (1, ?1, 1)",
+                params![b"corrupted-not-dpapi-bytes".to_vec()],
+            )
+            .unwrap();
+        assert!(store.load_workspace_json().is_err());
     }
 }

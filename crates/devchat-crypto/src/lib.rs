@@ -27,6 +27,8 @@ pub enum CryptoError {
     DecryptionFailed,
     #[error("Windows DPAPI protection failed")]
     DpapiFailed,
+    #[error("secure native storage is unsupported on this platform (Windows DPAPI is required)")]
+    UnsupportedPlatform,
     #[error("invalid backup envelope")]
     InvalidBackup,
 }

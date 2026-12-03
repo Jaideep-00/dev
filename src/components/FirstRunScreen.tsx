@@ -24,8 +24,17 @@ export function FirstRunScreen({ initialName = '', onComplete, onCancel }: First
     }
     setError('');
     setCreating(true);
-    await onComplete(trimmed);
-    setCreating(false);
+    try {
+      await onComplete(trimmed);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Secure local storage could not be initialized.',
+      );
+    } finally {
+      setCreating(false);
+    }
   }
 
   return (

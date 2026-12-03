@@ -15,9 +15,21 @@ use tauri::{Emitter, State};
 use tokio::sync::RwLock;
 
 struct AppState {
-    store: Mutex<LocalStore>,
+    store: Mutex<Result<LocalStore, String>>,
     db_path: PathBuf,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
+}
+
+fn with_store<T>(
+    state: &State<'_, AppState>,
+    op: impl FnOnce(&LocalStore) -> Result<T, devchat_store::StoreError>,
+) -> Result<T, String> {
+    let guard = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    let store = guard.as_ref().map_err(|err| err.clone())?;
+    op(store).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,31 +90,33 @@ fn list_windows_adapters() -> Vec<NetworkInterfaceCandidate> {
 
 #[tauri::command]
 fn load_workspace(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
-    store.load_workspace_json().map_err(|e| e.to_string())
+    with_store(&state, |store| store.load_workspace_json())
 }
 
 #[tauri::command]
 fn save_workspace(state: State<'_, AppState>, workspace_json: String) -> Result<(), String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
-    store
-        .save_workspace_json(&workspace_json, unix_now_ms())
-        .map_err(|e| e.to_string())
+    with_store(&state, |store| {
+        store.save_workspace_json(&workspace_json, unix_now_ms())
+    })
 }
 
 #[tauri::command]
 fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
-    let store = state
+    let mut guard = state
         .store
         .lock()
         .map_err(|_| "store lock poisoned".to_string())?;
-    store.clear_workspace().map_err(|e| e.to_string())
+    match guard.as_ref() {
+        Ok(store) => store.clear_workspace().map_err(|e| e.to_string()),
+        Err(_) => {
+            if state.db_path.exists() {
+                std::fs::remove_file(&state.db_path).map_err(|e| e.to_string())?;
+            }
+            let reopened = LocalStore::open(&state.db_path).map_err(|e| e.to_string())?;
+            *guard = Ok(reopened);
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
@@ -113,13 +127,9 @@ fn index_message_fts(
     author_name: String,
     body: String,
 ) -> Result<(), String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
-    store
-        .index_message(&message_id, &room_id, &author_name, &body)
-        .map_err(|e| e.to_string())
+    with_store(&state, |store| {
+        store.index_message(&message_id, &room_id, &author_name, &body)
+    })
 }
 
 #[tauri::command]
@@ -129,24 +139,14 @@ fn search_room_fts(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<FtsSearchHit>, String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
-    store
-        .search_room_fts(&room_id, &query, limit.unwrap_or(50))
-        .map_err(|e| e.to_string())
+    with_store(&state, |store| {
+        store.search_room_fts(&room_id, &query, limit.unwrap_or(50))
+    })
 }
 
 #[tauri::command]
 fn delete_room_fts(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
-    store
-        .delete_room_messages(&room_id)
-        .map_err(|e| e.to_string())
+    with_store(&state, |store| store.delete_room_messages(&room_id))
 }
 
 #[tauri::command]
@@ -195,8 +195,7 @@ fn save_attachment_to_downloads(raw_name: String, contents_utf8: String) -> Resu
 pub fn run() {
     let db_path = default_db_path();
     let store = LocalStore::open(&db_path)
-        .or_else(|_| LocalStore::open_in_memory())
-        .expect("failed to initialize local SQLite store");
+        .map_err(|e| format!("Failed to open protected local database: {e}"));
 
     let lan_mesh = Arc::new(RwLock::new(None));
     let lan_mesh_setup = Arc::clone(&lan_mesh);

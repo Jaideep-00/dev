@@ -222,3 +222,40 @@ export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return bytesToHex(new Uint8Array(digest));
 }
+
+/** Real AES-256-GCM room message decryption with AAD verification. */
+export async function decryptRoomPayload(
+  roomKeyBase64: string,
+  aad: string,
+  ciphertextHex: string,
+): Promise<string> {
+  const keyBytes = base64ToBytes(roomKeyBase64);
+  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+  
+  const combined = new Uint8Array(ciphertextHex.length / 2);
+  for (let i = 0; i < combined.length; i++) {
+    combined[i] = parseInt(ciphertextHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  
+  if (combined.length < 12 + 16) {
+    throw new Error('Ciphertext too short for AES-GCM (need IV + tag)');
+  }
+  
+  const iv = combined.slice(0, 12);
+  const ct = combined.slice(12);
+  
+  try {
+    const plain = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv,
+        additionalData: new TextEncoder().encode(aad),
+      },
+      cryptoKey,
+      ct,
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    throw new Error('AES-GCM decryption failed: invalid key, corrupted ciphertext, or AAD mismatch');
+  }
+}

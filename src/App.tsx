@@ -31,6 +31,7 @@ import { ShortcutsDialog } from './components/ShortcutsDialog';
 import { StatusDot } from './components/StatusDot';
 import { createClock, tickLocal } from './engine/clock';
 import {
+  decryptRoomPayload,
   encryptRoomPayload,
   generateIdentityKeypair,
   generateRoomKeyBase64,
@@ -335,6 +336,9 @@ export default function App() {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
         const member = room.members[pkt.message.authorId];
+        if (!member) return;
+        const epochKey = room.keys[pkt.message.epoch];
+        if (!epochKey) return;
         const aad = `${pkt.message.roomId}:${pkt.message.epoch}:${pkt.message.authorId}:${pkt.message.sequence}`;
 
         void (async () => {
@@ -345,15 +349,53 @@ export default function App() {
                 pkt.message.signatureHex,
               )
             : false;
+          if (!sigValid) {
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target) return prev;
+              const res = ingestMessage(
+                target,
+                stateRef.current.diagnostics,
+                pkt.message,
+                false,
+                false,
+              );
+              setDiagnostics(res.diagnostics);
+              return prev;
+            });
+            return;
+          }
+
+          let decryptedBody: string;
+          try {
+            decryptedBody = await decryptRoomPayload(epochKey.keyBase64, aad, pkt.message.ciphertextHex);
+          } catch {
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target) return prev;
+              const res = ingestMessage(
+                target,
+                stateRef.current.diagnostics,
+                pkt.message,
+                false,
+                false,
+              );
+              setDiagnostics(res.diagnostics);
+              return prev;
+            });
+            return;
+          }
+
           const isViewing = currentScreen === 'room' && currentActive === pkt.roomId;
+          const messageForIngest = { ...pkt.message, body: decryptedBody };
           setRooms((prev) => {
             const target = prev[pkt.roomId];
             if (!target) return prev;
             const res = ingestMessage(
               target,
               stateRef.current.diagnostics,
-              pkt.message,
-              sigValid,
+              messageForIngest,
+              true,
               isViewing,
             );
             setDiagnostics(res.diagnostics);
@@ -388,11 +430,13 @@ export default function App() {
           for (let seq = w.start; seq <= w.end; seq++) {
             const msg = room.messages[`${w.authorId}:${seq}`];
             if (msg) {
+              // Wire format: exclude plaintext body, only send ciphertext + metadata
+              const wireMsg: Message = { ...msg, body: '' };
               mesh.send({
                 type: 'data',
                 senderId: me.authorId,
                 roomId: room.roomId,
-                message: msg,
+                message: wireMsg,
               });
             }
           }
@@ -883,11 +927,13 @@ export default function App() {
     }
 
     // Broadcast to any live tabs or native LAN UDP peers
+    // Wire format: exclude plaintext body, only send ciphertext + metadata
+    const wireMsg: Message = { ...msg, body: '' };
     meshRef.current?.send({
       type: 'data',
       senderId: identity.authorId,
       roomId,
-      message: msg,
+      message: wireMsg,
     });
 
     if (connectedPeers > 0) {

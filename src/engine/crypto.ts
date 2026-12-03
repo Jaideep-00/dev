@@ -105,7 +105,7 @@ export async function encryptRoomPayload(
   aad: string,
   plaintext: string,
 ): Promise<string> {
-  const keyBytes = base64ToBytes(roomKeyBase64);
+  const keyBytes = base64ToBytes(roomKeyBase64) as BufferSource;
   const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
@@ -130,7 +130,7 @@ export async function deriveDiscoveryToken(
   nowMs: number = Date.now(),
 ): Promise<string> {
   const windowId = Math.floor(nowMs / 1000 / 300);
-  const keyBytes = base64ToBytes(roomKeyBase64);
+  const keyBytes = base64ToBytes(roomKeyBase64) as BufferSource;
   const hmacKey = await crypto.subtle.importKey(
     'raw',
     keyBytes,
@@ -195,9 +195,9 @@ export async function importEncryptedIdentityBackup(
   if (backup.format !== 'devchat-identity-backup-v1') {
     throw new Error('Unrecognized backup file format.');
   }
-  const salt = base64ToBytes(backup.saltBase64);
-  const iv = base64ToBytes(backup.ivBase64);
-  const ct = base64ToBytes(backup.ciphertextBase64);
+  const salt = base64ToBytes(backup.saltBase64) as BufferSource;
+  const iv = base64ToBytes(backup.ivBase64) as BufferSource;
+  const ct = base64ToBytes(backup.ciphertextBase64) as BufferSource;
 
   const baseKey = await crypto.subtle.importKey(
     'raw',
@@ -229,12 +229,48 @@ export async function decryptRoomPayload(
   aad: string,
   ciphertextHex: string,
 ): Promise<string> {
-  const keyBytes = base64ToBytes(roomKeyBase64);
-  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+  // Validate room key: must be valid base64, 32 bytes when decoded
+  let keyBytes: Uint8Array;
+  try {
+    keyBytes = base64ToBytes(roomKeyBase64) as Uint8Array;
+  } catch {
+    throw new Error('Invalid room key: not valid base64');
+  }
+  if (keyBytes.length !== 32) {
+    throw new Error('Invalid room key: must be 32 bytes (256 bits)');
+  }
+  
+  // Validate ciphertext hex format
+  if (typeof ciphertextHex !== 'string' || ciphertextHex.length === 0) {
+    throw new Error('Invalid ciphertext: empty or not a string');
+  }
+  if (ciphertextHex.length % 2 !== 0) {
+    throw new Error('Invalid ciphertext: hex string must have even length');
+  }
+  if (!/^[0-9a-fA-F]+$/.test(ciphertextHex)) {
+    throw new Error('Invalid ciphertext: contains non-hex characters');
+  }
+  
+  // Validate length bounds: min 12 (IV) + 16 (tag) = 28 bytes = 56 hex chars
+  // Max reasonable: 64KB plaintext + 12 IV + 16 tag = ~131KB = ~262K hex chars
+  const minHexLen = (12 + 16) * 2;
+  const maxHexLen = (64 * 1024 + 12 + 16) * 2;
+  if (ciphertextHex.length < minHexLen) {
+    throw new Error(`Ciphertext too short: minimum ${minHexLen} hex chars (IV + tag)`);
+  }
+  if (ciphertextHex.length > maxHexLen) {
+    throw new Error(`Ciphertext too long: maximum ${maxHexLen} hex chars`);
+  }
+  
+  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes as BufferSource, 'AES-GCM', false, ['decrypt']);
   
   const combined = new Uint8Array(ciphertextHex.length / 2);
   for (let i = 0; i < combined.length; i++) {
-    combined[i] = parseInt(ciphertextHex.slice(i * 2, i * 2 + 2), 16);
+    const byteVal = parseInt(ciphertextHex.slice(i * 2, i * 2 + 2), 16);
+    if (isNaN(byteVal)) {
+      throw new Error('Invalid ciphertext: failed to parse hex byte');
+    }
+    combined[i] = byteVal;
   }
   
   if (combined.length < 12 + 16) {
@@ -243,6 +279,11 @@ export async function decryptRoomPayload(
   
   const iv = combined.slice(0, 12);
   const ct = combined.slice(12);
+  
+  // Validate AAD is a non-empty string
+  if (typeof aad !== 'string' || aad.length === 0) {
+    throw new Error('Invalid AAD: must be non-empty string');
+  }
   
   try {
     const plain = await crypto.subtle.decrypt(

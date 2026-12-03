@@ -37,11 +37,10 @@ import {
   generateRoomKeyBase64,
   randomRoomId,
   sha256Hex,
-  signPayload,
-  verifyPayload,
 } from './engine/crypto';
 import { generateJoinCode } from './engine/joinCode';
-import { BrowserLanMesh, type LanWirePacket } from './engine/lanChannel';
+import { signMessage, verifyMessage } from './engine/messageAuth';
+import { BrowserLanMesh, type LanWirePacket, buildDataPacket, wireMessageToMessage } from './engine/lanChannel';
 import { nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
 import {
   createInitialWorkspace,
@@ -343,20 +342,19 @@ export default function App() {
 
         void (async () => {
           const sigValid = member?.publicKeyJwk
-            ? await verifyPayload(
-                member.publicKeyJwk,
-                `${aad}:${pkt.message.ciphertextHex}`,
-                pkt.message.signatureHex,
-              )
+            ? await verifyMessage(member.publicKeyJwk, pkt.message, pkt.message.signatureHex)
             : false;
           if (!sigValid) {
             setRooms((prev) => {
               const target = prev[pkt.roomId];
               if (!target) return prev;
+              // Create a minimal message for diagnostics tracking
+              const wireMsg = pkt.message;
+              const msgForDiag = wireMessageToMessage(wireMsg, '');
               const res = ingestMessage(
                 target,
                 stateRef.current.diagnostics,
-                pkt.message,
+                msgForDiag,
                 false,
                 false,
               );
@@ -373,10 +371,12 @@ export default function App() {
             setRooms((prev) => {
               const target = prev[pkt.roomId];
               if (!target) return prev;
+              const wireMsg = pkt.message;
+              const msgForDiag = wireMessageToMessage(wireMsg, '');
               const res = ingestMessage(
                 target,
                 stateRef.current.diagnostics,
-                pkt.message,
+                msgForDiag,
                 false,
                 false,
               );
@@ -387,7 +387,7 @@ export default function App() {
           }
 
           const isViewing = currentScreen === 'room' && currentActive === pkt.roomId;
-          const messageForIngest = { ...pkt.message, body: decryptedBody };
+          const messageForIngest = wireMessageToMessage(pkt.message, decryptedBody);
           setRooms((prev) => {
             const target = prev[pkt.roomId];
             if (!target) return prev;
@@ -430,14 +430,8 @@ export default function App() {
           for (let seq = w.start; seq <= w.end; seq++) {
             const msg = room.messages[`${w.authorId}:${seq}`];
             if (msg) {
-              // Wire format: exclude plaintext body, only send ciphertext + metadata
-              const wireMsg: Message = { ...msg, body: '' };
-              mesh.send({
-                type: 'data',
-                senderId: me.authorId,
-                roomId: room.roomId,
-                message: wireMsg,
-              });
+              // Wire format: use dedicated LanWireMessage type (no plaintext body)
+              mesh.send(buildDataPacket(me.authorId, room.roomId, msg));
             }
           }
         }
@@ -781,7 +775,6 @@ export default function App() {
         joinedRoom.clock = hlc;
         const aad = `${joinedRoom.roomId}:1:${hostMember.id}:${seq}`;
         const ct = await encryptRoomPayload(roomKey, aad, pm.body);
-        const sig = await signPayload(hostKey.privateKeyJwk, `${aad}:${ct}`);
         const msg: Message = {
           id: `${hostMember.id}:${seq}`,
           roomId: joinedRoom.roomId,
@@ -793,10 +786,11 @@ export default function App() {
           kind: pm.kind,
           body: pm.body,
           ciphertextHex: ct,
-          signatureHex: sig,
+          signatureHex: '',
           verified: true,
           deliveredTo: 2,
         };
+        msg.signatureHex = await signMessage(hostKey.privateKeyJwk, msg);
         joinedRoom.messages[msg.id] = msg;
         const prevLog = joinedRoom.logs[hostMember.id] ?? createEmptyLogState();
         joinedRoom.logs[hostMember.id] = recordSequence(prevLog, seq).next;
@@ -810,7 +804,6 @@ export default function App() {
       const joinBody = `${identity.displayName} joined via PAKE handshake (${manualAddr ? `manual ${manualAddr}` : 'mDNS LAN'}).`;
       const aad = `${joinedRoom.roomId}:1:${hostMember.id}:${joinSeq}`;
       const ct = await encryptRoomPayload(roomKey, aad, joinBody);
-      const sig = await signPayload(hostKey.privateKeyJwk, `${aad}:${ct}`);
       const joinMsg: Message = {
         id: `${hostMember.id}:${joinSeq}`,
         roomId: joinedRoom.roomId,
@@ -822,10 +815,11 @@ export default function App() {
         kind: { type: 'system_join', memberName: identity.displayName },
         body: joinBody,
         ciphertextHex: ct,
-        signatureHex: sig,
+        signatureHex: '',
         verified: true,
         deliveredTo: 2,
       };
+      joinMsg.signatureHex = await signMessage(hostKey.privateKeyJwk, joinMsg);
       joinedRoom.messages[joinMsg.id] = joinMsg;
       joinedRoom.logs[hostMember.id] = recordSequence(
         joinedRoom.logs[hostMember.id] ?? createEmptyLogState(),
@@ -889,7 +883,6 @@ export default function App() {
     const aad = `${room.roomId}:${room.currentEpoch}:${identity.authorId}:${seq}`;
     const roomKey = room.keys[room.currentEpoch].keyBase64;
     const ciphertextHex = await encryptRoomPayload(roomKey, aad, body);
-    const signatureHex = await signPayload(identity.privateKeyJwk, `${aad}:${ciphertextHex}`);
 
     const connectedPeers = allPeersOffline ? 0 : getConnectedPeerCount(room, identity.authorId);
     const msg: Message = {
@@ -903,10 +896,11 @@ export default function App() {
       kind,
       body,
       ciphertextHex,
-      signatureHex,
+      signatureHex: '',
       verified: true,
       deliveredTo: 1 + connectedPeers,
     };
+    msg.signatureHex = await signMessage(identity.privateKeyJwk, msg);
 
     const prevLog = room.logs[identity.authorId] ?? createEmptyLogState();
     const { next: nextLog } = recordSequence(prevLog, seq);
@@ -927,14 +921,8 @@ export default function App() {
     }
 
     // Broadcast to any live tabs or native LAN UDP peers
-    // Wire format: exclude plaintext body, only send ciphertext + metadata
-    const wireMsg: Message = { ...msg, body: '' };
-    meshRef.current?.send({
-      type: 'data',
-      senderId: identity.authorId,
-      roomId,
-      message: wireMsg,
-    });
+    // Wire format: use dedicated LanWireMessage type (no plaintext body)
+    meshRef.current?.send(buildDataPacket(identity.authorId, roomId, msg));
 
     if (connectedPeers > 0) {
       pulseSync(roomId);
@@ -970,8 +958,7 @@ export default function App() {
         const missingBody = `[Recovered via Want seq #${missingSeq}] Earlier message from ${peer.displayName} that arrived after WiFi reconnect.`;
         const aad = `${roomId}:${currentRoom.currentEpoch}:${peer.id}:${missingSeq}`;
         const ct = await encryptRoomPayload(roomKey, aad, missingBody);
-        const sig = await signPayload(me.privateKeyJwk, `${aad}:${ct}`);
-        held.push({
+        const heldMsg: Message = {
           id: `${peer.id}:${missingSeq}`,
           roomId,
           epoch: currentRoom.currentEpoch,
@@ -982,10 +969,12 @@ export default function App() {
           kind: { type: 'text' },
           body: missingBody,
           ciphertextHex: ct,
-          signatureHex: sig,
+          signatureHex: '',
           verified: true,
           deliveredTo: activeCount,
-        });
+        };
+        heldMsg.signatureHex = await signMessage(me.privateKeyJwk, heldMsg);
+        held.push(heldMsg);
       }
       heldGapMessagesRef.current[roomId] = held;
     }
@@ -994,7 +983,6 @@ export default function App() {
     const hlc = tickLocal(currentRoom.clock, Date.now());
     const aad = `${roomId}:${currentRoom.currentEpoch}:${peer.id}:${deliveredSeq}`;
     const ct = await encryptRoomPayload(roomKey, aad, body);
-    const sig = await signPayload(me.privateKeyJwk, `${aad}:${ct}`);
 
     const msg: Message = {
       id: `${peer.id}:${deliveredSeq}`,
@@ -1007,10 +995,11 @@ export default function App() {
       kind,
       body,
       ciphertextHex: ct,
-      signatureHex: sig,
+      signatureHex: '',
       verified: true,
       deliveredTo: activeCount,
     };
+    msg.signatureHex = await signMessage(me.privateKeyJwk, msg);
 
     const isViewing =
       stateRef.current.screen === 'room' && stateRef.current.activeRoomId === roomId;
@@ -1080,7 +1069,6 @@ export default function App() {
     const body = `Join code reset by room owner. Previous code is now invalid.`;
     const aad = `${room.roomId}:${room.currentEpoch}:${identity.authorId}:${seq}`;
     const ct = await encryptRoomPayload(room.keys[room.currentEpoch].keyBase64, aad, body);
-    const sig = await signPayload(identity.privateKeyJwk, `${aad}:${ct}`);
 
     const sysMsg: Message = {
       id: `${identity.authorId}:${seq}`,
@@ -1093,10 +1081,11 @@ export default function App() {
       kind: { type: 'system_code_reset', epoch: room.currentEpoch },
       body,
       ciphertextHex: ct,
-      signatureHex: sig,
+      signatureHex: '',
       verified: true,
       deliveredTo: getActiveMemberCount(room),
     };
+    sysMsg.signatureHex = await signMessage(identity.privateKeyJwk, sysMsg);
 
     const nextLog = recordSequence(room.logs[identity.authorId] ?? createEmptyLogState(), seq).next;
 
@@ -1131,7 +1120,6 @@ export default function App() {
     const body = `${target.displayName} was removed by ${identity.displayName}. Room key rotated to Epoch ${newEpoch} and join code reset.`;
     const aad = `${room.roomId}:${newEpoch}:${identity.authorId}:${seq}`;
     const ct = await encryptRoomPayload(newKey, aad, body);
-    const sig = await signPayload(identity.privateKeyJwk, `${aad}:${ct}`);
 
     const sysMsg: Message = {
       id: `${identity.authorId}:${seq}`,
@@ -1144,10 +1132,11 @@ export default function App() {
       kind: { type: 'system_removal', removedName: target.displayName, newEpoch },
       body,
       ciphertextHex: ct,
-      signatureHex: sig,
+      signatureHex: '',
       verified: true,
       deliveredTo: Math.max(1, getActiveMemberCount(room) - 1),
     };
+    sysMsg.signatureHex = await signMessage(identity.privateKeyJwk, sysMsg);
 
     const nextLog = recordSequence(room.logs[identity.authorId] ?? createEmptyLogState(), seq).next;
 

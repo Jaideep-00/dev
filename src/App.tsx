@@ -48,7 +48,6 @@ import {
   buildJoinAcceptPacket,
   buildJoinRejectPacket,
   buildKeyRotateAckPacket,
-  buildKeyRotationPacket,
   buildMemberJoinedPacket,
   createJoinRequest,
   createSyncRequest,
@@ -64,6 +63,7 @@ import {
   verifySelfRemovalNotice,
   type JoinRequestPacket,
 } from './engine/keyExchangePackets';
+import { executeMemberRemoval } from './engine/memberRemoval';
 import { nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
 import {
   createInitialWorkspace,
@@ -253,6 +253,8 @@ export default function App() {
   const seenJoinRequestsRef = useRef<Map<string, number>>(new Map());
   // Bounded automatic retry counter for unacknowledged key rotations: `${roomId}:${epoch}` -> attempts.
   const rotationRetryCountRef = useRef<Map<string, number>>(new Map());
+  // Per-room lock preventing concurrent member removals / key rotations.
+  const removingRoomsRef = useRef<Set<RoomId>>(new Set());
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
@@ -741,8 +743,11 @@ export default function App() {
         }
         if (pkt.newEpoch <= room.currentEpoch) {
           if (room.rotationHistory?.[pkt.newEpoch]?.signatureHex === pkt.signatureHex) {
-            // Duplicate retry of an already-applied rotation: re-acknowledge idempotently.
-            if (room.members[me.authorId]?.status === 'active') {
+            // Duplicate retry of an already-applied rotation: re-acknowledge idempotently if active.
+            if (
+              pkt.removedMemberId !== me.authorId &&
+              room.members[me.authorId]?.status === 'active'
+            ) {
               void buildKeyRotateAckPacket({
                 roomId: room.roomId,
                 targetId: room.ownerId,
@@ -753,6 +758,18 @@ export default function App() {
             return;
           }
           setDiagnostics((d) => recordDrop(d, 'stale_epoch'));
+          return;
+        }
+        if (pkt.newEpoch > room.currentEpoch + 1) {
+          // Missed one or more earlier rotations while offline; ask for ordered catch-up.
+          mesh.send(
+            createSyncRequest({
+              senderId: me.authorId,
+              targetId: room.ownerId,
+              roomId: room.roomId,
+              currentEpoch: room.currentEpoch,
+            }),
+          );
           return;
         }
         if (pkt.removedMemberId === me.authorId) {
@@ -768,18 +785,6 @@ export default function App() {
               setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             }
           })();
-          return;
-        }
-        if (pkt.newEpoch > room.currentEpoch + 1) {
-          // Missed one or more earlier rotations while offline; ask for ordered catch-up.
-          mesh.send(
-            createSyncRequest({
-              senderId: me.authorId,
-              targetId: room.ownerId,
-              roomId: room.roomId,
-              currentEpoch: room.currentEpoch,
-            }),
-          );
           return;
         }
         void (async () => {
@@ -1350,7 +1355,11 @@ export default function App() {
     body: string,
   ): Promise<void> {
     if (!identity) return;
-    const room = rooms[roomId];
+    if (removingRoomsRef.current.has(roomId)) {
+      setComposerNotice('Key rotation is in progress; please try again.');
+      return;
+    }
+    const room = stateRef.current.rooms[roomId];
     if (!room) return;
     const selfMember = room.members[identity.authorId];
     if (!selfMember || selfMember.status !== 'active') {
@@ -1552,7 +1561,11 @@ export default function App() {
 
   async function handleResetJoinCode(roomId: RoomId) {
     if (!identity) return;
-    const room = rooms[roomId];
+    if (removingRoomsRef.current.has(roomId)) {
+      setComposerNotice('Key rotation is in progress; please try again.');
+      return;
+    }
+    const room = stateRef.current.rooms[roomId];
     if (!room || room.ownerId !== identity.authorId) return;
 
     const newCode = generateJoinCode();
@@ -1597,102 +1610,57 @@ export default function App() {
   }
 
   async function handleRemoveMember(roomId: RoomId, targetId: AuthorId) {
-    if (!identity) return;
-    const room = rooms[roomId];
-    if (!room || room.ownerId !== identity.authorId) return;
-    if (targetId === room.ownerId) return;
-    const selfMember = room.members[identity.authorId];
-    if (!selfMember || selfMember.status !== 'active') return;
-    const target = room.members[targetId];
-    if (!target || target.status === 'removed') return;
+    const result = await executeMemberRemoval({
+      roomId,
+      targetId,
+      inFlightRooms: removingRoomsRef.current,
+      getIdentity: () => stateRef.current.identity,
+      getRoom: (id) => stateRef.current.rooms[id],
+      commitRoom: (id, validateAndBuild) => {
+        const current = stateRef.current.rooms[id];
+        if (!current) return false;
+        const nextRoom = validateAndBuild(current);
+        if (!nextRoom) return false;
 
-    const newEpoch = room.currentEpoch + 1;
-    const newKey = generateRoomKeyBase64();
-    const newCode = generateJoinCode();
-    const now = Date.now();
-    const hlc = tickLocal(room.clock, now);
-    const seq = room.localNextSeq;
+        // Synchronously advance stateRef so back-to-back calls see the committed
+        // epoch and sequence immediately before React schedules the next render.
+        stateRef.current = {
+          ...stateRef.current,
+          rooms: { ...stateRef.current.rooms, [id]: nextRoom },
+        };
+        setRooms((prev) => {
+          const prevCurrent = prev[id];
+          if (!prevCurrent) return prev;
+          const built = validateAndBuild(prevCurrent);
+          return built ? { ...prev, [id]: built } : prev;
+        });
+        return true;
+      },
+    });
 
-    // Build the per-recipient wrapped rotation before mutating local state. The
-    // removed member is excluded, so they can never unwrap the new epoch key.
-    let rotationPacket: Awaited<ReturnType<typeof buildKeyRotationPacket>>;
-    try {
-      rotationPacket = await buildKeyRotationPacket({
-        room,
-        senderIdentity: identity,
-        removedMemberId: targetId,
-        newEpoch,
-        newKeyBase64: newKey,
-        newJoinCode: newCode,
-      });
-    } catch (err) {
-      setComposerNotice(
-        err instanceof Error ? err.message : 'Unable to rotate the room key.',
-      );
+    if (!result.ok || !result.rotationPacket || !result.systemMessage) {
+      if (result.error) setComposerNotice(result.error);
       return;
     }
 
-    const body = `${target.displayName} was removed by ${identity.displayName}. Room key rotated to Epoch ${newEpoch} and join code reset.`;
-    const aad = `${room.roomId}:${newEpoch}:${identity.authorId}:${seq}`;
-    const ct = await encryptRoomPayload(newKey, aad, body);
-
-    const sysMsg: Message = {
-      id: `${identity.authorId}:${seq}`,
-      roomId: room.roomId,
-      epoch: newEpoch,
-      authorId: identity.authorId,
-      authorName: 'system',
-      sequence: seq,
-      hlc,
-      kind: { type: 'system_removal', removedName: target.displayName, newEpoch },
-      body,
-      ciphertextHex: ct,
-      signatureHex: '',
-      verified: true,
-      deliveredTo: Math.max(1, getActiveMemberCount(room) - 1),
-    };
-    sysMsg.signatureHex = await signMessage(identity.privateKeyJwk, sysMsg);
-
-    const nextLog = recordSequence(room.logs[identity.authorId] ?? createEmptyLogState(), seq).next;
-    const pendingAckIds = Object.values(room.members)
-      .filter((m) => m.status === 'active' && m.id !== identity.authorId && m.id !== targetId)
-      .map((m) => m.id);
-
-    setRooms((prev) => {
-      const current = prev[roomId];
-      if (!current || current.currentEpoch !== room.currentEpoch) return prev;
-      const rotated = applyKeyRotation(
-        current,
-        {
-          roomId,
-          fromEpoch: room.currentEpoch,
-          newEpoch,
-          keyBase64: newKey,
-          joinCode: newCode,
-          removedMemberId: targetId,
-        },
-        now,
-        { packet: rotationPacket, pendingAckIds },
-      );
-      return {
-        ...prev,
-        [roomId]: {
-          ...rotated,
-          clock: hlc,
-          localNextSeq: seq + 1,
-          logs: { ...rotated.logs, [identity.authorId]: nextLog },
-          messages: { ...rotated.messages, [sysMsg.id]: sysMsg },
-        },
-      };
-    });
+    const activeIdentity = stateRef.current.identity;
+    if (!activeIdentity) return;
 
     if (isTauriRuntime()) {
-      void indexNativeMessageFts(sysMsg.id, sysMsg.roomId, sysMsg.authorName, sysMsg.body);
+      void indexNativeMessageFts(
+        result.systemMessage.id,
+        result.systemMessage.roomId,
+        result.systemMessage.authorName,
+        result.systemMessage.body,
+      );
     }
 
-    // Rotation must be sent before the system message encrypted with the new key.
-    meshRef.current?.send(rotationPacket);
-    meshRef.current?.send(buildDataPacket(identity.authorId, roomId, sysMsg));
+    // Rotation and system message are broadcast only after the local state
+    // transition has committed successfully.
+    meshRef.current?.send(result.rotationPacket);
+    meshRef.current?.send(
+      buildDataPacket(activeIdentity.authorId, roomId, result.systemMessage),
+    );
   }
 
   function handleLeaveRoom(roomId: RoomId, _eraseHistory: boolean) {

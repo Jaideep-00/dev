@@ -25,6 +25,7 @@ import {
   verifySelfRemovalNotice,
 } from './keyExchangePackets';
 import { buildDataPacket, validateLanWirePacket, wireMessageToMessage } from './lanChannel';
+import { executeMemberRemoval } from './memberRemoval';
 import { signMessage, verifyMessage } from './messageAuth';
 import { INITIAL_DIAGNOSTICS } from './seed';
 import {
@@ -697,5 +698,466 @@ describe('Phase 4 - Secure Member Removal and Room-Key Rotation', () => {
       expect(raw).not.toContain(canonical(epoch2Code));
       expect(raw).not.toContain(grouped(epoch2Code));
     }
+  });
+});
+
+describe('Phase 4 Fixes - Issue 1: Secure Key Rotation Acknowledgements', () => {
+  let host: LocalIdentity;
+  let bob: LocalIdentity;
+  let carol: LocalIdentity;
+  let dave: LocalIdentity;
+  let mallory: LocalIdentity;
+  let epoch1Key: string;
+  let epoch1Code: string;
+
+  beforeAll(async () => {
+    host = await generateIdentityKeypair('Host');
+    bob = await generateIdentityKeypair('Bob');
+    carol = await generateIdentityKeypair('Carol');
+    dave = await generateIdentityKeypair('Dave');
+    mallory = await generateIdentityKeypair('Mallory');
+    epoch1Key = generateRoomKeyBase64();
+    epoch1Code = generateJoinCode();
+  });
+
+  async function buildTwoEpochRoom(): Promise<RoomData> {
+    let room = makeRoom(host, [host, bob, carol, dave, mallory], epoch1Code, epoch1Key);
+    const rot2 = await buildKeyRotationPacket({
+      room,
+      senderIdentity: host,
+      removedMemberId: mallory.authorId,
+      newEpoch: 2,
+      newKeyBase64: generateRoomKeyBase64(),
+      newJoinCode: generateJoinCode(),
+    });
+    room = applyKeyRotation(
+      room,
+      await verifyKeyRotation({ room, packet: rot2, identity: host }),
+      NOW + 1000,
+      { packet: rot2, pendingAckIds: [bob.authorId, carol.authorId, dave.authorId] },
+    );
+
+    const rot3 = await buildKeyRotationPacket({
+      room,
+      senderIdentity: host,
+      removedMemberId: dave.authorId,
+      newEpoch: 3,
+      newKeyBase64: generateRoomKeyBase64(),
+      newJoinCode: generateJoinCode(),
+    });
+    room = applyKeyRotation(
+      room,
+      await verifyKeyRotation({ room, packet: rot3, identity: host }),
+      NOW + 2000,
+      { packet: rot3, pendingAckIds: [bob.authorId, carol.authorId] },
+    );
+    return room;
+  }
+
+  it('accepts valid pending ack and rejects invalid sig, unknown epoch, future epoch, non-pending, and removed member', async () => {
+    const room = await buildTwoEpochRoom();
+
+    // Valid pending ack for Epoch 3 by Bob.
+    const validAck = await buildKeyRotateAckPacket({
+      roomId: room.roomId,
+      targetId: host.authorId,
+      epoch: 3,
+      senderIdentity: bob,
+    });
+    expect(await verifyKeyRotateAckPacket({ room, packet: validAck })).toBe(true);
+
+    // Invalid signature is rejected.
+    const tamperedSig = validAck.signatureHex.slice(0, -2) + (validAck.signatureHex.endsWith('00') ? 'ff' : '00');
+    expect(
+      await verifyKeyRotateAckPacket({ room, packet: { ...validAck, signatureHex: tamperedSig } }),
+    ).toBe(false);
+
+    // Unknown epoch (epoch 1 has no rotationHistory entry) is rejected.
+    const unknownEpochAck = await buildKeyRotateAckPacket({
+      roomId: room.roomId,
+      targetId: host.authorId,
+      epoch: 1,
+      senderIdentity: bob,
+    });
+    expect(await verifyKeyRotateAckPacket({ room, packet: unknownEpochAck })).toBe(false);
+
+    // Future epoch (epoch 4 not yet reached by owner) is rejected.
+    const futureEpochAck = await buildKeyRotateAckPacket({
+      roomId: room.roomId,
+      targetId: host.authorId,
+      epoch: 4,
+      senderIdentity: bob,
+    });
+    expect(await verifyKeyRotateAckPacket({ room, packet: futureEpochAck })).toBe(false);
+
+    // Non-pending ack (owner or already-cleared member) is rejected.
+    const afterBobCleared = markRotationAcked(room, bob.authorId, 3);
+    expect(await verifyKeyRotateAckPacket({ room: afterBobCleared, packet: validAck })).toBe(false);
+
+    const ownerSelfAck = await buildKeyRotateAckPacket({
+      roomId: room.roomId,
+      targetId: host.authorId,
+      epoch: 3,
+      senderIdentity: host,
+    });
+    expect(await verifyKeyRotateAckPacket({ room, packet: ownerSelfAck })).toBe(false);
+
+    // Removed member ack is rejected (even for Epoch 2 or Epoch 3).
+    const malloryAck = await buildKeyRotateAckPacket({
+      roomId: room.roomId,
+      targetId: host.authorId,
+      epoch: 2,
+      senderIdentity: mallory,
+    });
+    expect(await verifyKeyRotateAckPacket({ room, packet: malloryAck })).toBe(false);
+    const daveAck = await buildKeyRotateAckPacket({
+      roomId: room.roomId,
+      targetId: host.authorId,
+      epoch: 2,
+      senderIdentity: dave,
+    });
+    expect(await verifyKeyRotateAckPacket({ room, packet: daveAck })).toBe(false);
+  });
+
+  it('acknowledging one epoch does not clear another epoch and handles duplicate acks safely', async () => {
+    const room = await buildTwoEpochRoom();
+    expect(room.pendingRotationAcks?.[2]).toContain(bob.authorId);
+    expect(room.pendingRotationAcks?.[3]).toContain(bob.authorId);
+
+    // Bob acknowledges Epoch 3 -> Epoch 2 pending ack MUST NOT be cleared!
+    const afterEpoch3Ack = markRotationAcked(room, bob.authorId, 3);
+    expect(afterEpoch3Ack.pendingRotationAcks?.[3]).toEqual([carol.authorId]);
+    expect(afterEpoch3Ack.pendingRotationAcks?.[2]).toContain(bob.authorId);
+    expect(getPendingRotationPacketsForRetry(afterEpoch3Ack).map((p) => p.newEpoch)).toEqual([2, 3]);
+
+    // Duplicate ack for Epoch 3 is a safe no-op and does not clear Epoch 2 or Carol's Epoch 3 ack.
+    const afterDuplicate = markRotationAcked(afterEpoch3Ack, bob.authorId, 3);
+    expect(afterDuplicate).toBe(afterEpoch3Ack);
+
+    // Attempting to clear a future epoch (99) is also ignored.
+    expect(markRotationAcked(afterEpoch3Ack, carol.authorId, 99)).toBe(afterEpoch3Ack);
+  });
+});
+
+describe('Phase 4 Fixes - Issue 2: Prevent Concurrent Member-Removal Races', () => {
+  let host: LocalIdentity;
+  let bob: LocalIdentity;
+  let carol: LocalIdentity;
+  let mallory: LocalIdentity;
+  let epoch1Key: string;
+  let epoch1Code: string;
+
+  beforeAll(async () => {
+    host = await generateIdentityKeypair('Host');
+    bob = await generateIdentityKeypair('Bob');
+    carol = await generateIdentityKeypair('Carol');
+    mallory = await generateIdentityKeypair('Mallory');
+    epoch1Key = generateRoomKeyBase64();
+    epoch1Code = generateJoinCode();
+  });
+
+  it('allows only one simultaneous removal per room, emits no packet for rejected attempt, and sequences follow-up removal cleanly', async () => {
+    let liveRoom: RoomData | undefined = makeRoom(
+      host,
+      [host, bob, carol, mallory],
+      epoch1Code,
+      epoch1Key,
+    );
+    const lockSet = new Set<string>();
+    const sentPackets: Array<{ kind: 'rotate' | 'data'; epoch: number; seq?: number }> = [];
+    let commitCalls = 0;
+
+    // Slow rotation builder to overlap two simultaneous removal calls.
+    let releaseCrypto!: () => void;
+    const cryptoGate = new Promise<void>((resolve) => {
+      releaseCrypto = resolve;
+    });
+
+    const firstPromise = executeMemberRemoval({
+      roomId: liveRoom.roomId,
+      targetId: mallory.authorId,
+      inFlightRooms: lockSet,
+      getIdentity: () => host,
+      getRoom: (id) => (liveRoom?.roomId === id ? liveRoom : undefined),
+      commitRoom: (id, validateAndBuild) => {
+        if (!liveRoom || liveRoom.roomId !== id) return false;
+        const next = validateAndBuild(liveRoom);
+        if (!next) return false;
+        commitCalls += 1;
+        liveRoom = next;
+        return true;
+      },
+      buildRotation: async (args) => {
+        await cryptoGate;
+        return buildKeyRotationPacket(args);
+      },
+    }).then((res) => {
+      if (res.ok && res.rotationPacket && res.systemMessage) {
+        sentPackets.push({ kind: 'rotate', epoch: res.rotationPacket.newEpoch });
+        sentPackets.push({
+          kind: 'data',
+          epoch: res.systemMessage.epoch,
+          seq: res.systemMessage.sequence,
+        });
+      }
+      return res;
+    });
+
+    // Trigger a second concurrent removal in the same room before the first commits.
+    const secondResult = await executeMemberRemoval({
+      roomId: liveRoom.roomId,
+      targetId: carol.authorId,
+      inFlightRooms: lockSet,
+      getIdentity: () => host,
+      getRoom: (id) => (liveRoom?.roomId === id ? liveRoom : undefined),
+      commitRoom: () => {
+        commitCalls += 1;
+        return true;
+      },
+    });
+    expect(secondResult.ok).toBe(false);
+    expect(secondResult.error).toMatch(/already in progress/);
+    expect(secondResult.rotationPacket).toBeUndefined();
+    expect(secondResult.systemMessage).toBeUndefined();
+    expect(sentPackets).toHaveLength(0);
+
+    // Let the first removal finish.
+    releaseCrypto();
+    const firstResult = await firstPromise;
+    expect(firstResult.ok).toBe(true);
+    expect(commitCalls).toBe(1);
+    expect(liveRoom.currentEpoch).toBe(2);
+    expect(liveRoom.localNextSeq).toBe(2);
+    expect(liveRoom.members[mallory.authorId].status).toBe('removed');
+    expect(liveRoom.members[carol.authorId].status).toBe('active');
+    expect(Object.keys(liveRoom.messages)).toHaveLength(1);
+    expect(sentPackets).toEqual([
+      { kind: 'rotate', epoch: 2 },
+      { kind: 'data', epoch: 2, seq: 1 },
+    ]);
+
+    // A second removal AFTER the first succeeds uses Epoch 3 and sequence 2 cleanly.
+    const followUp = await executeMemberRemoval({
+      roomId: liveRoom.roomId,
+      targetId: carol.authorId,
+      inFlightRooms: lockSet,
+      getIdentity: () => host,
+      getRoom: (id) => (liveRoom?.roomId === id ? liveRoom : undefined),
+      commitRoom: (id, validateAndBuild) => {
+        if (!liveRoom || liveRoom.roomId !== id) return false;
+        const next = validateAndBuild(liveRoom);
+        if (!next) return false;
+        liveRoom = next;
+        return true;
+      },
+    });
+    expect(followUp.ok).toBe(true);
+    expect(followUp.rotationPacket?.newEpoch).toBe(3);
+    expect(followUp.systemMessage?.epoch).toBe(3);
+    expect(followUp.systemMessage?.sequence).toBe(2);
+    expect(liveRoom.currentEpoch).toBe(3);
+    expect(liveRoom.localNextSeq).toBe(3);
+    expect(liveRoom.members[carol.authorId].status).toBe('removed');
+    expect(Object.keys(liveRoom.messages)).toHaveLength(2);
+  });
+
+  it('leaves room unchanged and sends no packets when crypto fails or state changes mid-operation', async () => {
+    const initialRoom = makeRoom(host, [host, bob, carol, mallory], epoch1Code, epoch1Key);
+    let liveRoom = initialRoom;
+    const lockSet = new Set<string>();
+
+    // Failure during rotation generation leaves room untouched and releases lock.
+    const failed = await executeMemberRemoval({
+      roomId: liveRoom.roomId,
+      targetId: mallory.authorId,
+      inFlightRooms: lockSet,
+      getIdentity: () => host,
+      getRoom: () => liveRoom,
+      commitRoom: () => true,
+      buildRotation: async () => {
+        throw new Error('Simulated key wrap failure');
+      },
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toContain('Simulated key wrap failure');
+    expect(failed.rotationPacket).toBeUndefined();
+    expect(failed.systemMessage).toBeUndefined();
+    expect(liveRoom).toBe(initialRoom);
+    expect(lockSet.has(liveRoom.roomId)).toBe(false);
+
+    // State change (e.g. localNextSeq changed concurrently during async step) aborts commit safely.
+    const aborted = await executeMemberRemoval({
+      roomId: liveRoom.roomId,
+      targetId: mallory.authorId,
+      inFlightRooms: lockSet,
+      getIdentity: () => host,
+      getRoom: () => liveRoom,
+      buildRotation: async (args) => {
+        liveRoom = { ...liveRoom, localNextSeq: liveRoom.localNextSeq + 1 };
+        return buildKeyRotationPacket(args);
+      },
+      commitRoom: (_id, validateAndBuild) => {
+        const next = validateAndBuild(liveRoom);
+        if (!next) return false;
+        liveRoom = next;
+        return true;
+      },
+    });
+    expect(aborted.ok).toBe(false);
+    expect(aborted.rotationPacket).toBeUndefined();
+    expect(aborted.systemMessage).toBeUndefined();
+    expect(liveRoom.currentEpoch).toBe(1);
+    expect(liveRoom.members[mallory.authorId].status).toBe('active');
+
+    // Non-owner and removed members cannot initiate removals.
+    const nonOwner = await executeMemberRemoval({
+      roomId: liveRoom.roomId,
+      targetId: mallory.authorId,
+      inFlightRooms: lockSet,
+      getIdentity: () => bob,
+      getRoom: () => liveRoom,
+      commitRoom: () => true,
+    });
+    expect(nonOwner.ok).toBe(false);
+    expect(nonOwner.error).toMatch(/owner/);
+  });
+});
+
+describe('Phase 4 Fixes - Issue 3: Self-Removal Notice Verification', () => {
+  let host: LocalIdentity;
+  let bob: LocalIdentity;
+  let carol: LocalIdentity;
+  let mallory: LocalIdentity;
+  let epoch1Key: string;
+  let epoch1Code: string;
+
+  beforeAll(async () => {
+    host = await generateIdentityKeypair('Host');
+    bob = await generateIdentityKeypair('Bob');
+    carol = await generateIdentityKeypair('Carol');
+    mallory = await generateIdentityKeypair('Mallory');
+    epoch1Key = generateRoomKeyBase64();
+    epoch1Code = generateJoinCode();
+  });
+
+  it('verifies valid self-removal notice, installs no key, and is idempotent on duplicate apply', async () => {
+    const malloryRoom = makeRoom(host, [host, bob, carol, mallory], epoch1Code, epoch1Key);
+    const epoch2Key = generateRoomKeyBase64();
+    const rot2 = await buildKeyRotationPacket({
+      room: malloryRoom,
+      senderIdentity: host,
+      removedMemberId: mallory.authorId,
+      newEpoch: 2,
+      newKeyBase64: epoch2Key,
+      newJoinCode: generateJoinCode(),
+    });
+
+    const notice = await verifySelfRemovalNotice({
+      room: malloryRoom,
+      packet: rot2,
+      identity: mallory,
+    });
+    expect(notice).toEqual({
+      roomId: malloryRoom.roomId,
+      fromEpoch: 1,
+      newEpoch: 2,
+      removedMemberId: mallory.authorId,
+    });
+
+    const updated = applySelfRemovalNotice(malloryRoom, notice);
+    expect(updated.currentEpoch).toBe(2);
+    expect(updated.inviteActive).toBe(false);
+    expect(updated.members[mallory.authorId].status).toBe('removed');
+    expect(updated.members[mallory.authorId].removedEpoch).toBe(2);
+    expect(updated.keys[2]).toBeUndefined();
+
+    // Duplicate apply is strictly idempotent.
+    expect(applySelfRemovalNotice(updated, notice)).toBe(updated);
+
+    // Re-verifying same packet after epoch 2 is rejected as stale.
+    await expect(
+      verifySelfRemovalNotice({ room: updated, packet: rot2, identity: mallory }),
+    ).rejects.toThrow(/not newer/);
+  });
+
+  it('rejects wrong sender, wrong room, wrong removed id, bad sig, epoch jump, stale epoch, and wrapped key for removed member', async () => {
+    const malloryRoom = makeRoom(host, [host, bob, carol, mallory], epoch1Code, epoch1Key);
+    const rot2 = await buildKeyRotationPacket({
+      room: malloryRoom,
+      senderIdentity: host,
+      removedMemberId: mallory.authorId,
+      newEpoch: 2,
+      newKeyBase64: generateRoomKeyBase64(),
+      newJoinCode: generateJoinCode(),
+    });
+
+    // Wrong sender.
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: { ...rot2, senderId: bob.authorId },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/owner/);
+
+    // Wrong room.
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: { ...rot2, roomId: 'other-room' },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/different room/);
+
+    // Wrong removed-member ID.
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: { ...rot2, removedMemberId: carol.authorId },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/not for this identity/);
+
+    // Invalid signature.
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: { ...rot2, signatureHex: 'a'.repeat(128) },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/signature/);
+
+    // Epoch jump (1 -> 3).
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: { ...rot2, newEpoch: 3 },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/sequentially/);
+
+    // Same or older epoch.
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: { ...rot2, newEpoch: 1 },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/not newer/);
+
+    // Wrapped key included for the removed member is explicitly rejected.
+    await expect(
+      verifySelfRemovalNotice({
+        room: malloryRoom,
+        packet: {
+          ...rot2,
+          wrappedKeys: {
+            ...rot2.wrappedKeys,
+            [mallory.authorId]: rot2.wrappedKeys[bob.authorId],
+          },
+        },
+        identity: mallory,
+      }),
+    ).rejects.toThrow(/must not include a wrapped key/);
   });
 });

@@ -3,6 +3,7 @@ import {
   createJoinCodeMac,
   createJoinRequestProof,
   deriveAuthorId,
+  isValidEcdsaSignatureHex,
   signPayload,
   verifyJoinCodeMac,
   verifyJoinRequestProof,
@@ -16,6 +17,7 @@ import {
   sameEcPublicKey,
   unwrapRoomKeyFromRecipient,
   unwrapSecretFromRecipient,
+  validateWrappedSecret,
   wrapRoomKeyForRecipient,
   wrapSecretForRecipient,
   type WrappedSecret,
@@ -712,6 +714,12 @@ export async function verifyKeyRotation(params: {
   if (packet.newEpoch !== room.currentEpoch + 1) {
     throw new Error('Key rotation epoch must advance sequentially without skipping epochs');
   }
+  if (!validateWrappedKeysMap(packet.wrappedKeys)) {
+    throw new Error('Key rotation has malformed wrapped keys');
+  }
+  if (!isValidEcdsaSignatureHex(packet.signatureHex)) {
+    throw new Error('Key rotation signature is invalid');
+  }
   const owner = room.members[packet.senderId];
   if (!owner || owner.status !== 'active' || !isValidEcP256PublicJwk(owner.publicKeyJwk)) {
     throw new Error('Owner public key is unavailable');
@@ -813,6 +821,15 @@ export interface VerifiedSelfRemovalNotice {
   removedMemberId: AuthorId;
 }
 
+function validateWrappedKeysMap(value: unknown): value is Record<AuthorId, WrappedSecret> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return false;
+  return entries.every(
+    ([recipientId, wrapped]) => recipientId.length > 0 && validateWrappedSecret(wrapped),
+  );
+}
+
 /**
  * Authenticates an owner-signed `key_rotate` packet addressed to the rest of the
  * room when the local identity is the removed member. Never extracts any key
@@ -824,6 +841,16 @@ export async function verifySelfRemovalNotice(params: {
   identity: LocalIdentity;
 }): Promise<VerifiedSelfRemovalNotice> {
   const { room, packet, identity } = params;
+  if (
+    !packet ||
+    typeof packet !== 'object' ||
+    packet.type !== 'key_rotate' ||
+    typeof packet.roomId !== 'string' ||
+    typeof packet.senderId !== 'string' ||
+    typeof packet.removedMemberId !== 'string'
+  ) {
+    throw new Error('Malformed removal notice packet');
+  }
   if (packet.roomId !== room.roomId) {
     throw new Error('Removal notice is for a different room');
   }
@@ -839,9 +866,34 @@ export async function verifySelfRemovalNotice(params: {
   if (!Number.isSafeInteger(packet.newEpoch) || packet.newEpoch <= room.currentEpoch) {
     throw new Error('Removal notice epoch is not newer than the current epoch');
   }
+  if (packet.newEpoch !== room.currentEpoch + 1) {
+    throw new Error('Removal notice epoch must advance sequentially without skipping epochs');
+  }
+  if (!validateWrappedKeysMap(packet.wrappedKeys)) {
+    throw new Error('Removal notice has malformed wrapped keys');
+  }
+  if (Object.prototype.hasOwnProperty.call(packet.wrappedKeys, packet.removedMemberId)) {
+    throw new Error('Removal notice must not include a wrapped key for the removed member');
+  }
+  if (!isValidEcdsaSignatureHex(packet.signatureHex)) {
+    throw new Error('Removal notice signature is malformed');
+  }
+  const selfMember = room.members[identity.authorId];
+  if (!selfMember || selfMember.status !== 'active') {
+    throw new Error('Local member is not active in this room');
+  }
   const owner = room.members[packet.senderId];
-  if (!owner || owner.status !== 'active' || !isValidEcP256PublicJwk(owner.publicKeyJwk)) {
+  if (
+    !owner ||
+    owner.role !== 'owner' ||
+    owner.status !== 'active' ||
+    !isValidEcP256PublicJwk(owner.publicKeyJwk)
+  ) {
     throw new Error('Owner public key is unavailable');
+  }
+  const derivedOwner = await deriveAuthorId(owner.publicKeyJwk);
+  if (derivedOwner !== packet.senderId) {
+    throw new Error('Owner author id does not match its public key');
   }
   const signatureValid = await verifyPayload(
     owner.publicKeyJwk,
@@ -872,9 +924,12 @@ export function applySelfRemovalNotice(
 ): RoomData {
   if (notice.roomId !== room.roomId) return room;
   if (room.currentEpoch !== notice.fromEpoch) return room;
-  if (room.currentEpoch >= notice.newEpoch) return room;
+  if (!Number.isSafeInteger(notice.newEpoch) || notice.newEpoch !== room.currentEpoch + 1) {
+    return room;
+  }
+  if (notice.removedMemberId === room.ownerId) return room;
   const selfMember = room.members[notice.removedMemberId];
-  if (!selfMember || selfMember.status === 'removed') return room;
+  if (!selfMember || selfMember.status !== 'active') return room;
   return {
     ...room,
     currentEpoch: notice.newEpoch,
@@ -985,18 +1040,67 @@ export async function buildKeyRotateAckPacket(params: {
   };
 }
 
-/** Verifies an active member's signed acknowledgment of a key rotation. */
+/** Verifies an active member's signed acknowledgment of a pending key rotation. */
 export async function verifyKeyRotateAckPacket(params: {
   room: RoomData;
   packet: KeyRotateAckPacket;
 }): Promise<boolean> {
   const { room, packet } = params;
+  if (
+    !packet ||
+    typeof packet !== 'object' ||
+    packet.type !== 'key_rotate_ack' ||
+    typeof packet.roomId !== 'string' ||
+    typeof packet.senderId !== 'string' ||
+    typeof packet.targetId !== 'string' ||
+    !Number.isSafeInteger(packet.epoch) ||
+    packet.epoch <= 0 ||
+    !isValidEcdsaSignatureHex(packet.signatureHex)
+  ) {
+    return false;
+  }
   if (packet.roomId !== room.roomId) return false;
   if (packet.targetId !== room.ownerId) return false;
+  if (packet.senderId === room.ownerId) return false;
+  if (packet.epoch > room.currentEpoch) return false;
+
+  const owner = room.members[room.ownerId];
+  if (!owner || owner.role !== 'owner' || owner.status !== 'active') {
+    return false;
+  }
+
+  const rotation = room.rotationHistory?.[packet.epoch];
+  if (
+    !rotation ||
+    rotation.roomId !== room.roomId ||
+    rotation.senderId !== room.ownerId ||
+    rotation.newEpoch !== packet.epoch
+  ) {
+    return false;
+  }
+  if (
+    rotation.removedMemberId === packet.senderId ||
+    !Object.prototype.hasOwnProperty.call(rotation.wrappedKeys, packet.senderId)
+  ) {
+    return false;
+  }
+
+  const pendingForEpoch = room.pendingRotationAcks?.[packet.epoch];
+  if (!pendingForEpoch || !pendingForEpoch.includes(packet.senderId)) {
+    return false;
+  }
+
   const member = room.members[packet.senderId];
   if (!member || member.status !== 'active' || !isValidEcP256PublicJwk(member.publicKeyJwk)) {
     return false;
   }
+  try {
+    const derived = await deriveAuthorId(member.publicKeyJwk);
+    if (derived !== packet.senderId) return false;
+  } catch {
+    return false;
+  }
+
   return verifyPayload(
     member.publicKeyJwk,
     canonicalKeyRotateAckPayload({
@@ -1009,27 +1113,48 @@ export async function verifyKeyRotateAckPacket(params: {
   );
 }
 
-/** Clears a member from `pendingRotationAcks` after receiving their verified ack. */
+/** Clears a member from `pendingRotationAcks` only for the exact acknowledged epoch. */
 export function markRotationAcked(
   room: RoomData,
   memberId: AuthorId,
   epoch: Epoch,
 ): RoomData {
+  if (!Number.isSafeInteger(epoch) || epoch <= 0 || epoch > room.currentEpoch) {
+    return room;
+  }
+  const rotation = room.rotationHistory?.[epoch];
+  if (
+    !rotation ||
+    rotation.roomId !== room.roomId ||
+    rotation.senderId !== room.ownerId ||
+    rotation.newEpoch !== epoch ||
+    rotation.removedMemberId === memberId ||
+    !Object.prototype.hasOwnProperty.call(rotation.wrappedKeys, memberId)
+  ) {
+    return room;
+  }
+  const member = room.members[memberId];
+  if (!member || member.status !== 'active') {
+    return room;
+  }
+
   const currentPending = room.pendingRotationAcks;
   if (!currentPending) return room;
-  let changed = false;
+  const epochPending = currentPending[epoch];
+  if (!epochPending || !epochPending.includes(memberId)) {
+    return room;
+  }
+
   const nextPending: Record<Epoch, AuthorId[]> = {};
   for (const [epStr, ids] of Object.entries(currentPending)) {
     const ep = Number(epStr);
-    if (ep <= epoch && ids.includes(memberId)) {
-      changed = true;
+    if (ep === epoch) {
       const filtered = ids.filter((id) => id !== memberId);
       if (filtered.length > 0) nextPending[ep] = filtered;
     } else if (ids.length > 0) {
       nextPending[ep] = ids;
     }
   }
-  if (!changed) return room;
   return {
     ...room,
     pendingRotationAcks: Object.keys(nextPending).length > 0 ? nextPending : undefined,
@@ -1083,16 +1208,29 @@ export function getPendingRotationPacketsForRetry(room: RoomData): KeyRotatePack
   if (!room.pendingRotationAcks || !room.rotationHistory) return [];
   const epochs = Object.keys(room.pendingRotationAcks)
     .map(Number)
-    .filter((ep) => Number.isSafeInteger(ep))
+    .filter((ep) => Number.isSafeInteger(ep) && ep > 0 && ep <= room.currentEpoch)
     .sort((a, b) => a - b);
 
   const packets: KeyRotatePacket[] = [];
   for (const ep of epochs) {
-    const pending = room.pendingRotationAcks[ep] ?? [];
-    const activePending = pending.filter((id) => room.members[id]?.status === 'active');
-    if (activePending.length === 0) continue;
     const rot = room.rotationHistory[ep];
-    if (rot) packets.push(rot);
+    if (
+      !rot ||
+      rot.roomId !== room.roomId ||
+      rot.senderId !== room.ownerId ||
+      rot.newEpoch !== ep
+    ) {
+      continue;
+    }
+    const pending = room.pendingRotationAcks[ep] ?? [];
+    const activePending = pending.filter(
+      (id) =>
+        id !== rot.removedMemberId &&
+        room.members[id]?.status === 'active' &&
+        Object.prototype.hasOwnProperty.call(rot.wrappedKeys, id),
+    );
+    if (activePending.length === 0) continue;
+    packets.push(rot);
   }
   return packets;
 }

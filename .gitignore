@@ -9,3 +9,7 @@ coverage/
 target/
 src-tauri/gen/
 
+
+# ChatGPT webpage exports
+/ChatGPT.html
+/ChatGPT_files/

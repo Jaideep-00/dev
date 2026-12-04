@@ -1,32 +1,58 @@
 # DevChat
 
-**DevChat (`1.0.0`)** is a local-first, end-to-end encrypted LAN developer collaboration desktop application for Windows built with React, TypeScript, Tauri 2, and Rust.
+Local-first, end-to-end encrypted LAN developer collaboration desktop app for Windows.
 
-## Core Capabilities
+## Overview
 
-- **End-to-End Encrypted LAN Messaging:** Every message is encrypted with AES-256-GCM (bound to room, epoch, author, sequence, and AAD) and signed with each user's ECDSA P-256 identity key over UDP port `41739`.
-- **Authenticated Room Joining & Key Rotation:** Room invitations combine QR/invite codes (without plaintext room keys on the wire), HMAC join-code proofs, host public-key fingerprint verification, explicit host approval, and per-recipient ECDH P-256 wrapped key distribution for member removal and emergency re-keying.
-- **Reliable Sync & Crash Recovery:** HLC ordering, `have`/`want` gap healing, signed `message_ack` delivery tracking, bounded exponential retries, and transactional SQLite + Windows DPAPI workspace storage with FTS5 full-text search.
-- **Encrypted Chunked File Transfer (`<= 100 MiB`):** Pre-send confirmation, pull-windowed `24 KiB` AES-256-GCM + ECDSA chunks, whole-file SHA-256 verification, cancel/resume support, sanitized Windows filenames, and manual destination picker (never auto-opened).
-- **Developer Collaboration & Lab Mode:** Syntax-labeled code blocks, Git diff/patch preview and destructive warnings (transferred byte-for-byte without execution), local on-device secret/`.env` detector, authenticated loopback `devchat-cli` helper, scoped `127.0.0.1` localhost share approvals, and owner/teacher Lab Mode announcements & submissions.
+DevChat enables engineering teams and classroom labs to message, share files, and exchange code over a local network without cloud accounts or central servers. Built with React, TypeScript, Tauri 2, and Rust, it keeps identities, keys, and message history encrypted on your device.
 
-## Quick Verification Commands
+## Key Features
+
+- **End-to-end encrypted messaging:** Encrypts rooms with AES-256-GCM bound to per-room epochs, signs every message with ECDSA P-256 device keys, and distributes room keys via ECDH P-256 + HKDF-SHA256.
+- **LAN discovery and invites:** Connects peers over UDP port `41739` using mDNS, UDP broadcast, or manual IP/port entry, backed by expiring invite codes, QR codes, and host fingerprints.
+- **Encrypted file and preview sharing:** Transfers files up to `100 MiB` in `24 KiB` encrypted chunks, supports code snippets and pinned messages, and shares scoped `127.0.0.1` localhost previews only with peer approval.
+- **Room controls and Lab Mode:** Supports up to 50 room members, key rotation on member removal or emergency re-key, signed TXT/JSON transcript exports, and Lab Mode announcements and assignment submissions.
+- **Local storage and backups:** Seals the SQLite FTS5 vault with Windows DPAPI (`%LOCALAPPDATA%\DevChat\devchat.sqlite3`), warns locally before sending secrets or sensitive filenames, and exports PBKDF2-SHA256 + AES-256-GCM backups.
+
+## Screenshots
+
+### Main Interface and Chat Room
+![DevChat main chat room](docs/screenshots/chat-room.png)
+
+### Room Management
+![DevChat room management](docs/screenshots/room-management.png)
+
+### Security and Identity
+![DevChat security and identity](docs/screenshots/security-identity.png)
+
+### Settings
+![DevChat settings](docs/screenshots/settings.png)
+
+## Installation
+
+Download the latest Windows installer (`DevChat_*_x64-setup.exe` or `DevChat_*_x64_en-US.msi`) from [GitHub Releases](https://github.com/Jaideep-00/dev/releases).
+
+1. Run the installer on Windows 10 or Windows 11 (x64); the Edge WebView2 bootstrapper installs WebView2 automatically if missing.
+2. Launch **DevChat** and allow **UDP port `41739`** on **Private** networks when prompted by Windows Defender Firewall.
+3. For upgrade steps and firewall troubleshooting, see the [Installation & Upgrade Guide](docs/INSTALLATION_AND_UPGRADE.md).
+
+## Build from Source
 
 ```powershell
-npm install
-npm run lint
-npm run build
-npm test
-cargo test --workspace
-cargo build --bin devchat-cli
+git clone https://github.com/Jaideep-00/dev.git
+cd dev
+npm ci
+npm run tauri:build
 ```
 
-For Tauri desktop builds:
+For local desktop development or running tests, run `npm run tauri:dev`, `npm test`, and `cargo test --workspace`.
 
-```powershell
-npm run tauri:dev
-npm run tauri:build -- --no-bundle
-```
+## Requirements
+
+- **OS:** Windows 10 or Windows 11 (64-bit) with Microsoft Edge WebView2 Runtime
+- **Node.js:** Node.js 18+ and npm
+- **Rust:** Stable toolchain (`x86_64-pc-windows-msvc`) via `rustup`
+- **Build Tools:** Visual Studio Build Tools 2022 with **Desktop development with C++**
 
 ## Documentation
 

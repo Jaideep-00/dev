@@ -1063,4 +1063,87 @@ describe('Phase 6 failed-message delivery tracking and safe retry', () => {
       ).toBe(false);
     }
   });
+
+  it('prevents unauthenticated replay-cache poisoning when deferReplayCommit is enabled and tracks join floods by source IP', () => {
+    const baseNow = 1_700_000_000_000;
+    const guard = new NetworkPacketGuard({ deferReplayCommit: true, joinMaxPerWindow: 2 }, baseNow);
+
+    const forgedAccept: LanWirePacket = {
+      type: 'join_accept',
+      senderId: 'alice',
+      senderPublicKeyJwk: TEST_JWK_ALICE,
+      targetId: 'bob',
+      requestId: 'req-target-1',
+      roomMeta: {
+        roomId: 'room-1',
+        name: 'General',
+        ownerId: 'alice',
+        currentEpoch: 1,
+        createdAtMs: 1000,
+        members: {
+          alice: {
+            id: 'alice',
+            displayName: 'Alice',
+            role: 'owner',
+            status: 'active',
+            joinedEpoch: 1,
+            presence: 'connected',
+            publicKeyJwk: TEST_JWK_ALICE,
+          },
+        },
+      },
+      keyEpoch: 1,
+      wrappedKey: {
+        version: 1,
+        ephemeralPublicKey: TEST_JWK_EPHEMERAL,
+        ivBase64: 'A'.repeat(16),
+        ciphertextBase64: 'B'.repeat(48),
+      },
+      signatureHex: TEST_PROOF_HEX.repeat(2),
+      codeProofHex: 'ff'.repeat(32),
+    };
+
+    // Unauthenticated forged join_accept passes structural guard, handler rejects crypto and does NOT call commitReplay
+    expect(guard.evaluate(forgedAccept, baseNow).accepted).toBe(true);
+
+    // Genuine join_accept with the same (roomId, senderId, targetId, requestId) MUST NOT be poisoned!
+    const validAccept = { ...forgedAccept, codeProofHex: TEST_PROOF_HEX };
+    expect(guard.evaluate(validAccept, baseNow + 100).accepted).toBe(true);
+    expect(guard.commitReplay(validAccept, baseNow + 100)).toBe(true);
+
+    // Subsequent duplicate after commitReplay IS rejected as replay
+    expect(guard.evaluate(validAccept, baseNow + 200)).toEqual({
+      accepted: false,
+      reason: 'replay',
+    });
+
+    // Source IP rate limits apply across randomized senderId claims from the same UDP host IP
+    const mkJoin = (senderId: string, requestId: string): LanWirePacket => ({
+      type: 'join_request',
+      senderId,
+      displayName: 'Spoofer',
+      publicKeyJwk: TEST_JWK_BOB,
+      requestId,
+      timestampMs: baseNow,
+      proofHex: TEST_PROOF_HEX,
+    });
+    expect(
+      guard.evaluate(mkJoin('fake-id-1', 'rj-1'), baseNow, { sourceAddr: '192.168.1.99:51111' })
+        .accepted,
+    ).toBe(true);
+    expect(
+      guard.evaluate(mkJoin('fake-id-2', 'rj-2'), baseNow, { sourceAddr: '192.168.1.99:51112' })
+        .accepted,
+    ).toBe(true);
+    expect(
+      guard.evaluate(mkJoin('fake-id-3', 'rj-3'), baseNow, { sourceAddr: '192.168.1.99:51113' }),
+    ).toEqual({
+      accepted: false,
+      reason: 'rate_limited',
+    });
+    // Distinct legitimate LAN peer IP is unaffected
+    expect(
+      guard.evaluate(mkJoin('bob', 'rj-4'), baseNow, { sourceAddr: '192.168.1.42:41739' }).accepted,
+    ).toBe(true);
+  });
 });

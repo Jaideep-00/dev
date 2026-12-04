@@ -2,6 +2,7 @@ import { JOIN_REQUEST_MAX_SKEW_MS } from './keyExchangePackets';
 import {
   MAX_LAN_PACKET_BYTES,
   validateLanWirePacket,
+  type IncomingPacketMeta,
   type LanWirePacket,
 } from './lanChannel';
 import { stableStringify } from './messageAuth';
@@ -33,6 +34,83 @@ export interface PacketGuardOptions {
   fileWindowMs?: number;
   maxReplayCacheEntries?: number;
   maxTrackedSenders?: number;
+  /**
+   * When true, `evaluate()` only checks existing replay entries read-only and
+   * does not commit entries until the caller explicitly invokes `commitReplay()`
+   * after cryptographic authentication succeeds. Prevents unauthenticated replay
+   * cache poisoning.
+   */
+  deferReplayCommit?: boolean;
+}
+
+export function extractSourceIp(sourceAddr?: string): string | null {
+  if (typeof sourceAddr !== 'string') return null;
+  const trimmed = sourceAddr.trim();
+  if (!trimmed) return null;
+  // IPv6 bracketed `[::1]:port`
+  const v6 = /^\[([^\]]+)\]:\d+$/.exec(trimmed);
+  if (v6) return v6[1];
+  // IPv4 `192.168.1.42:41739`
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon > 0 && trimmed.indexOf(':') === lastColon) {
+    return trimmed.slice(0, lastColon);
+  }
+  return trimmed;
+}
+
+/**
+ * Bounded, expiry-aware replay cache intended strictly for post-authentication
+ * replay prevention. Keys should bind peer, room, epoch, message type, and nonce/seq.
+ */
+export class AuthenticatedReplayCache {
+  private readonly entries = new Map<string, ReplayEntry>();
+
+  constructor(private readonly maxEntries: number = 4096) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  has(key: string, nowMs: number = Date.now()): boolean {
+    const existing = this.entries.get(key);
+    if (!existing) return false;
+    if (existing.expiresAtMs <= nowMs) {
+      this.entries.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Atomically checks and records an authenticated replay key.
+   * Returns `false` if an unexpired entry already exists (replay), or `true` if committed.
+   */
+  commit(key: string, ttlMs: number, nowMs: number = Date.now()): boolean {
+    if (this.has(key, nowMs)) {
+      return false;
+    }
+    this.purgeAndEvictIfNeeded(nowMs);
+    this.entries.set(key, { expiresAtMs: nowMs + Math.max(0, ttlMs) });
+    return true;
+  }
+
+  purgeExpired(nowMs: number = Date.now()): void {
+    for (const [k, entry] of this.entries) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.entries.delete(k);
+      }
+    }
+  }
+
+  private purgeAndEvictIfNeeded(nowMs: number): void {
+    if (this.entries.size < this.maxEntries) return;
+    this.purgeExpired(nowMs);
+    while (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+  }
 }
 
 interface CounterWindow {
@@ -69,6 +147,7 @@ const DEFAULT_OPTIONS: Required<PacketGuardOptions> = {
   fileWindowMs: 5_000,
   maxReplayCacheEntries: 4096,
   maxTrackedSenders: 512,
+  deferReplayCommit: false,
 };
 
 function bumpWindow(win: CounterWindow, nowMs: number, windowMs: number, limit: number): boolean {
@@ -99,7 +178,11 @@ export class NetworkPacketGuard {
     this.globalWindow = { windowStartMs: nowMs, count: 0 };
   }
 
-  evaluate(raw: unknown, nowMs: number = Date.now()): PacketGuardVerdict {
+  evaluate(
+    raw: unknown,
+    nowMs: number = Date.now(),
+    meta?: IncomingPacketMeta,
+  ): PacketGuardVerdict {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !('type' in raw)) {
       return { accepted: false, reason: 'malformed' };
     }
@@ -135,7 +218,7 @@ export class NetworkPacketGuard {
       return { accepted: false, reason: 'rate_limited' };
     }
 
-    if (!this.checkSenderRateLimit(pkt, nowMs)) {
+    if (!this.checkSenderRateLimit(pkt, nowMs, meta?.sourceAddr)) {
       return { accepted: false, reason: 'rate_limited' };
     }
 
@@ -145,12 +228,22 @@ export class NetworkPacketGuard {
       }
     }
 
-    const replayCheck = this.checkAndRecordReplay(pkt, nowMs);
-    if (!replayCheck) {
+    const replayOk = this.opts.deferReplayCommit
+      ? !this.hasRecordedReplay(pkt, nowMs)
+      : this.checkAndRecordReplay(pkt, nowMs);
+    if (!replayOk) {
       return { accepted: false, reason: 'replay' };
     }
 
     return { accepted: true, packet: pkt };
+  }
+
+  /**
+   * Commits a verified packet to the guard's replay cache when `deferReplayCommit`
+   * is enabled. Returns `false` if an unexpired replay entry already exists.
+   */
+  commitReplay(pkt: LanWirePacket, nowMs: number = Date.now()): boolean {
+    return this.checkAndRecordReplay(pkt, nowMs);
   }
 
   private getOrCreateSender(senderId: string, nowMs: number): SenderState {
@@ -186,8 +279,17 @@ export class NetworkPacketGuard {
     return fresh;
   }
 
-  private checkSenderRateLimit(pkt: LanWirePacket, nowMs: number): boolean {
-    const state = this.getOrCreateSender(pkt.senderId, nowMs);
+  private checkSenderRateLimit(
+    pkt: LanWirePacket,
+    nowMs: number,
+    sourceAddr?: string,
+  ): boolean {
+    const sourceIp = extractSourceIp(sourceAddr);
+    // When OS source IP is available on UDP transport, track join requests by source IP
+    // too so spoofing arbitrary senderId fields cannot bypass limits or starve other peers.
+    const bucketKey =
+      pkt.type === 'join_request' && sourceIp ? `ip:${sourceIp}` : pkt.senderId;
+    const state = this.getOrCreateSender(bucketKey, nowMs);
 
     if (!bumpWindow(state.general, nowMs, this.opts.senderWindowMs, this.opts.senderMaxPackets)) {
       return false;
@@ -242,91 +344,122 @@ export class NetworkPacketGuard {
     }
   }
 
-  private checkAndRecordReplay(pkt: LanWirePacket, nowMs: number): boolean {
-    let key: string | null = null;
-    let ttlMs = 0;
-
+  private replayDescriptor(pkt: LanWirePacket): { key: string | null; ttlMs: number } {
     switch (pkt.type) {
       case 'join_request':
-        key = `jr:${pkt.senderId}:${pkt.requestId}`;
-        ttlMs = 5 * 60_000;
-        break;
+        return {
+          key: `jr:${pkt.senderId}:${pkt.requestId}:${pkt.proofHex.slice(0, 16)}`,
+          ttlMs: 5 * 60_000,
+        };
       case 'data':
-        key = `data:${pkt.roomId}:${pkt.message.authorId}:${pkt.message.sequence}:${pkt.message.signatureHex.slice(0, 16)}`;
-        ttlMs = 2_000;
-        break;
+        return {
+          key: `data:${pkt.roomId}:${pkt.message.epoch}:${pkt.message.authorId}:${pkt.message.sequence}:${pkt.message.signatureHex.slice(0, 16)}`,
+          ttlMs: 2_000,
+        };
       case 'key_rotate':
-        key = `kr:${pkt.roomId}:${pkt.senderId}:${pkt.newEpoch}:${pkt.signatureHex.slice(0, 16)}`;
-        ttlMs = 1_000;
-        break;
+        return {
+          key: `kr:${pkt.roomId}:${pkt.newEpoch}:${pkt.senderId}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 1_000,
+        };
       case 'key_rotate_ack':
-        key = `kra:${pkt.roomId}:${pkt.senderId}:${pkt.epoch}`;
-        ttlMs = 2_000;
-        break;
+        return {
+          key: `kra:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.targetId}`,
+          ttlMs: 2_000,
+        };
       case 'member_joined':
-        key = `mj:${pkt.roomId}:${pkt.member.id}:${pkt.signatureHex.slice(0, 16)}`;
-        ttlMs = 10_000;
-        break;
+        return {
+          key: `mj:${pkt.roomId}:${pkt.senderId}:${pkt.member.id}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 10_000,
+        };
       case 'want':
-        key = `want:${pkt.senderId}:${pkt.targetId}:${pkt.roomId}:${stableStringify(pkt.wants)}`;
-        ttlMs = 1_000;
-        break;
+        return {
+          key: `want:${pkt.senderId}:${pkt.targetId}:${pkt.roomId}:${stableStringify(pkt.wants)}`,
+          ttlMs: 1_000,
+        };
       case 'sync_request':
-        key = `sr:${pkt.senderId}:${pkt.targetId}:${pkt.roomId}:${pkt.currentEpoch ?? 0}`;
-        ttlMs = 1_000;
-        break;
+        return {
+          key: `sr:${pkt.senderId}:${pkt.targetId}:${pkt.roomId}:${pkt.currentEpoch ?? 0}`,
+          ttlMs: 1_000,
+        };
       case 'have':
-        key = `have:${pkt.senderId}:${pkt.summary.roomId}:${pkt.summary.currentEpoch ?? 0}:${stableStringify(pkt.summary.authors)}`;
-        ttlMs = 1_000;
-        break;
+        return {
+          key: `have:${pkt.senderId}:${pkt.summary.roomId}:${pkt.summary.currentEpoch ?? 0}:${stableStringify(pkt.summary.authors)}`,
+          ttlMs: 1_000,
+        };
       case 'join_accept':
-        key = `ja:${pkt.senderId}:${pkt.targetId}:${pkt.requestId}`;
-        ttlMs = 60_000;
-        break;
+        return {
+          key: `ja:${pkt.roomMeta.roomId}:${pkt.keyEpoch}:${pkt.senderId}:${pkt.targetId}:${pkt.requestId}`,
+          ttlMs: 60_000,
+        };
       case 'join_reject':
-        key = `jrj:${pkt.senderId}:${pkt.targetId}:${pkt.requestId}`;
-        ttlMs = 60_000;
-        break;
+        return {
+          key: `jrj:${pkt.senderId}:${pkt.targetId}:${pkt.requestId}:${pkt.codeProofHex.slice(0, 16)}`,
+          ttlMs: 60_000,
+        };
       case 'hello':
-        return true;
+        return { key: null, ttlMs: 0 };
       case 'message_ack':
-        key = `ma:${pkt.roomId}:${pkt.senderId}:${pkt.messageId}`;
-        ttlMs = 2_000;
-        break;
+        return {
+          key: `ma:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.messageId}`,
+          ttlMs: 2_000,
+        };
       case 'file_accept':
-        key = `fa:${pkt.roomId}:${pkt.senderId}:${pkt.fileId}`;
-        ttlMs = 15_000;
-        break;
+        return {
+          key: `fa:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.fileId}`,
+          ttlMs: 15_000,
+        };
       case 'file_cancel':
-        key = `fc:${pkt.roomId}:${pkt.senderId}:${pkt.fileId}`;
-        ttlMs = 10_000;
-        break;
+        return {
+          key: `fc:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.fileId}`,
+          ttlMs: 10_000,
+        };
       case 'file_chunk_req':
-        key = `fcr:${pkt.roomId}:${pkt.senderId}:${pkt.fileId}:${pkt.chunkIndices.join(',')}`;
-        ttlMs = 1_500;
-        break;
+        return {
+          key: `fcr:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.fileId}:${pkt.chunkIndices.join(',')}`,
+          ttlMs: 1_500,
+        };
       case 'file_chunk':
-        key = `fch:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.fileId}:${pkt.chunkIndex}:${pkt.ivBase64}`;
-        ttlMs = 3_000;
-        break;
+        return {
+          key: `fch:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.fileId}:${pkt.chunkIndex}:${pkt.ivBase64}`,
+          ttlMs: 3_000,
+        };
       case 'localhost_share_request':
-        key = `lsr:${pkt.roomId}:${pkt.senderId}:${pkt.shareId}`;
-        ttlMs = 30_000;
-        break;
+        return {
+          key: `lsr:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.shareId}`,
+          ttlMs: 30_000,
+        };
       case 'localhost_share_response':
-        key = `lsp:${pkt.roomId}:${pkt.senderId}:${pkt.shareId}:${pkt.approved}`;
-        ttlMs = 15_000;
-        break;
+        return {
+          key: `lsp:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.shareId}:${pkt.approved}`,
+          ttlMs: 15_000,
+        };
       case 'localhost_share_revoke':
-        key = `lsv:${pkt.roomId}:${pkt.senderId}:${pkt.shareId}`;
-        ttlMs = 15_000;
-        break;
+        return {
+          key: `lsv:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.shareId}`,
+          ttlMs: 15_000,
+        };
       case 'lab_control':
-        key = `lc:${pkt.roomId}:${pkt.senderId}:${pkt.action}:${pkt.signatureHex.slice(0, 16)}`;
-        ttlMs = 2_000;
-        break;
+        return {
+          key: `lc:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.action}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 2_000,
+        };
     }
+  }
 
+  private hasRecordedReplay(pkt: LanWirePacket, nowMs: number): boolean {
+    const { key } = this.replayDescriptor(pkt);
+    if (!key) return false;
+    const existing = this.replayCache.get(key);
+    if (!existing) return false;
+    if (existing.expiresAtMs <= nowMs) {
+      this.replayCache.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  private checkAndRecordReplay(pkt: LanWirePacket, nowMs: number): boolean {
+    const { key, ttlMs } = this.replayDescriptor(pkt);
     if (!key) return true;
 
     const existing = this.replayCache.get(key);

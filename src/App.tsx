@@ -66,6 +66,7 @@ import {
   MAX_HELLO_ROOMS,
   buildDataPacket,
   isValidGitHubRepoUrl,
+  type IncomingPacketMeta,
   type LanWirePacket,
   wireMessageToMessage,
 } from './engine/lanChannel';
@@ -83,7 +84,6 @@ import {
   getCatchUpPacketsForPeer,
   getPendingRotationPacketsForRetry,
   markRotationAcked,
-  matchJoinRequest,
   verifyAndUnwrapJoinAccept,
   verifyJoinRejectPacket,
   verifyKeyRotateAckPacket,
@@ -98,7 +98,15 @@ import {
   executeMemberRemoval,
   type MemberRemovalResult,
 } from './engine/memberRemoval';
-import { NetworkPacketGuard } from './engine/packetSecurity';
+import {
+  JOIN_RATE_LIMIT_COOLDOWN_MS,
+  JOIN_RATE_LIMIT_MAX_FAILURES_PER_IDENTITY,
+  JOIN_REPLAY_TTL_MS,
+  JoinAttemptRateLimiter,
+  authenticateIncomingJoinAccept,
+  processIncomingJoinRequest,
+} from './engine/joinSecurity';
+import { AuthenticatedReplayCache, NetworkPacketGuard } from './engine/packetSecurity';
 import {
   FileTransferManager,
   buildFileAcceptPacket,
@@ -373,6 +381,11 @@ export default function App() {
   // Missing messages held by simulated peers for gap healing demonstration
   const heldGapMessagesRef = useRef<Record<RoomId, Message[]>>({});
   const failedJoinAttemptsRef = useRef<number>(0);
+  const failedJoinCooldownUntilRef = useRef<number>(0);
+  const joinRateLimiterRef = useRef<JoinAttemptRateLimiter>(new JoinAttemptRateLimiter());
+  const authenticatedReplayCacheRef = useRef<AuthenticatedReplayCache>(
+    new AuthenticatedReplayCache(),
+  );
   const pendingJoinResolversRef = useRef<
     Map<
       string,
@@ -390,8 +403,6 @@ export default function App() {
       }
     >
   >(new Map());
-  // Recently handled join request ids, used to reject exact replays.
-  const seenJoinRequestsRef = useRef<Map<string, number>>(new Map());
   // Consumed host approval request ids (enforces one-time approval consumption).
   const approvedJoinRequestIdsRef = useRef<Set<string>>(new Set());
   // Host-side queue of incoming verified PAKE requests awaiting explicit user approval.
@@ -757,8 +768,8 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
 
-    const guard = new NetworkPacketGuard();
-    const mesh = new BrowserLanMesh((pkt: LanWirePacket) => {
+    const guard = new NetworkPacketGuard({ deferReplayCommit: true });
+    const mesh = new BrowserLanMesh((pkt: LanWirePacket, meta?: IncomingPacketMeta) => {
       const { identity: me, rooms: currentRooms, activeRoomId: currentActive, screen: currentScreen } =
         stateRef.current;
       if (!me) return;
@@ -851,6 +862,7 @@ export default function App() {
             setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
+          guard.commitReplay(pkt);
           notePeerActivity(pkt.roomId, pkt.senderId);
           setRooms((prev) => {
             const target = prev[pkt.roomId];
@@ -977,6 +989,7 @@ export default function App() {
             return;
           }
 
+          guard.commitReplay(pkt);
           notePeerActivity(pkt.roomId, pkt.senderId);
           const isViewing =
             (currentScreen === 'room' || currentScreen === 'lab') && currentActive === pkt.roomId;
@@ -1148,57 +1161,46 @@ export default function App() {
       }
 
       if (pkt.type === 'join_request') {
+        const sourceAddr = meta?.sourceAddr;
+        const now = Date.now();
+        const slot = joinRateLimiterRef.current.reserveSourceSlot(sourceAddr, now);
+        if (!slot.allowed) return;
+
         void (async () => {
           const host = stateRef.current.identity;
           if (!host) return;
-          // Bind the claimed author id to the presented public key.
-          let requesterId: string;
-          try {
-            requesterId = await deriveAuthorId(pkt.publicKeyJwk);
-          } catch {
-            return;
-          }
-          if (requesterId !== pkt.senderId) return;
-
-          // Reject exact replays of a recently handled request id.
-          const now = Date.now();
-          const seenKey = `${pkt.senderId}:${pkt.requestId}`;
-          const seen = seenJoinRequestsRef.current;
-          for (const [key, ts] of seen) {
-            if (now - ts > 5 * 60_000) seen.delete(key);
-          }
-          if (seen.has(seenKey)) return;
-          while (seen.size >= 2000) {
-            const oldestKey = seen.keys().next().value;
-            if (!oldestKey) break;
-            seen.delete(oldestKey);
-          }
-          seen.set(seenKey, now);
-
-          const match = await matchJoinRequest({
+          const verdict = await processIncomingJoinRequest({
             rooms: stateRef.current.rooms,
             hostId: host.authorId,
-            senderId: pkt.senderId,
-            displayName: pkt.displayName,
-            requestId: pkt.requestId,
-            timestampMs: pkt.timestampMs,
-            proofHex: pkt.proofHex,
+            packet: pkt,
+            sourceAddr,
+            rateLimiter: joinRateLimiterRef.current,
+            replayCache: authenticatedReplayCacheRef.current,
             nowMs: now,
+            sourceSlotReserved: true,
           });
-          // A broadcast request that matches no room is ignored so unrelated
-          // hosts cannot race a valid accept with a spoofed reject.
-          if (match.status === 'no-match') return;
-          if (match.status !== 'ok') {
+          if (
+            verdict.status !== 'ok' &&
+            verdict.status !== 'closed' &&
+            verdict.status !== 'full' &&
+            verdict.status !== 'removed'
+          ) {
+            return;
+          }
+
+          guard.commitReplay(pkt, now);
+
+          if (verdict.status !== 'ok') {
             const reason =
-              match.status === 'removed'
+              verdict.status === 'removed'
                 ? 'You were removed from this room.'
-                : match.status === 'full'
+                : verdict.status === 'full'
                   ? 'This room is full.'
                   : 'Invite mode is closed for this room.';
             const reject = await buildJoinRejectPacket({
-              room: match.room,
+              room: verdict.room,
               senderId: host.authorId,
-              targetId: pkt.senderId,
+              targetId: verdict.requesterId,
               requestId: pkt.requestId,
               reason,
               attemptsRemaining: 0,
@@ -1207,83 +1209,87 @@ export default function App() {
             return;
           }
 
-          try {
-            if (!isValidEcP256PublicJwk(pkt.publicKeyJwk)) return;
-            const joinerFingerprint = await computePublicKeyFingerprint(pkt.publicKeyJwk);
-            const receivedAtMs = Date.now();
-            const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
-            setPendingJoinApprovals((prev) => {
-              const pruned = prev.filter((item) => item.expiresAtMs > receivedAtMs);
-              if (pruned.some((item) => item.requestId === pkt.requestId)) {
-                return pruned;
-              }
-              const withoutSamePeer = pruned.filter(
-                (item) =>
-                  !(
-                    item.roomId === match.room.roomId &&
-                    item.request.senderId === pkt.senderId
-                  ),
-              );
-              const next = [
-                ...withoutSamePeer,
-                {
-                  requestId: pkt.requestId,
-                  roomId: match.room.roomId,
-                  roomName: match.room.name,
-                  request: pkt,
-                  joinerFingerprint,
-                  receivedAtMs,
-                  expiresAtMs,
-                },
-              ];
-              return next.slice(-32);
-            });
-            setComposerNotice(
-              `Join request from ${pkt.displayName} for ${match.room.name} — verify fingerprint and approve or decline above.`,
+          const receivedAtMs = Date.now();
+          const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
+          setPendingJoinApprovals((prev) => {
+            const pruned = prev.filter((item) => item.expiresAtMs > receivedAtMs);
+            if (pruned.some((item) => item.requestId === pkt.requestId)) {
+              return pruned;
+            }
+            const withoutSamePeer = pruned.filter(
+              (item) =>
+                !(
+                  item.roomId === verdict.room.roomId &&
+                  item.request.senderId === verdict.requesterId
+                ),
             );
-          } catch {
-            // Ignore malformed or unsupported join attempts.
-          }
+            const next = [
+              ...withoutSamePeer,
+              {
+                requestId: pkt.requestId,
+                roomId: verdict.room.roomId,
+                roomName: verdict.room.name,
+                request: pkt,
+                joinerFingerprint: verdict.fingerprint,
+                receivedAtMs,
+                expiresAtMs,
+              },
+            ];
+            return next.slice(-32);
+          });
+          setComposerNotice(
+            `Join request from ${pkt.displayName} for ${verdict.room.name} — verify fingerprint and approve or decline above.`,
+          );
         })();
         return;
       }
 
       if (pkt.type === 'join_accept' && pkt.targetId === me.authorId) {
         const pending = pendingJoinMetaRef.current.get(pkt.requestId);
-        // Only accept an accept for a request this tab actually made. This
-        // rejects unsolicited packets and replayed accepts.
+        // Only accept an accept for a request this tab actually made.
         if (!pending) return;
         void (async () => {
-          try {
-            if (!isValidEcP256PublicJwk(pkt.senderPublicKeyJwk)) return;
-            const receivedFingerprint = await computePublicKeyFingerprint(
-              pkt.senderPublicKeyJwk,
-            );
-            pending.cancelTimeout?.();
+          const auth = await authenticateIncomingJoinAccept({
+            identity: me,
+            packet: pkt,
+            pending,
+            isPendingStillActive: () =>
+              pendingJoinMetaRef.current.get(pkt.requestId) === pending,
+            replayCache: authenticatedReplayCacheRef.current,
+          });
+          if (!auth.ok) {
+            // Unauthenticated / invalid / wrong-room / wrong-peer / replayed accept:
+            // never cancel timeouts, poison replay state, or disturb pending join state.
+            return;
+          }
 
-            if (pending.expectedHostFingerprint) {
+          guard.commitReplay(pkt);
+          pending.cancelTimeout?.();
+
+          if (pending.expectedHostFingerprint) {
+            try {
               await completeVerifiedJoinAccept({
                 me,
                 packet: pkt,
                 canonicalCode: pending.canonicalCode,
                 expectedHostFingerprint: pending.expectedHostFingerprint,
               });
-              return;
+            } catch {
+              // Keep safe generic failure path.
             }
-
-            setPendingHostVerification({
-              requestId: pkt.requestId,
-              roomId: pkt.roomMeta.roomId,
-              roomName: pkt.roomMeta.name,
-              hostId: pkt.senderId,
-              hostDisplayName: pkt.roomMeta.members[pkt.senderId]?.displayName ?? 'Room host',
-              hostFingerprint: receivedFingerprint,
-              packet: pkt,
-              canonicalCode: pending.canonicalCode,
-            });
-          } catch {
-            // Leave pending error handling or let user retry if unverified.
+            return;
           }
+
+          setPendingHostVerification({
+            requestId: pkt.requestId,
+            roomId: auth.roomId,
+            roomName: pkt.roomMeta.name,
+            hostId: pkt.senderId,
+            hostDisplayName: pkt.roomMeta.members[pkt.senderId]?.displayName ?? 'Room host',
+            hostFingerprint: auth.hostFingerprint,
+            packet: pkt,
+            canonicalCode: pending.canonicalCode,
+          });
         })();
         return;
       }
@@ -1298,18 +1304,31 @@ export default function App() {
             localJoinCode: pending.canonicalCode,
           });
           if (!valid) return;
+          if (pendingJoinMetaRef.current.get(pkt.requestId) !== pending) return;
+          const rejectKey = `jrj:${pkt.senderId}:${me.authorId}:${pkt.requestId}`;
+          if (!authenticatedReplayCacheRef.current.commit(rejectKey, JOIN_REPLAY_TTL_MS)) {
+            return;
+          }
+          guard.commitReplay(pkt);
           const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
           if (!resolver) return;
+          pending.cancelTimeout?.();
           pendingJoinResolversRef.current.delete(pkt.requestId);
           pendingJoinMetaRef.current.delete(pkt.requestId);
           failedJoinAttemptsRef.current += 1;
-          const remaining = Math.max(0, 5 - failedJoinAttemptsRef.current);
+          const remaining = Math.max(
+            0,
+            JOIN_RATE_LIMIT_MAX_FAILURES_PER_IDENTITY - failedJoinAttemptsRef.current,
+          );
+          if (remaining === 0) {
+            failedJoinCooldownUntilRef.current = Date.now() + JOIN_RATE_LIMIT_COOLDOWN_MS;
+          }
           resolver({
             ok: false,
             kind: 'wrong-code',
             message:
               remaining === 0
-                ? 'Rate limited: 5 failed join attempts reached. Wait before retrying or confirm the code with your teammate.'
+                ? 'Rate limited: too many failed join attempts. Wait 60 seconds before retrying or confirm the code with your teammate.'
                 : `${pkt.reason} (${remaining} tries remaining).`,
           });
         })();
@@ -1323,6 +1342,7 @@ export default function App() {
         void (async () => {
           try {
             const member = await verifyMemberJoined({ room, packet: pkt });
+            guard.commitReplay(pkt);
             setRooms((prev) => {
               const target = prev[pkt.roomId];
               if (!target) return prev;
@@ -1391,6 +1411,7 @@ export default function App() {
           void (async () => {
             try {
               const notice = await verifySelfRemovalNotice({ room, packet: pkt, identity: me });
+              guard.commitReplay(pkt);
               setRooms((prev) => {
                 const target = prev[pkt.roomId];
                 if (!target) return prev;
@@ -1405,6 +1426,7 @@ export default function App() {
         void (async () => {
           try {
             const rotation = await verifyKeyRotation({ room, packet: pkt, identity: me });
+            guard.commitReplay(pkt);
             setRooms((prev) => {
               const target = prev[pkt.roomId];
               if (!target) return prev;
@@ -1443,6 +1465,7 @@ export default function App() {
         void (async () => {
           const valid = await verifyKeyRotateAckPacket({ room, packet: pkt });
           if (!valid) return;
+          guard.commitReplay(pkt);
           setRooms((prev) => {
             const target = prev[pkt.roomId];
             if (!target) return prev;
@@ -1642,6 +1665,7 @@ export default function App() {
             setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
+          guard.commitReplay(pkt);
           const now = Date.now();
           const session: LocalhostShareSession = {
             shareId: pkt.shareId,
@@ -1682,6 +1706,7 @@ export default function App() {
             setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
+          guard.commitReplay(pkt);
           const now = Date.now();
           if (pkt.approved) {
             setActiveLocalhostShares((prev) => {
@@ -1735,6 +1760,7 @@ export default function App() {
             setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
+          guard.commitReplay(pkt);
           setPendingLocalhostRequests((prev) => prev.filter((s) => s.shareId !== pkt.shareId));
           setActiveLocalhostShares((prev) => prev.filter((s) => s.shareId !== pkt.shareId));
           setComposerNotice(pkt.reason || 'Peer stopped/revoked the scoped localhost share.');
@@ -1751,6 +1777,7 @@ export default function App() {
             setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
+          guard.commitReplay(pkt);
           setRooms((prev) => {
             const latest = prev[pkt.roomId];
             if (!latest || latest.currentEpoch !== room.currentEpoch) return prev;
@@ -2242,7 +2269,7 @@ export default function App() {
       status: 'active',
       joinedEpoch: 1,
       presence: 'connected',
-      lanIp: identity.listenAddr,
+      lanIp: lanReachability.primaryAddr ?? identity.listenAddr,
       publicKeyJwk: identity.publicKeyJwk,
     };
 
@@ -2314,6 +2341,7 @@ export default function App() {
     const resolver = pendingJoinResolversRef.current.get(packet.requestId);
     pendingJoinResolversRef.current.delete(packet.requestId);
     failedJoinAttemptsRef.current = 0;
+    failedJoinCooldownUntilRef.current = 0;
     resolver?.({ ok: true, roomId: joinedRoom.roomId });
 
     // Ask the host for its have summary once the room state is installed.
@@ -2492,6 +2520,21 @@ export default function App() {
   > {
     if (!identity) {
       return { ok: false, kind: 'not-found', message: 'Local identity is not initialized.' };
+    }
+
+    const nowMs = Date.now();
+    if (failedJoinCooldownUntilRef.current > nowMs) {
+      const waitSec = Math.max(1, Math.ceil((failedJoinCooldownUntilRef.current - nowMs) / 1000));
+      return {
+        ok: false,
+        kind: 'wrong-code',
+        attemptsRemaining: 0,
+        message: `Rate limited: too many failed join attempts. Wait ${waitSec}s before retrying.`,
+      };
+    }
+    if (failedJoinCooldownUntilRef.current > 0) {
+      failedJoinCooldownUntilRef.current = 0;
+      failedJoinAttemptsRef.current = 0;
     }
 
     let normalizedExpectedFp: string | null = null;
@@ -4026,6 +4069,9 @@ export default function App() {
     }
     heldGapMessagesRef.current = {};
     failedJoinAttemptsRef.current = 0;
+    failedJoinCooldownUntilRef.current = 0;
+    joinRateLimiterRef.current = new JoinAttemptRateLimiter();
+    authenticatedReplayCacheRef.current = new AuthenticatedReplayCache();
     const seeded = await createInitialWorkspace('Jaideep', lanReachability.primaryAddr ?? '');
     setIdentity(seeded.identity);
     setRooms(seeded.rooms);

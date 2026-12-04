@@ -24,6 +24,7 @@ export function CreateRoomModal({
   const [error, setError] = useState('');
   const [created, setCreated] = useState<{ roomId: string; joinCode: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedAddr, setCopiedAddr] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -50,6 +51,17 @@ export function CreateRoomModal({
       await navigator.clipboard.writeText(created.joinCode);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function copyListenAddr() {
+    if (!listenAddr) return;
+    try {
+      await navigator.clipboard.writeText(listenAddr);
+      setCopiedAddr(true);
+      setTimeout(() => setCopiedAddr(false), 1500);
     } catch {
       // ignore
     }
@@ -184,10 +196,21 @@ export function CreateRoomModal({
                   <span>{copied ? 'Copied' : 'Copy code'}</span>
                 </button>
               </div>
-              <div className="text-xs font-mono space-y-1" style={{ color: 'var(--muted)' }}>
+              <div className="text-xs font-mono space-y-1.5" style={{ color: 'var(--muted)' }}>
                 {listenAddr ? (
                   <>
-                    <div>Manual fallback address: {listenAddr}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>Manual fallback address: {listenAddr}</span>
+                      <button
+                        type="button"
+                        onClick={copyListenAddr}
+                        className="h-7 inline-flex items-center gap-1 px-2.5 text-[11px] font-sans font-semibold rounded-[6px] border cursor-pointer hover:bg-[var(--hover)] shrink-0"
+                        style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                      >
+                        {copiedAddr ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedAddr ? 'Copied' : 'Copy address'}</span>
+                      </button>
+                    </div>
                     {alternateAddrs.length > 0 && (
                       <div className="text-[11px]">
                         Other LAN interfaces: {alternateAddrs.join(', ')}

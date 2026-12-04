@@ -252,6 +252,8 @@ export interface IngestResult {
   diagnostics: DiagnosticsCounters;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
 /** Pure message ingestion enforcing room ID, size ceiling, signature, membership, epoch ban, and deduplication. */
 export function ingestMessage(
   room: RoomData,
@@ -272,7 +274,7 @@ export function ingestMessage(
   if (!Number.isSafeInteger(msg.sequence) || msg.sequence <= 0) return drop('invalid_sequence');
   if (msg.id !== `${msg.authorId}:${msg.sequence}`) return drop('invalid_sequence');
   if (
-    new TextEncoder().encode(msg.body).length > MAX_TEXT_MESSAGE_BYTES ||
+    TEXT_ENCODER.encode(msg.body).length > MAX_TEXT_MESSAGE_BYTES ||
     msg.ciphertextHex.length > (MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2
   ) {
     return drop('oversized_body');

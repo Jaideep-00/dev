@@ -1,7 +1,8 @@
 use devchat_core::safety::select_lan_interface;
 pub use devchat_core::types::MAX_UDP_PACKET_BYTES;
 use devchat_core::types::NetworkInterfaceCandidate;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -11,6 +12,11 @@ use tokio::sync::{mpsc, oneshot};
 pub const DEVCHAT_LAN_UDP_PORT: u16 = 41739;
 const INBOUND_UDP_RATE_WINDOW: Duration = Duration::from_secs(1);
 const MAX_INBOUND_UDP_PACKETS_PER_SEC: usize = 400;
+const JOIN_IP_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_JOIN_REQUESTS_PER_IP_PER_WINDOW: usize = 12;
+const JOIN_GLOBAL_RATE_WINDOW: Duration = Duration::from_secs(30);
+const MAX_JOIN_REQUESTS_GLOBAL_PER_WINDOW: usize = 60;
+const MAX_TRACKED_JOIN_IPS: usize = 256;
 
 fn is_message_too_large_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(10040 | 90 | 40))
@@ -26,9 +32,9 @@ pub enum NetError {
     ChannelClosed,
 }
 
-/// Validates raw inbound UDP bytes before forwarding to the WebView IPC bridge.
-/// Enforces byte bounds, UTF-8 decoding, JSON object parsing, and a non-empty `type` discriminator.
-pub fn validate_inbound_udp_frame(bytes: &[u8]) -> Option<String> {
+/// Validates raw inbound UDP bytes before forwarding to the WebView IPC bridge and returns
+/// the sanitized JSON string alongside its validated packet `type` discriminator.
+pub fn validate_inbound_udp_frame_with_type(bytes: &[u8]) -> Option<(String, String)> {
     if bytes.is_empty() || bytes.len() > MAX_UDP_PACKET_BYTES {
         return None;
     }
@@ -42,7 +48,80 @@ pub fn validate_inbound_udp_frame(bytes: &[u8]) -> Option<String> {
     if packet_type.is_empty() || packet_type.len() > 32 {
         return None;
     }
-    Some(trimmed.to_string())
+    Some((trimmed.to_string(), packet_type.to_string()))
+}
+
+/// Validates raw inbound UDP bytes before forwarding to the WebView IPC bridge.
+/// Enforces byte bounds, UTF-8 decoding, JSON object parsing, and a non-empty `type` discriminator.
+pub fn validate_inbound_udp_frame(bytes: &[u8]) -> Option<String> {
+    validate_inbound_udp_frame_with_type(bytes).map(|(json, _)| json)
+}
+
+#[derive(Clone, Copy)]
+struct IpJoinWindow {
+    window_start: Instant,
+    count: usize,
+    last_seen: Instant,
+}
+
+/// Bounded per-source-IP and global rate limiter for inbound UDP `join_request` packets.
+/// Keys by OS socket source IP (`SocketAddr::ip()`) rather than attacker-controlled JSON claims.
+struct JoinRequestRateLimiter {
+    global_window_start: Instant,
+    global_count: usize,
+    per_ip: HashMap<IpAddr, IpJoinWindow>,
+}
+
+impl JoinRequestRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            global_window_start: now,
+            global_count: 0,
+            per_ip: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, src_ip: IpAddr, now: Instant) -> bool {
+        if now.duration_since(self.global_window_start) >= JOIN_GLOBAL_RATE_WINDOW {
+            self.global_window_start = now;
+            self.global_count = 0;
+        }
+        if self.global_count >= MAX_JOIN_REQUESTS_GLOBAL_PER_WINDOW {
+            return false;
+        }
+
+        if self.per_ip.len() >= MAX_TRACKED_JOIN_IPS && !self.per_ip.contains_key(&src_ip) {
+            self.per_ip
+                .retain(|_, w| now.duration_since(w.window_start) < JOIN_IP_RATE_WINDOW);
+            if self.per_ip.len() >= MAX_TRACKED_JOIN_IPS {
+                if let Some(oldest_ip) = self
+                    .per_ip
+                    .iter()
+                    .min_by_key(|(_, w)| w.last_seen)
+                    .map(|(ip, _)| *ip)
+                {
+                    self.per_ip.remove(&oldest_ip);
+                }
+            }
+        }
+
+        let entry = self.per_ip.entry(src_ip).or_insert(IpJoinWindow {
+            window_start: now,
+            count: 0,
+            last_seen: now,
+        });
+        entry.last_seen = now;
+        if now.duration_since(entry.window_start) >= JOIN_IP_RATE_WINDOW {
+            entry.window_start = now;
+            entry.count = 0;
+        }
+        if entry.count >= MAX_JOIN_REQUESTS_PER_IP_PER_WINDOW {
+            return false;
+        }
+        entry.count += 1;
+        self.global_count += 1;
+        true
+    }
 }
 
 struct InboundRateLimiter {
@@ -168,11 +247,17 @@ impl LanMeshHandle {
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_UDP_PACKET_BYTES + 1];
             let mut limiter = InboundRateLimiter::new();
+            let mut join_limiter = JoinRequestRateLimiter::new(Instant::now());
             while let Ok((len, src)) = recv_sock.recv_from(&mut buf).await {
-                if !limiter.allow(Instant::now()) {
+                let now = Instant::now();
+                if !limiter.allow(now) {
                     continue;
                 }
-                if let Some(json_str) = validate_inbound_udp_frame(&buf[..len]) {
+                if let Some((json_str, pkt_type)) = validate_inbound_udp_frame_with_type(&buf[..len])
+                {
+                    if pkt_type == "join_request" && !join_limiter.allow(src.ip(), now) {
+                        continue;
+                    }
                     on_packet(json_str, src);
                 }
             }
@@ -244,5 +329,34 @@ mod tests {
         }
         assert!(!limiter.allow(start));
         assert!(limiter.allow(start + INBOUND_UDP_RATE_WINDOW));
+    }
+
+    #[test]
+    fn join_request_rate_limiter_enforces_per_ip_limits_expiry_and_memory_bounds() {
+        let start = Instant::now();
+        let mut limiter = JoinRequestRateLimiter::new(start);
+        let attacker_ip: IpAddr = "192.168.1.99".parse().unwrap();
+        let peer_ip: IpAddr = "192.168.1.50".parse().unwrap();
+
+        for _ in 0..MAX_JOIN_REQUESTS_PER_IP_PER_WINDOW {
+            assert!(limiter.allow(attacker_ip, start));
+        }
+        assert!(!limiter.allow(attacker_ip, start));
+        // Distinct LAN peer IP is not locked out by attacker IP flood
+        assert!(limiter.allow(peer_ip, start));
+
+        // Window expiry restores access (no permanent lockout)
+        assert!(limiter.allow(attacker_ip, start + JOIN_IP_RATE_WINDOW));
+
+        // Bounded tracking map across > MAX_TRACKED_JOIN_IPS distinct source IPs
+        let later = start + Duration::from_secs(120);
+        let mut flood_limiter = JoinRequestRateLimiter::new(later);
+        for i in 0..(MAX_TRACKED_JOIN_IPS + 20) {
+            let ip: IpAddr = format!("10.0.{}.{}", (i >> 8) & 0xff, i & 0xff)
+                .parse()
+                .unwrap();
+            let _ = flood_limiter.allow(ip, later);
+        }
+        assert!(flood_limiter.per_ip.len() <= MAX_TRACKED_JOIN_IPS);
     }
 }

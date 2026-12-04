@@ -400,15 +400,21 @@ export type LanWirePacket =
 
 const CHANNEL_NAME = 'devchat-lan-v1';
 
+export interface IncomingPacketMeta {
+  sourceAddr?: string;
+}
+
 export interface BrowserLanPacketGuard {
   evaluate(
     raw: unknown,
+    nowMs?: number,
+    meta?: IncomingPacketMeta,
   ): { accepted: true; packet: LanWirePacket } | { accepted: false; reason: string };
 }
 
 export interface BrowserLanMeshOptions {
   guard?: BrowserLanPacketGuard;
-  onRejected?: (reason: string) => void;
+  onRejected?: (reason: string, meta?: IncomingPacketMeta) => void;
 }
 
 export interface LanTransportOutcome {
@@ -441,26 +447,29 @@ export class BrowserLanMesh {
   private nativeUnlisten: (() => void) | null = null;
   private closed = false;
   private guard: BrowserLanPacketGuard | undefined;
-  private onRejected: ((reason: string) => void) | undefined;
+  private onRejected: ((reason: string, meta?: IncomingPacketMeta) => void) | undefined;
 
-  constructor(private onPacket: (pkt: LanWirePacket) => void, options?: BrowserLanMeshOptions) {
+  constructor(
+    private onPacket: (pkt: LanWirePacket, meta?: IncomingPacketMeta) => void,
+    options?: BrowserLanMeshOptions,
+  ) {
     this.guard = options?.guard;
     this.onRejected = options?.onRejected;
 
-    const handleIncoming = (raw: unknown) => {
+    const handleIncoming = (raw: unknown, meta?: IncomingPacketMeta) => {
       if (this.guard) {
-        const verdict = this.guard.evaluate(raw);
+        const verdict = this.guard.evaluate(raw, Date.now(), meta);
         if (verdict.accepted) {
-          this.onPacket(verdict.packet);
+          this.onPacket(verdict.packet, meta);
         } else {
-          this.onRejected?.(verdict.reason);
+          this.onRejected?.(verdict.reason, meta);
         }
         return;
       }
       if (validateLanWirePacket(raw)) {
-        this.onPacket(raw);
+        this.onPacket(raw, meta);
       } else {
-        this.onRejected?.('malformed');
+        this.onRejected?.('malformed', meta);
       }
     };
 
@@ -472,9 +481,9 @@ export class BrowserLanMesh {
     }
 
     if (isTauriRuntime()) {
-      void subscribeNativeLanPackets((parsed) => {
+      void subscribeNativeLanPackets((parsed, sourceAddr) => {
         if (this.closed) return;
-        handleIncoming(parsed);
+        handleIncoming(parsed, { sourceAddr });
       }).then((unlisten) => {
         if (this.closed) {
           try {

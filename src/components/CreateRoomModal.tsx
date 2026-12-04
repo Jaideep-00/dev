@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Plus } from 'lucide-react';
 import { isValidGitHubRepoUrl } from '../engine/lanChannel';
 
 interface CreateRoomModalProps {
@@ -52,127 +52,152 @@ export function CreateRoomModal({
   }
 
   return (
-    <div className="max-w-[480px] mx-auto my-10 p-6 rounded-[6px] border" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}>
-      {!created ? (
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <h1 className="text-[20px] font-semibold m-0 mb-1">Create room</h1>
-            <p className="text-sm m-0" style={{ color: 'var(--muted)' }}>
-              Generates a random 256-bit AES-GCM room key and a 60-bit 12-character PAKE join code.
-            </p>
-          </div>
-
-          <label className="block space-y-1.5">
-            <span className="block text-sm font-semibold">Room name</span>
-            <input
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. team-backend"
-              autoFocus
-              className="w-full h-9 px-3 rounded-[4px] border text-sm"
-              style={{
-                backgroundColor: 'var(--bg)',
-                borderColor: 'var(--border)',
-                color: 'var(--text)',
-              }}
-            />
-            {error && (
-              <span role="alert" className="block text-xs" style={{ color: 'var(--danger)' }}>
-                {error}
-              </span>
-            )}
-          </label>
-
-          <label className="block space-y-1.5">
-            <span className="block text-sm font-semibold">
-              GitHub repository (optional)
-            </span>
-            <input
-              type="url"
-              value={githubRepoUrl}
-              onChange={(e) => setGithubRepoUrl(e.target.value)}
-              placeholder="https://github.com/owner/repo"
-              className="w-full h-9 px-3 rounded-[4px] border text-sm"
-              style={{
-                backgroundColor: 'var(--bg)',
-                borderColor: 'var(--border)',
-                color: 'var(--text)',
-              }}
-            />
-            <span className="block text-xs" style={{ color: 'var(--muted)' }}>
-              This repository will be associated with this room and shared with its members.
-            </span>
-          </label>
-
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="px-4 py-2 text-sm font-semibold rounded-[4px] border cursor-pointer"
-              style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-2 text-sm font-semibold rounded-[4px] cursor-pointer"
-              style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
-            >
-              Create room
-            </button>
-          </div>
-        </form>
-      ) : (
-        <div className="space-y-4">
-          <div>
-            <h1 className="text-[20px] font-semibold m-0 mb-1">Room ready — {name}</h1>
-            <p className="text-sm m-0" style={{ color: 'var(--muted)' }}>
-              Invite mode is open for 5 minutes. Share this code aloud or in person on your local WiFi.
-            </p>
-          </div>
-
-          <div
-            className="p-4 rounded-[4px] border space-y-2"
-            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-          >
-            <div className="text-xs" style={{ color: 'var(--muted)' }}>
-              12-character join code (60-bit PAKE secret)
-            </div>
-            <div className="flex items-center justify-between gap-3">
-              <span
-                className="font-mono text-lg font-semibold tracking-wider"
-                style={{ color: 'var(--accent-text)' }}
-              >
-                {created.joinCode}
-              </span>
+    <div className="max-w-[520px] mx-auto my-8 px-4">
+      <div
+        className="p-6 rounded-[12px] border space-y-5"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        {!created ? (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h1 className="text-[18px] font-semibold m-0 mb-1">Create room</h1>
+                <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+                  Generates a random 256-bit AES-GCM room key and a 60-bit 12-character PAKE join code.
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={copyCode}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                onClick={onCancel}
+                className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer shrink-0 hover:bg-[var(--hover)]"
+                style={{
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
               >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copied ? 'Copied' : 'Copy code'}</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back</span>
               </button>
             </div>
-            <div className="text-xs font-mono" style={{ color: 'var(--muted)' }}>
-              Manual fallback address: {listenAddr}
+
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-semibold">Room name</span>
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. capstone-core"
+                autoFocus
+                className="w-full h-9 px-3 rounded-[8px] border text-sm"
+                style={{
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              />
+              {error && (
+                <span role="alert" className="block text-xs" style={{ color: 'var(--danger)' }}>
+                  {error}
+                </span>
+              )}
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-semibold">
+                GitHub repository (optional)
+              </span>
+              <input
+                type="url"
+                value={githubRepoUrl}
+                onChange={(e) => setGithubRepoUrl(e.target.value)}
+                placeholder="https://github.com/owner/repo"
+                className="w-full h-9 px-3 rounded-[8px] border text-sm"
+                style={{
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              />
+              <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                Validated HTTPS github.com repository link shown in Room Info.
+              </span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={onCancel}
+                className="h-9 px-4 text-xs font-semibold rounded-[8px] border cursor-pointer hover:bg-[var(--hover)]"
+                style={{
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 text-xs font-semibold rounded-[8px] inline-flex items-center gap-1.5 cursor-pointer border-0"
+                style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Create room</span>
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="space-y-4">
+            <div>
+              <h1 className="text-[18px] font-semibold m-0 mb-1">Room ready — {name}</h1>
+              <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+                Invite mode is open for 5 minutes. Share this code aloud or via QR on your local network.
+              </p>
+            </div>
+
+            <div
+              className="p-4 rounded-[10px] border space-y-2.5"
+              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+            >
+              <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                12-character join code (60-bit PAKE secret)
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span
+                  className="font-mono text-lg font-semibold tracking-wider"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  {created.joinCode}
+                </span>
+                <button
+                  type="button"
+                  onClick={copyCode}
+                  className="h-8 inline-flex items-center gap-1.5 px-3 text-xs font-semibold rounded-[8px] border cursor-pointer hover:bg-[var(--hover)]"
+                  style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                >
+                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copied ? 'Copied' : 'Copy code'}</span>
+                </button>
+              </div>
+              <div className="text-xs font-mono" style={{ color: 'var(--muted)' }}>
+                Manual fallback address: {listenAddr}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => onEnterRoom(created.roomId)}
+                className="h-9 px-4 text-xs font-semibold rounded-[8px] cursor-pointer border-0"
+                style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+              >
+                Open room
+              </button>
             </div>
           </div>
-
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => onEnterRoom(created.roomId)}
-              className="px-4 py-2 text-sm font-semibold rounded-[4px] cursor-pointer"
-              style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
-            >
-              Open room
-            </button>
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

@@ -1,49 +1,28 @@
-import { roomSigil } from '../engine/safety';
+import { computeInitials, deterministicTint } from './PeerAvatar';
 
 interface RoomSigilProps {
   roomId: string;
+  name?: string;
+  size?: 'xs' | 'sm' | 'md' | 'lg';
 }
 
-export function RoomSigil({ roomId }: RoomSigilProps) {
-  const { shape, color } = roomSigil(roomId);
+const SIGIL_SIZES: Record<NonNullable<RoomSigilProps['size']>, string> = {
+  xs: 'w-5 h-5 text-[9px] rounded-[5px]',
+  sm: 'w-7 h-7 text-[11px] rounded-[7px]',
+  md: 'w-9 h-9 text-xs rounded-[8px]',
+  lg: 'w-12 h-12 text-sm rounded-[11px]',
+};
 
-  if (shape === 'diamond') {
-    return (
-      <svg
-        width="12"
-        height="12"
-        viewBox="0 0 12 12"
-        className="shrink-0"
-        aria-hidden="true"
-      >
-        <polygon points="6,1 11,6 6,11 1,6" fill={color} />
-      </svg>
-    );
-  }
-
-  if (shape === 'hex') {
-    return (
-      <svg
-        width="12"
-        height="12"
-        viewBox="0 0 12 12"
-        className="shrink-0"
-        aria-hidden="true"
-      >
-        <polygon points="6,1 10.5,3.5 10.5,8.5 6,11 1.5,8.5 1.5,3.5" fill={color} />
-      </svg>
-    );
-  }
-
+export function RoomSigil({ roomId, name = '', size = 'md' }: RoomSigilProps) {
+  const bg = deterministicTint(roomId);
+  const label = computeInitials(name || roomId, roomId);
   return (
-    <svg
-      width="12"
-      height="12"
-      viewBox="0 0 12 12"
-      className="shrink-0"
+    <span
+      className={`inline-flex items-center justify-center font-semibold shrink-0 select-none tracking-tight ${SIGIL_SIZES[size]}`}
+      style={{ backgroundColor: bg, color: '#0E1017' }}
       aria-hidden="true"
     >
-      <rect x="2" y="2" width="8" height="8" rx="1.5" fill={color} />
-    </svg>
+      {label}
+    </span>
   );
 }

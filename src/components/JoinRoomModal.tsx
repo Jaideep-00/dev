@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { QrCode } from 'lucide-react';
+import { ArrowLeft, QrCode, ShieldCheck } from 'lucide-react';
 import {
   formatPublicKeyFingerprint,
   parsePublicKeyFingerprint,
@@ -162,279 +162,301 @@ export function JoinRoomModal({
   }
 
   return (
-    <div
-      className="max-w-[500px] mx-auto my-10 p-6 rounded-[6px] border"
-      style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-    >
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div>
-          <h1 className="text-[20px] font-semibold m-0 mb-1">Join room</h1>
-          <p className="text-sm m-0" style={{ color: 'var(--muted)' }}>
-            Enter a 12-character code, paste an invite QR URI (`devchat://join?...`), or scan a QR image where supported. Host approval still applies.
-          </p>
-        </div>
-
-        <div
-          className="p-3 rounded-[4px] border space-y-2 text-xs"
-          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-semibold">
-              <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
-              <span>Import or scan invite QR</span>
-            </span>
-            {hasPlatformBarcodeScanner && (
-              <>
-                <input
-                  ref={qrFileRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => void handleQrImageSelected(e)}
-                />
-                <button
-                  type="button"
-                  onClick={() => qrFileRef.current?.click()}
-                  className="px-2.5 py-1 rounded-[4px] border text-xs font-semibold cursor-pointer"
-                  style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
-                >
-                  Scan QR image
-                </button>
-              </>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              value={qrInput}
-              onChange={(e) => setQrInput(e.target.value)}
-              placeholder="Paste devchat://join?code=...&fp=..."
-              className="flex-1 h-8 px-2.5 rounded-[4px] border font-mono text-[11px]"
+    <div className="max-w-[540px] mx-auto my-8 px-4">
+      <div
+        className="p-6 rounded-[12px] border"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h1 className="text-[18px] font-semibold m-0 mb-1">Join room</h1>
+              <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+                Enter a 12-character code, paste an invite QR URI (`devchat://join?...`), or scan a QR image. Host approval still applies.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer shrink-0 hover:bg-[var(--hover)]"
               style={{
-                backgroundColor: 'var(--surface)',
+                backgroundColor: 'var(--bg)',
                 borderColor: 'var(--border)',
                 color: 'var(--text)',
               }}
-            />
-            <button
-              type="button"
-              onClick={() => applyInviteInput(qrInput)}
-              disabled={!qrInput.trim()}
-              className="px-3 h-8 rounded-[4px] border text-xs font-semibold cursor-pointer disabled:opacity-50"
-              style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
             >
-              Load URI
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back</span>
             </button>
           </div>
-          {qrStatus && (
-            <div style={{ color: 'var(--success)' }}>{qrStatus}</div>
-          )}
-        </div>
 
-        <label className="block space-y-1.5">
-          <span className="block text-sm font-semibold">Join code</span>
-          <input
-            type="text"
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-            placeholder="7K2P-9QXM-4TDA"
-            autoFocus
-            className="w-full h-9 px-3 rounded-[4px] border font-mono text-sm uppercase tracking-wider"
-            style={{
-              backgroundColor: 'var(--bg)',
-              borderColor: 'var(--border)',
-              color: 'var(--text)',
-            }}
-          />
-          {error && (
-            <span role="alert" className="block text-xs" style={{ color: 'var(--danger)' }}>
-              {error}
-            </span>
-          )}
-        </label>
-
-        <label className="block space-y-1.5">
-          <span className="block text-sm font-semibold">
-            Expected host public-key fingerprint (optional SHA-256)
-          </span>
-          <input
-            type="text"
-            value={expectedFingerprint}
-            onChange={(e) => setExpectedFingerprint(e.target.value)}
-            placeholder="Paste 64-hex host fingerprint to pin before joining"
-            className="w-full h-9 px-3 rounded-[4px] border font-mono text-xs"
-            style={{
-              backgroundColor: 'var(--bg)',
-              borderColor: 'var(--border)',
-              color: 'var(--text)',
-            }}
-          />
-          <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
-            Leave blank to inspect and verify the host fingerprint interactively after host approval.
-          </span>
-        </label>
-
-        {pendingHostVerification && (
           <div
-            role="region"
-            aria-label="Verify host public-key fingerprint"
-            className="p-3.5 rounded-[4px] border space-y-2 text-xs"
-            style={{
-              backgroundColor: 'var(--bg)',
-              borderColor: 'var(--warning)',
-              color: 'var(--text)',
-            }}
-          >
-            <div className="font-semibold" style={{ color: 'var(--warning)' }}>
-              Verify host identity before admitting room keys
-            </div>
-            <div>
-              <span className="font-semibold">{pendingHostVerification.roomName}</span>
-              <span style={{ color: 'var(--muted)' }}>
-                {' '}
-                · Host: {pendingHostVerification.hostDisplayName} ({pendingHostVerification.hostId})
-              </span>
-            </div>
-            <div
-              className="p-2 rounded-[4px] border font-mono text-[11px] break-all"
-              style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
-            >
-              {formatPublicKeyFingerprint(pendingHostVerification.hostFingerprint)}
-            </div>
-            <p className="m-0 text-[11px]" style={{ color: 'var(--muted)' }}>
-              Compare this SHA-256 public-key fingerprint with your room owner. Display names alone are not trusted.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => onRejectHostVerification?.(pendingHostVerification.requestId)}
-                className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
-              >
-                Reject host
-              </button>
-              <button
-                type="button"
-                onClick={() => onConfirmHostVerification?.(pendingHostVerification.requestId)}
-                className="px-3 py-1.5 text-xs font-semibold rounded-[4px] cursor-pointer"
-                style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
-              >
-                Trust fingerprint & join
-              </button>
-            </div>
-          </div>
-        )}
-
-        {searching && !pendingHostVerification && (
-          <p role="status" className="text-xs m-0" style={{ color: 'var(--info)' }}>
-            Sent PAKE join proof over LAN. Waiting for host approval on the owner’s device…
-          </p>
-        )}
-
-        {warnDetail && (
-          <div
-            role="alert"
-            className="p-3 rounded-[4px] border text-xs space-y-1"
-            style={{
-              backgroundColor: 'var(--bg)',
-              borderColor: 'var(--warning)',
-              color: 'var(--text)',
-            }}
-          >
-            <div className="font-semibold" style={{ color: 'var(--warning)' }}>
-              No matching invite found on local network
-            </div>
-            <p className="m-0" style={{ color: 'var(--muted)' }}>
-              {warnDetail}
-            </p>
-          </div>
-        )}
-
-        {availableHints.length > 0 && (
-          <div
-            className="p-3 rounded-[4px] border space-y-2"
+            className="p-3.5 rounded-[10px] border space-y-2.5 text-xs"
             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
           >
-            <div className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
-              Nearby peers advertising open invites on 192.168.1.0/24
-            </div>
-            <div className="space-y-1.5">
-              {availableHints.map((room) => (
-                <div
-                  key={room.roomId}
-                  className="flex items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0 truncate">
-                    <span className="font-semibold">{room.name}</span>
-                    <span style={{ color: 'var(--muted)' }}>
-                      {' '}
-                      · hosted by {room.hostName} ({room.hostAddr})
-                    </span>
-                  </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
+                <span>Import or scan invite QR</span>
+              </span>
+              {hasPlatformBarcodeScanner && (
+                <>
+                  <input
+                    ref={qrFileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => void handleQrImageSelected(e)}
+                  />
                   <button
                     type="button"
-                    onClick={() => setCode(room.joinCode)}
-                    className="font-mono px-2 py-1 rounded-[4px] border shrink-0 cursor-pointer hover:bg-[var(--surface)]"
+                    onClick={() => qrFileRef.current?.click()}
+                    className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
                     style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
                   >
-                    {room.joinCode}
+                    Scan QR image
                   </button>
-                </div>
-              ))}
+                </>
+              )}
             </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={qrInput}
+                onChange={(e) => setQrInput(e.target.value)}
+                placeholder="Paste devchat://join?code=...&fp=..."
+                className="flex-1 h-8 px-2.5 rounded-[7px] border font-mono text-[11px]"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => applyInviteInput(qrInput)}
+                disabled={!qrInput.trim()}
+                className="px-3 h-8 rounded-[7px] border text-xs font-semibold cursor-pointer disabled:opacity-50 hover:bg-[var(--hover)]"
+                style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+              >
+                Load URI
+              </button>
+            </div>
+            {qrStatus && (
+              <div style={{ color: 'var(--success)' }}>{qrStatus}</div>
+            )}
           </div>
-        )}
 
-        <div>
-          <button
-            type="button"
-            onClick={() => setShowManual((v) => !v)}
-            className="text-xs underline cursor-pointer bg-transparent border-0 p-0"
-            style={{ color: 'var(--muted)' }}
-          >
-            {showManual
-              ? 'Hide manual host address'
-              : 'WiFi blocking mDNS discovery? Enter host ip:port manually'}
-          </button>
-        </div>
-
-        {showManual && (
           <label className="block space-y-1.5">
-            <span className="block text-sm font-semibold">Host IP and port</span>
+            <span className="block text-xs font-semibold">Join code</span>
             <input
               type="text"
-              value={manualAddr}
-              onChange={(e) => setManualAddr(e.target.value)}
-              placeholder="192.168.1.58:4000"
-              className="w-full h-9 px-3 rounded-[4px] border font-mono text-sm"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="7K2P-9QXM-4TDA"
+              autoFocus
+              className="w-full h-9 px-3 rounded-[8px] border font-mono text-sm uppercase tracking-wider"
               style={{
                 backgroundColor: 'var(--bg)',
                 borderColor: 'var(--border)',
                 color: 'var(--text)',
               }}
             />
+            {error && (
+              <span role="alert" className="block text-xs" style={{ color: 'var(--danger)' }}>
+                {error}
+              </span>
+            )}
           </label>
-        )}
 
-        <div className="flex items-center justify-end gap-2 pt-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="px-4 py-2 text-sm font-semibold rounded-[4px] border cursor-pointer"
-            style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={searching}
-            className="px-4 py-2 text-sm font-semibold rounded-[4px] cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
-          >
-            {searching ? 'Joining…' : 'Join room'}
-          </button>
-        </div>
-      </form>
+          <label className="block space-y-1.5">
+            <span className="block text-xs font-semibold">
+              Expected host public-key fingerprint (optional SHA-256)
+            </span>
+            <input
+              type="text"
+              value={expectedFingerprint}
+              onChange={(e) => setExpectedFingerprint(e.target.value)}
+              placeholder="Paste 64-hex host fingerprint to pin before joining"
+              className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
+              style={{
+                backgroundColor: 'var(--bg)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+              }}
+            />
+            <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+              Leave blank to inspect and verify the host fingerprint interactively after host approval.
+            </span>
+          </label>
+
+          {pendingHostVerification && (
+            <div
+              role="region"
+              aria-label="Verify host public-key fingerprint"
+              className="p-3.5 rounded-[10px] border space-y-2.5 text-xs"
+              style={{
+                backgroundColor: 'var(--bg)',
+                borderColor: 'var(--warning)',
+                color: 'var(--text)',
+              }}
+            >
+              <div className="font-semibold inline-flex items-center gap-1.5" style={{ color: 'var(--warning)' }}>
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>Verify host identity before admitting room keys</span>
+              </div>
+              <div>
+                <span className="font-semibold">{pendingHostVerification.roomName}</span>
+                <span style={{ color: 'var(--muted)' }}>
+                  {' '}
+                  · Host: {pendingHostVerification.hostDisplayName} ({pendingHostVerification.hostId.slice(0, 8)})
+                </span>
+              </div>
+              <div
+                className="p-2.5 rounded-[8px] border font-mono text-[11px] break-all"
+                style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+              >
+                {formatPublicKeyFingerprint(pendingHostVerification.hostFingerprint)}
+              </div>
+              <p className="m-0 text-[11px]" style={{ color: 'var(--muted)' }}>
+                Compare this SHA-256 public-key fingerprint with your room owner. Display names alone are not trusted.
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onRejectHostVerification?.(pendingHostVerification.requestId)}
+                  className="h-8 px-3 text-xs font-semibold rounded-[8px] border cursor-pointer"
+                  style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                >
+                  Reject host
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onConfirmHostVerification?.(pendingHostVerification.requestId)}
+                  className="h-8 px-3.5 text-xs font-semibold rounded-[8px] cursor-pointer border-0"
+                  style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+                >
+                  Trust fingerprint &amp; join
+                </button>
+              </div>
+            </div>
+          )}
+
+          {searching && !pendingHostVerification && (
+            <p role="status" className="text-xs m-0" style={{ color: 'var(--info)' }}>
+              Sent PAKE join proof over LAN. Waiting for host approval on the owner’s device…
+            </p>
+          )}
+
+          {warnDetail && (
+            <div
+              role="alert"
+              className="p-3 rounded-[10px] border text-xs space-y-1"
+              style={{
+                backgroundColor: 'var(--bg)',
+                borderColor: 'var(--warning)',
+                color: 'var(--text)',
+              }}
+            >
+              <div className="font-semibold" style={{ color: 'var(--warning)' }}>
+                No matching invite found on local network
+              </div>
+              <p className="m-0" style={{ color: 'var(--muted)' }}>
+                {warnDetail}
+              </p>
+            </div>
+          )}
+
+          {availableHints.length > 0 && (
+            <div
+              className="p-3 rounded-[10px] border space-y-2"
+              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+            >
+              <div className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
+                Nearby peers advertising open invites on 192.168.1.0/24
+              </div>
+              <div className="space-y-1.5">
+                {availableHints.map((room) => (
+                  <div
+                    key={room.roomId}
+                    className="flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-semibold">{room.name}</span>
+                      <span style={{ color: 'var(--muted)' }}>
+                        {' '}
+                        · hosted by {room.hostName} ({room.hostAddr})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCode(room.joinCode)}
+                      className="font-mono px-2 py-1 rounded-[6px] border shrink-0 cursor-pointer hover:bg-[var(--surface)]"
+                      style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+                    >
+                      {room.joinCode}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowManual((v) => !v)}
+              className="text-xs underline cursor-pointer bg-transparent border-0 p-0"
+              style={{ color: 'var(--muted)' }}
+            >
+              {showManual
+                ? 'Hide manual host address'
+                : 'WiFi blocking mDNS discovery? Enter host ip:port manually'}
+            </button>
+          </div>
+
+          {showManual && (
+            <label className="block space-y-1.5">
+              <span className="block text-xs font-semibold">Host IP and port</span>
+              <input
+                type="text"
+                value={manualAddr}
+                onChange={(e) => setManualAddr(e.target.value)}
+                placeholder="192.168.1.58:4000"
+                className="w-full h-9 px-3 rounded-[8px] border font-mono text-sm"
+                style={{
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              />
+            </label>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="h-9 px-4 text-xs font-semibold rounded-[8px] border cursor-pointer hover:bg-[var(--hover)]"
+              style={{
+                backgroundColor: 'var(--bg)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={searching}
+              className="h-9 px-4 text-xs font-semibold rounded-[8px] cursor-pointer disabled:opacity-50 border-0"
+              style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+            >
+              {searching ? 'Joining…' : 'Join room'}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }

@@ -1,35 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
-  Activity,
   Bell,
   BellOff,
-  Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
-  Copy,
-  FileUp,
-  Keyboard,
-  Plus,
+  ExternalLink,
+  FileText,
+  Lock,
+  MoreHorizontal,
+  PanelRight,
+  Paperclip,
+  Pin,
+  PinOff,
+  Radio,
   Search,
   Send,
-  Settings,
+  ShieldAlert,
   SlidersHorizontal,
-  UserPlus,
-  Users,
   X,
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
 import { CreateRoomModal } from './components/CreateRoomModal';
 import { DiagnosticsScreen } from './components/DiagnosticsScreen';
 import { FirstRunScreen } from './components/FirstRunScreen';
-import { InviteQrCode } from './components/InviteQrCode';
 import { JoinRoomModal, type PendingHostVerification } from './components/JoinRoomModal';
+import { LabModeScreen } from './components/LabModeScreen';
 import { MessageLine } from './components/MessageLine';
+import { NavRail, type NavRailSection } from './components/NavRail';
+import { PeerAvatar } from './components/PeerAvatar';
+import { RightContextPanel } from './components/RightContextPanel';
 import { RoomSettingsScreen } from './components/RoomSettingsScreen';
 import { RoomSigil } from './components/RoomSigil';
+import { RoomsSidebar } from './components/RoomsSidebar';
 import { SettingsScreen } from './components/SettingsScreen';
 import { ShortcutsDialog } from './components/ShortcutsDialog';
-import { StatusDot } from './components/StatusDot';
 import { createClock, tickLocal } from './engine/clock';
 import {
   computePublicKeyFingerprint,
@@ -192,6 +198,7 @@ import {
 
 type ScreenKind =
   | 'room'
+  | 'lab'
   | 'first-run'
   | 'create'
   | 'join'
@@ -337,6 +344,9 @@ export default function App() {
 
   // UI overlays & composer state
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [rightPanelTab, setRightPanelTab] = useState<'info' | 'pins' | 'files'>('info');
+  const [roomHeaderMenuOpen, setRoomHeaderMenuOpen] = useState(false);
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280,
   );
@@ -897,7 +907,8 @@ export default function App() {
           }
 
           notePeerActivity(pkt.roomId, pkt.senderId);
-          const isViewing = currentScreen === 'room' && currentActive === pkt.roomId;
+          const isViewing =
+            (currentScreen === 'room' || currentScreen === 'lab') && currentActive === pkt.roomId;
           const messageForIngest = wireMessageToMessage(pkt.message, decryptedBody);
           setRooms((prev) => {
             const target = prev[pkt.roomId];
@@ -2073,6 +2084,8 @@ export default function App() {
     setScreen('room');
     setSearchOpen(false);
     setSearchQuery('');
+    setRoomHeaderMenuOpen(false);
+    setSelectedFileId(null);
     setRooms((prev) => {
       const target = prev[roomId];
       if (!target || target.unreadCount === 0) return prev;
@@ -2081,6 +2094,14 @@ export default function App() {
         [roomId]: { ...target, unreadCount: 0, lastReadHlc: target.clock },
       };
     });
+  }
+
+  function togglePinRoom(roomId: RoomId) {
+    setPinnedRoomIds((current) =>
+      current.includes(roomId)
+        ? current.filter((id) => id !== roomId)
+        : [...current, roomId],
+    );
   }
 
   function togglePinnedMessage(messageId: string) {
@@ -2933,7 +2954,8 @@ export default function App() {
     msg.signatureHex = await signMessage(me.privateKeyJwk, msg);
 
     const isViewing =
-      stateRef.current.screen === 'room' && stateRef.current.activeRoomId === roomId;
+      (stateRef.current.screen === 'room' || stateRef.current.screen === 'lab') &&
+      stateRef.current.activeRoomId === roomId;
 
     setRooms((prev) => {
       const latest = prev[roomId];
@@ -4020,7 +4042,13 @@ export default function App() {
     );
   }
 
-  const showRightPanel = rightPanelOpen && windowWidth >= 960 && screen === 'room' && activeRoom !== null;
+  const showRoomsSidebar =
+    screen === 'room' ||
+    screen === 'create' ||
+    screen === 'join' ||
+    screen === 'room-settings';
+  const showRightPanel =
+    rightPanelOpen && windowWidth >= 960 && screen === 'room' && activeRoom !== null;
   const activeMembers = activeRoom ? Object.values(activeRoom.members) : [];
   const activeCount = activeRoom ? getActiveMemberCount(activeRoom) : 0;
   const connectedPeers = activeRoom
@@ -4038,243 +4066,59 @@ export default function App() {
     activeRoom?.inviteActive && activeRoom.inviteExpiresAtMs
       ? Math.max(0, Math.floor((activeRoom.inviteExpiresAtMs - nowTick) / 1000))
       : 0;
-  const inviteMin = String(Math.floor(inviteSecondsRemaining / 60)).padStart(2, '0');
-  const inviteSec = String(inviteSecondsRemaining % 60).padStart(2, '0');
+
+  const totalUnread = roomList.reduce((acc, r) => acc + (r.unreadCount || 0), 0);
+  const labRooms = sortedRoomList.filter((r) => Boolean(r.labModeEnabled));
+  const securityAlertCount =
+    diagnostics.droppedInvalidSignature + diagnostics.droppedRemovedAuthor;
+  const activeNavSection: NavRailSection =
+    screen === 'lab'
+      ? 'lab'
+      : screen === 'diagnostics'
+        ? 'security'
+        : screen === 'settings' || screen === 'first-run'
+          ? 'settings'
+          : 'rooms';
+
+  const handleSelectNavSection = (section: NavRailSection) => {
+    setRoomHeaderMenuOpen(false);
+    if (section === 'rooms') setScreen('room');
+    else if (section === 'lab') setScreen('lab');
+    else if (section === 'security') setScreen('diagnostics');
+    else setScreen('settings');
+  };
 
   return (
     <div className="flex h-full w-full overflow-hidden" style={{ backgroundColor: 'var(--bg)' }}>
-      {/* Left Rail (240px) */}
-      <aside
-        aria-label="Rooms and navigation"
-        className="w-[240px] shrink-0 flex flex-col border-r p-3 gap-3"
-        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-      >
-        <div className="flex items-center justify-between gap-2 px-1">
-          <button
-            type="button"
-            onClick={() => setScreen('room')}
-            className="text-[20px] font-semibold tracking-tight bg-transparent border-0 p-0 cursor-pointer text-left whitespace-nowrap"
-            style={{ color: 'var(--text)' }}
-          >
-            DevChat
-          </button>
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            title="Switch room (Ctrl+K)"
-            className="font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] border cursor-pointer whitespace-nowrap shrink-0"
-            style={{
-              backgroundColor: 'var(--bg)',
-              borderColor: 'var(--border)',
-              color: 'var(--muted)',
-            }}
-          >
-            Ctrl+K
-          </button>
-        </div>
+      {/* Column 1: Compact Left Navigation Rail */}
+      <NavRail
+        activeSection={activeNavSection}
+        totalUnread={totalUnread}
+        labRoomCount={labRooms.length}
+        securityAlertCount={securityAlertCount}
+        lanConnected={!allPeersOffline}
+        identityName={identity.displayName}
+        identityId={identity.authorId}
+        onSelectSection={handleSelectNavSection}
+      />
 
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => setScreen('create')}
-            className="min-h-[32px] px-2.5 py-1.5 text-xs font-semibold rounded-[4px] inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
-            style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Create</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setScreen('join')}
-            className="min-h-[32px] px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
-            style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>Join</span>
-          </button>
-        </div>
-
-        <section className="shrink-0 border-b pb-2 space-y-2"
-          style={{ borderColor: 'var(--border)' }}>
-          <div className="px-1 text-xs font-semibold flex items-center justify-between"
-            style={{ color: 'var(--muted)' }}>
-            <span>Pinned tasks</span>
-            <span className="font-mono">{pinnedTasks.length}</span>
-          </div>
-
-          <div className="max-h-[220px] overflow-y-auto space-y-1">
-            {pinnedTasks.map((task) => {
-              const room = rooms[task.roomId];
-              const message = room?.messages[task.messageId];
-              const assigned = room?.members[task.assignedTo];
-              if (!room || !message) return null;
-
-              return (
-                <div key={task.messageId}
-                  className="rounded border p-2 space-y-1.5"
-                  style={{ borderColor: 'var(--border)' }}>
-                  <button type="button"
-                    onClick={() => jumpToPinnedTask(task)}
-                    className="w-full text-left text-xs font-medium truncate cursor-pointer"
-                    style={{ color: 'var(--text)' }}
-                    title={message.body}>
-                    {message.body || `[${message.kind.type}]`}
-                  </button>
-                  <div className="text-[10px] truncate"
-                    style={{ color: 'var(--muted)' }}>
-                    {room.name} · {assigned?.displayName || 'Unassigned'}
-                  </div>
-                  <div className="flex gap-1">
-                    <select
-                      aria-label="Assign task"
-                      value={task.assignedTo}
-                      onChange={(e) => updatePinnedTask(task.messageId, { assignedTo: e.target.value })}
-                      className="min-w-0 flex-1 text-[10px] rounded border px-1 py-1"
-                      style={{ backgroundColor: 'var(--bg)', color: 'var(--text)', borderColor: 'var(--border)' }}>
-                      {Object.values(room.members).filter((member) => member.status === 'active').map((member) => (
-                        <option key={member.id} value={member.id}>{member.displayName}</option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="Task status"
-                      value={task.status}
-                      onChange={(e) => updatePinnedTask(task.messageId, { status: e.target.value as PinnedTask['status'] })}
-                      className="min-w-0 flex-1 text-[10px] rounded border px-1 py-1"
-                      style={{ backgroundColor: 'var(--bg)', color: 'var(--text)', borderColor: 'var(--border)' }}>
-                      <option>To do</option>
-                      <option>In progress</option>
-                      <option>Done</option>
-                    </select>
-                  </div>
-                </div>
-              );
-            })}
-            {pinnedTasks.length === 0 && (
-              <p className="px-2 py-1 text-[11px]" style={{ color: 'var(--muted)' }}>
-                Use Pin task on a message to add project work here.
-              </p>
-            )}
-          </div>
-        </section>
-
-        <div className="flex-1 min-h-0 flex flex-col">
-          <div className="px-1 mb-1.5 text-xs font-semibold" style={{ color: 'var(--muted)' }}>
-            Joined rooms
-          </div>
-          <ul role="listbox" aria-label="Joined rooms" className="m-0 p-0 list-none space-y-1 overflow-y-auto flex-1">
-            {sortedRoomList.map((room, index) => {
-              const selected = screen === 'room' && room.roomId === activeRoomId;
-              const syncState = getRoomSyncState(room);
-              return (
-                <li
-                  key={room.roomId}
-                  className={
-                    index === pinnedRoomCount && pinnedRoomCount > 0
-                      ? 'mt-2 pt-2 border-t'
-                      : ''
-                  }
-                  style={
-                    index === pinnedRoomCount && pinnedRoomCount > 0
-                      ? { borderColor: 'var(--border)' }
-                      : undefined
-                  }
-                >
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    onClick={() => selectRoom(room.roomId)}
-                    className="w-full min-h-[34px] px-2 py-1.5 rounded-[4px] border flex items-center gap-2 text-left cursor-pointer transition-colors duration-100"
-                    style={{
-                      backgroundColor: selected ? 'var(--raised)' : 'transparent',
-                      borderColor: selected ? 'var(--border)' : 'transparent',
-                      color: 'var(--text)',
-                    }}
-                  >
-                    <RoomSigil roomId={room.roomId} />
-                    <span className="flex-1 truncate text-sm font-medium">{room.name}</span>
-                    {room.muted && (
-                      <BellOff
-                        className="w-3 h-3 shrink-0"
-                        style={{ color: 'var(--muted)' }}
-                        aria-label="Muted"
-                      />
-                    )}
-                    {room.unreadCount > 0 && (
-                      <span
-                        className="text-xs font-semibold font-mono tabular-nums shrink-0"
-                        style={{ color: 'var(--accent-text)' }}
-                      >
-                        {room.unreadCount}
-                      </span>
-                    )}
-                    <StatusDot state={syncState} />
-                  </button>
-                </li>
-              );
-            })}
-            {roomList.length === 0 && (
-              <li className="px-2 py-3 text-xs" style={{ color: 'var(--muted)' }}>
-                No rooms joined yet. Create a room or join with a 12-character code.
-              </li>
-            )}
-          </ul>
-        </div>
-
-        {/* Bottom rail utility links */}
-        <div className="pt-3 border-t space-y-1" style={{ borderColor: 'var(--border)' }}>
-          <button
-            type="button"
-            onClick={() => setScreen('diagnostics')}
-            className="w-full min-h-[32px] px-2 py-1.5 rounded-[4px] flex items-center justify-between gap-2 text-xs font-semibold cursor-pointer hover:bg-[var(--raised)]"
-            style={{
-              backgroundColor: screen === 'diagnostics' ? 'var(--raised)' : 'transparent',
-              color: screen === 'diagnostics' ? 'var(--accent-text)' : 'var(--text)',
-            }}
-          >
-            <span className="inline-flex items-center gap-2">
-              <Activity className="w-3.5 h-3.5" />
-              <span>Network diagnostics</span>
-            </span>
-            {diagnostics.droppedInvalidSignature + diagnostics.droppedRemovedAuthor > 0 && (
-              <span className="font-mono tabular-nums" style={{ color: 'var(--warning)' }}>
-                {diagnostics.droppedInvalidSignature + diagnostics.droppedRemovedAuthor}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setScreen('settings')}
-            className="w-full min-h-[32px] px-2 py-1.5 rounded-[4px] flex items-center justify-between gap-2 text-xs font-semibold cursor-pointer hover:bg-[var(--raised)]"
-            style={{
-              backgroundColor: screen === 'settings' ? 'var(--raised)' : 'transparent',
-              color: screen === 'settings' ? 'var(--accent-text)' : 'var(--text)',
-            }}
-          >
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <Settings className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{identity.displayName}</span>
-            </span>
-            <span className="font-mono text-[11px] shrink-0" style={{ color: 'var(--muted)' }}>
-              {identity.authorId.slice(0, 6)}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShortcutsOpen(true)}
-            className="w-full min-h-[30px] px-2 py-1 rounded-[4px] flex items-center justify-between gap-2 text-xs cursor-pointer hover:bg-[var(--raised)]"
-            style={{ color: 'var(--muted)' }}
-          >
-            <span className="inline-flex items-center gap-2">
-              <Keyboard className="w-3.5 h-3.5" />
-              <span>Keyboard shortcuts</span>
-            </span>
-            <span className="font-mono text-[11px]">Ctrl+/</span>
-          </button>
-        </div>
-      </aside>
+      {/* Column 2: Rooms & Conversations Sidebar */}
+      {showRoomsSidebar && (
+        <RoomsSidebar
+          rooms={sortedRoomList}
+          pinnedRoomIds={pinnedRoomIds}
+          pinnedRoomCount={pinnedRoomCount}
+          activeRoomId={activeRoomId}
+          isRoomScreen={screen === 'room'}
+          selfId={identity.authorId}
+          allPeersOffline={allPeersOffline}
+          getRoomSyncState={getRoomSyncState}
+          onSelectRoom={selectRoom}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onCreateRoom={() => setScreen('create')}
+          onJoinRoom={() => setScreen('join')}
+        />
+      )}
 
       {/* Main Content Pane */}
       <main
@@ -4383,31 +4227,57 @@ export default function App() {
           <div
             role="region"
             aria-label="Active localhost share sessions"
-            className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
-            style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--accent-fill)' }}
+            className="px-5 py-2 border-b space-y-1.5 shrink-0"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--border)',
+            }}
           >
-            <div className="flex flex-wrap items-center gap-3">
-              {activeLocalhostShares.map((share) => (
-                <span key={share.shareId} className="inline-flex items-center gap-2">
-                  <span className="font-mono">
-                    {share.label} ({share.bindAddress}:{share.port} ·{' '}
-                    {share.status === 'pending_approval' ? 'awaiting approval' : `${share.durationMinutes}m scoped`})
-                  </span>
+            {activeLocalhostShares.map((share) => {
+              const targetMemberId =
+                share.hostId === identity.authorId ? share.peerId : share.hostId;
+              const targetName =
+                rooms[share.roomId]?.members[targetMemberId]?.displayName ??
+                targetMemberId.slice(0, 8);
+              return (
+                <div
+                  key={share.shareId}
+                  className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="inline-flex items-center gap-2 min-w-0">
+                    <Radio className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-text)' }} />
+                    <span className="truncate">
+                      Sharing{' '}
+                      <span className="font-mono">
+                        {share.bindAddress}:{share.port}
+                      </span>{' '}
+                      with <strong style={{ color: 'var(--text)' }}>{targetName}</strong> ·{' '}
+                      {share.status === 'pending_approval'
+                        ? `${share.label} (awaiting approval)`
+                        : `${share.durationMinutes} min`}
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={() => void handleRevokeLocalhostShare(share)}
-                    className="px-2 py-0.5 rounded-[4px] border font-semibold cursor-pointer"
-                    style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                    className="h-7 px-3 rounded-[7px] border text-xs font-semibold cursor-pointer shrink-0"
+                    style={{
+                      borderColor: 'var(--danger)',
+                      color: 'var(--danger)',
+                      backgroundColor: 'var(--bg)',
+                    }}
                   >
-                    Stop / Revoke
+                    Stop sharing
                   </button>
-                </span>
-              ))}
-            </div>
+                </div>
+              );
+            })}
           </div>
         )}
 
-        {pendingJoinApprovals.length > 0 && (
+        {pendingJoinApprovals.some(
+          (item) => screen !== 'room-settings' || item.roomId !== activeRoom?.roomId,
+        ) && (
           <div
             role="region"
             aria-label="Pending room join approvals"
@@ -4418,10 +4288,20 @@ export default function App() {
             }}
           >
             <div className="text-xs font-semibold" style={{ color: 'var(--warning)' }}>
-              Pending room join approvals ({pendingJoinApprovals.length})
+              Pending room join approvals (
+              {
+                pendingJoinApprovals.filter(
+                  (item) => screen !== 'room-settings' || item.roomId !== activeRoom?.roomId,
+                ).length
+              }
+              )
             </div>
             <div className="space-y-1.5">
-              {pendingJoinApprovals.map((item) => (
+              {pendingJoinApprovals
+                .filter(
+                  (item) => screen !== 'room-settings' || item.roomId !== activeRoom?.roomId,
+                )
+                .map((item) => (
                 <div
                   key={item.requestId}
                   className="p-2.5 rounded-[4px] border flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -4505,12 +4385,19 @@ export default function App() {
         )}
 
         {screen === 'room-settings' && activeRoom && (
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <RoomSettingsScreen
               room={activeRoom}
               selfId={identity.authorId}
               hostFingerprint={activeRoomHostFingerprint}
               hostListenAddr={identity.listenAddr}
+              isPinned={pinnedRoomIds.includes(activeRoom.roomId)}
+              inviteSecondsRemaining={inviteSecondsRemaining}
+              pendingApprovals={pendingJoinApprovals}
+              onApproveJoinRequest={(reqId) => void handleApproveJoinRequest(reqId)}
+              onRejectJoinRequest={(reqId) => void handleRejectJoinRequest(reqId)}
+              onTogglePin={() => togglePinRoom(activeRoom.roomId)}
+              onExportHistory={(format) => exportActiveRoom(format)}
               onBack={() => setScreen('room')}
               onToggleInvite={() => handleToggleInvite(activeRoom.roomId)}
               onResetJoinCode={() => void handleResetJoinCode(activeRoom.roomId)}
@@ -4531,8 +4418,9 @@ export default function App() {
         )}
 
         {screen === 'diagnostics' && (
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <DiagnosticsScreen
+              identity={identity}
               rooms={roomList}
               activeRoom={activeRoom}
               diagnostics={diagnostics}
@@ -4540,6 +4428,7 @@ export default function App() {
               simNet={simNet}
               allPeersOffline={allPeersOffline}
               onBack={() => setScreen('room')}
+              onRestoreIdentity={(restored) => setIdentity(restored)}
               onCycleDiscoveryStage={() =>
                 setDiscoveryStage((curr) =>
                   curr === 'manual' ? 'mdns' : nextDiscoveryStage(curr, 10, 0),
@@ -4555,7 +4444,7 @@ export default function App() {
         )}
 
         {screen === 'settings' && (
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <SettingsScreen
               identity={identity}
               theme={theme}
@@ -4568,7 +4457,78 @@ export default function App() {
               onChangeSecretScanPrefs={setSecretScanPrefs}
               onRestoreIdentity={(restored) => setIdentity(restored)}
               onOpenFirstRun={() => setScreen('first-run')}
+              onOpenShortcuts={() => setShortcutsOpen(true)}
               onResetWorkspace={() => void handleResetWorkspace()}
+            />
+          </div>
+        )}
+
+        {screen === 'lab' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <LabModeScreen
+              labRooms={labRooms}
+              fallbackActiveRoom={activeRoom}
+              selfId={identity.authorId}
+              allPeersOffline={allPeersOffline}
+              transferViews={transferViews}
+              pinnedMessageIds={pinnedMessageIds}
+              pinnedTasks={pinnedTasks}
+              onSelectRoom={(roomId) => {
+                setActiveRoomId(roomId);
+                setSearchOpen(false);
+                setSearchQuery('');
+                setRoomHeaderMenuOpen(false);
+                setSelectedFileId(null);
+                setRooms((prev) => {
+                  const target = prev[roomId];
+                  if (!target || target.unreadCount === 0) return prev;
+                  return {
+                    ...prev,
+                    [roomId]: { ...target, unreadCount: 0, lastReadHlc: target.clock },
+                  };
+                });
+              }}
+              onOpenRoomSettings={(roomId) => {
+                setActiveRoomId(roomId);
+                setScreen('room-settings');
+              }}
+              onToggleLabMode={(roomId, enabled) => void handleToggleLabMode(roomId, enabled)}
+              onSetMemberRole={(roomId, memberId, role) =>
+                void handleSetLabMemberRole(roomId, memberId, role)
+              }
+              onReviewLabSubmission={(msg) => void handleReviewLabSubmission(msg)}
+              onSendLabMessage={async (roomId, kind, body) => {
+                const scan = scanForSensitiveSecrets({
+                  text: body,
+                  prefs: secretScanPrefs,
+                });
+                if (scan.hasWarnings) {
+                  setActiveRoomId(roomId);
+                  setPendingSecretMessage({ roomId, kind, body, scan });
+                  setScreen('room');
+                  return false;
+                }
+                const result = await appendLocalMessage(roomId, kind, body);
+                return result.acceptedLocal;
+              }}
+              onAttachFile={(file) => {
+                setScreen('room');
+                void handleFileOffer(file);
+              }}
+              onFetchFile={(msg) => void handleFetchFile(msg)}
+              onCancelFile={(msg) => void handleCancelFileTransfer(msg)}
+              onResumeFile={(msg) => void handleResumeFileTransfer(msg)}
+              onRetryMessage={(roomId, msgId) => void handleRetryMessage(roomId, msgId)}
+              onTogglePinnedMessage={(roomId, msgId) => {
+                setPinnedMessageIds((current) => {
+                  const existing = current[roomId] || [];
+                  const updated = existing.includes(msgId)
+                    ? existing.filter((id) => id !== msgId)
+                    : [...existing, msgId];
+                  return { ...current, [roomId]: updated };
+                });
+              }}
+              onTogglePinnedTask={(msg) => togglePinnedTask(msg)}
             />
           </div>
         )}
@@ -4577,57 +4537,74 @@ export default function App() {
           <>
             {/* Room Header */}
             <header
-              className="px-3 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+              className="h-[58px] px-5 border-b flex items-center justify-between gap-3 shrink-0 relative"
               style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg)' }}
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <RoomSigil roomId={activeRoom.roomId} />
-                <h1 className="text-[18px] font-semibold m-0 truncate">{activeRoom.name}</h1>
+              <div className="flex items-center gap-3 min-w-0">
+                <RoomSigil roomId={activeRoom.roomId} name={activeRoom.name} size="md" />
+                <div className="min-w-0">
+                  <h1 className="text-[16px] font-semibold m-0 leading-tight truncate">
+                    {activeRoom.name}
+                  </h1>
+                  <div
+                    className="flex items-center gap-2 text-[11px] truncate mt-0.5"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{
+                          backgroundColor: syncingRooms[activeRoom.roomId]
+                            ? 'var(--warning)'
+                            : isAllOfflineInRoom
+                              ? 'var(--warning)'
+                              : 'var(--success)',
+                        }}
+                      />
+                      <span>
+                        {syncingRooms[activeRoom.roomId]
+                          ? 'Syncing'
+                          : isAllOfflineInRoom
+                            ? 'Offline (local queue)'
+                            : `${connectedPeers} peer${connectedPeers === 1 ? '' : 's'} connected`}
+                      </span>
+                    </span>
+                    <span>·</span>
+                    <span className="tabular-nums">{activeCount} member{activeCount === 1 ? '' : 's'}</span>
+                    <span>·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Lock className="w-3 h-3" />
+                      <span>Encrypted, epoch {activeRoom.currentEpoch}</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {/* Overlapping Member Avatars */}
                 <button
                   type="button"
                   onClick={() => {
-                    const targetUrl = activeRoom.githubRepoUrl || repoShortcut;
-                    if (!isValidGitHubRepoUrl(targetUrl)) {
-                      setComposerNotice(
-                        'Blocked unsafe or invalid repository URL (only https://github.com/<owner>/<repo> links are permitted).',
-                      );
-                      return;
-                    }
-                    void openUrl(targetUrl).catch((err) => {
-                      setComposerNotice(
-                        `Unable to open external link: ${err instanceof Error ? err.message : String(err)}`,
-                      );
-                    });
+                    setRightPanelOpen(true);
+                    setRightPanelTab('info');
                   }}
-                  title="Open GitHub repository in your default browser"
-                  className="min-h-[26px] px-2 py-1 text-[11px] font-semibold rounded-[4px] border inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+                  title="Show room members & info"
+                  className="hidden md:flex items-center -space-x-2 mr-1 cursor-pointer bg-transparent border-0 p-0"
                 >
-                  <span aria-hidden="true">↗</span>
-                  <span>GitHub</span>
+                  {activeMembers
+                    .filter((m) => m.status === 'active')
+                    .slice(0, 4)
+                    .map((member) => (
+                      <span
+                        key={member.id}
+                        className="rounded-full ring-2"
+                        style={{ '--tw-ring-color': 'var(--bg)' } as React.CSSProperties}
+                      >
+                        <PeerAvatar id={member.id} name={member.displayName} size="sm" />
+                      </span>
+                    ))}
                 </button>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button type="button" onClick={() => exportActiveRoom('txt')} title="Export chat as TXT"
-                    className="px-2 py-1 rounded border text-[11px]"
-                    style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}>TXT</button>
-                  <button type="button" onClick={() => exportActiveRoom('json')} title="Export chat as JSON"
-                    className="px-2 py-1 rounded border text-[11px]"
-                    style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}>JSON</button>
-                </div>
-                <StatusDot
-                  state={getRoomSyncState(activeRoom)}
-                  showLabel
-                  labelOverride={
-                    syncingRooms[activeRoom.roomId]
-                      ? 'Syncing'
-                      : isAllOfflineInRoom
-                        ? 'Offline (local queue)'
-                        : `${connectedPeers} peer${connectedPeers === 1 ? '' : 's'} · E${activeRoom.currentEpoch}`
-                  }
-                />
-              </div>
 
-              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -4636,52 +4613,154 @@ export default function App() {
                     else setSearchQuery('');
                   }}
                   title="Search room history (Ctrl+F)"
-                  className="min-h-[26px] px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  aria-label="Search room history"
+                  className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
                   style={{
-                    borderColor: searchOpen ? 'var(--accent-fill)' : 'var(--border)',
-                    color: searchOpen ? 'var(--accent-text)' : 'var(--text)',
+                    backgroundColor: searchOpen ? 'var(--raised)' : 'transparent',
+                    color: searchOpen ? 'var(--accent-text)' : 'var(--muted)',
                   }}
                 >
-                  <Search className="w-3.5 h-3.5" />
-                  <span>Search</span>
+                  <Search className="w-4 h-4" />
                 </button>
 
                 <button
                   type="button"
                   onClick={() => handleToggleMute(activeRoom.roomId)}
                   title={activeRoom.muted ? 'Unmute room' : 'Mute room notifications'}
-                  className="min-h-[26px] px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                  aria-label={activeRoom.muted ? 'Unmute room' : 'Mute room'}
+                  className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
+                  style={{ color: activeRoom.muted ? 'var(--warning)' : 'var(--muted)' }}
                 >
-                  {activeRoom.muted ? (
-                    <BellOff className="w-3.5 h-3.5" style={{ color: 'var(--muted)' }} />
-                  ) : (
-                    <Bell className="w-3.5 h-3.5" />
-                  )}
-                  <span className="hidden sm:inline">{activeRoom.muted ? 'Muted' : 'Notify'}</span>
+                  {activeRoom.muted ? <BellOff className="w-4 h-4" /> : <Bell className="w-4 h-4" />}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setScreen('room-settings')}
-                  className="min-h-[26px] px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">Room settings</span>
-                </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setRoomHeaderMenuOpen((v) => !v)}
+                    title="Room management & exports"
+                    aria-label="Room actions"
+                    aria-expanded={roomHeaderMenuOpen}
+                    className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
+                    style={{
+                      backgroundColor: roomHeaderMenuOpen ? 'var(--raised)' : 'transparent',
+                      color: 'var(--muted)',
+                    }}
+                  >
+                    <MoreHorizontal className="w-4 h-4" />
+                  </button>
+
+                  {roomHeaderMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-1.5 w-52 rounded-[10px] border p-1.5 z-30 space-y-0.5 text-xs"
+                      style={{
+                        backgroundColor: 'var(--raised)',
+                        borderColor: 'var(--border)',
+                        boxShadow: 'var(--shadow-raised)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRoomHeaderMenuOpen(false);
+                          setScreen('room-settings');
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[6px] flex items-center gap-2 text-left cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--text)' }}
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" style={{ color: 'var(--muted)' }} />
+                        <span>Room management</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          togglePinRoom(activeRoom.roomId);
+                          setRoomHeaderMenuOpen(false);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[6px] flex items-center gap-2 text-left cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--text)' }}
+                      >
+                        <Pin className="w-3.5 h-3.5" style={{ color: 'var(--muted)' }} />
+                        <span>
+                          {pinnedRoomIds.includes(activeRoom.roomId) ? 'Unpin room' : 'Pin room'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRoomHeaderMenuOpen(false);
+                          const targetUrl = activeRoom.githubRepoUrl || repoShortcut;
+                          if (!isValidGitHubRepoUrl(targetUrl)) {
+                            setComposerNotice(
+                              'Blocked unsafe or invalid repository URL (only https://github.com/<owner>/<repo> links are permitted).',
+                            );
+                            return;
+                          }
+                          void openUrl(targetUrl).catch((err) => {
+                            setComposerNotice(
+                              `Unable to open external link: ${err instanceof Error ? err.message : String(err)}`,
+                            );
+                          });
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[6px] flex items-center gap-2 text-left cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--text)' }}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" style={{ color: 'var(--muted)' }} />
+                        <span>Open GitHub repo</span>
+                      </button>
+
+                      <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRoomHeaderMenuOpen(false);
+                          exportActiveRoom('txt');
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[6px] flex items-center gap-2 text-left cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Export history (TXT)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setRoomHeaderMenuOpen(false);
+                          exportActiveRoom('json');
+                        }}
+                        className="w-full px-2.5 py-2 rounded-[6px] flex items-center gap-2 text-left cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Export history (JSON)</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
                   onClick={() => setRightPanelOpen((v) => !v)}
-                  className="min-h-[26px] px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  title={showRightPanel ? 'Hide room panel' : 'Show room panel'}
+                  aria-label="Toggle room details panel"
+                  className="w-8 h-8 rounded-[7px] border inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
                   style={{
+                    backgroundColor: showRightPanel ? 'var(--raised)' : 'transparent',
                     borderColor: showRightPanel ? 'var(--accent-fill)' : 'var(--border)',
-                    color: showRightPanel ? 'var(--accent-text)' : 'var(--text)',
+                    color: showRightPanel ? 'var(--accent-text)' : 'var(--muted)',
                   }}
                 >
-                  <Users className="w-3.5 h-3.5" />
-                  <span className="tabular-nums">Members ({activeCount})</span>
+                  <PanelRight className="w-4 h-4" />
                 </button>
               </div>
             </header>
@@ -4689,29 +4768,30 @@ export default function App() {
             {/* Pinned Messages Banner */}
             {currentPinnedMessage && (
               <div
-                className="px-4 py-2 border-b flex items-center gap-3 shrink-0"
+                className="px-5 py-2 border-b flex items-center gap-3 shrink-0"
                 style={{
                   backgroundColor: 'var(--surface)',
                   borderColor: 'var(--border)',
                 }}
               >
+                <span
+                  className="w-0.5 h-7 rounded-full shrink-0"
+                  style={{ backgroundColor: 'var(--accent-fill)' }}
+                />
                 <button
                   type="button"
                   onClick={() => jumpToPinnedMessage(currentPinnedMessage.id)}
-                  className="flex-1 min-w-0 text-left cursor-pointer"
+                  className="flex-1 min-w-0 text-left cursor-pointer bg-transparent border-0 p-0"
                   title="Jump to pinned message"
                 >
                   <div
-                    className="text-[10px] font-semibold uppercase tracking-wide"
+                    className="text-[11px] font-semibold"
                     style={{ color: 'var(--accent-text)' }}
                   >
-                    <span>📌 Pinned message</span>
-                    <span className="ml-2" style={{ color: 'var(--muted)' }}>
-                      {pinnedMessageIndex + 1}/{activePinnedMessages.length}
-                    </span>
+                    Pinned message · {pinnedMessageIndex + 1} of {activePinnedMessages.length}
                   </div>
                   <div
-                    className="text-xs truncate mt-0.5"
+                    className="text-xs truncate"
                     style={{ color: 'var(--text)' }}
                   >
                     {currentPinnedMessage.authorName}: {currentPinnedMessage.body || `[${currentPinnedMessage.kind.type}]`}
@@ -4719,7 +4799,7 @@ export default function App() {
                 </button>
 
                 {activePinnedMessages.length > 1 && (
-                  <>
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       onClick={() =>
@@ -4729,10 +4809,10 @@ export default function App() {
                         )
                       }
                       title="Previous pinned message"
-                      className="px-2 py-1 rounded border text-xs cursor-pointer"
-                      style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                      className="p-1 rounded-[5px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0"
+                      style={{ color: 'var(--muted)' }}
                     >
-                      ‹
+                      <ChevronUp className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
@@ -4742,22 +4822,23 @@ export default function App() {
                         )
                       }
                       title="Next pinned message"
-                      className="px-2 py-1 rounded border text-xs cursor-pointer"
-                      style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                      className="p-1 rounded-[5px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0"
+                      style={{ color: 'var(--muted)' }}
                     >
-                      ›
+                      <ChevronDown className="w-3.5 h-3.5" />
                     </button>
-                  </>
+                  </div>
                 )}
 
                 <button
                   type="button"
                   onClick={() => togglePinnedMessage(currentPinnedMessage.id)}
                   title="Unpin message"
-                  className="px-2 py-1 rounded border text-xs cursor-pointer"
-                  style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+                  aria-label="Unpin message"
+                  className="p-1 rounded-[5px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0"
+                  style={{ color: 'var(--muted)' }}
                 >
-                  Unpin
+                  <PinOff className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
@@ -4892,6 +4973,15 @@ export default function App() {
                       totalActive={activeCount}
                       hasGapBefore={hasGapBefore}
                       highlightQuery={searchOpen ? searchQuery : undefined}
+                      authorRole={activeRoom.members[msg.authorId]?.role}
+                      selectedFileId={selectedFileId}
+                      onSelectFile={(m) => {
+                        if (m.kind.type === 'file_offer') {
+                          setSelectedFileId(m.kind.fileId ?? m.id);
+                          setRightPanelOpen(true);
+                          setRightPanelTab('files');
+                        }
+                      }}
                       transferProgress={
                         msg.kind.type === 'file_offer' && msg.kind.fileId
                           ? transferViews[msg.kind.fileId] ?? null
@@ -4904,8 +4994,8 @@ export default function App() {
                       canReviewLab={canManageLabAnnouncements(activeRoom, identity.authorId)}
                       labSubmissionStatus={activeRoom.labSubmissions?.[msg.id]?.status}
                       onReviewLabSubmission={(m) => void handleReviewLabSubmission(m)}
-            isPinnedMessage={(pinnedMessageIds[activeRoom.roomId] || []).includes(msg.id)}
-            onTogglePinnedMessage={() => togglePinnedMessage(msg.id)}
+                      isPinnedMessage={(pinnedMessageIds[activeRoom.roomId] || []).includes(msg.id)}
+                      onTogglePinnedMessage={() => togglePinnedMessage(msg.id)}
                       isPinnedTask={pinnedTasks.some((task) => task.messageId === msg.id)}
                       onTogglePinnedTask={() => togglePinnedTask(msg)}
                     />
@@ -4924,36 +5014,53 @@ export default function App() {
                 <div
                   role="region"
                   aria-label="Possible secret detected"
-                  className="p-2.5 rounded-[4px] border space-y-2 text-xs"
-                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--danger)' }}
+                  className="px-3.5 py-2.5 rounded-[10px] border flex flex-wrap items-center justify-between gap-3 text-xs"
+                  style={{
+                    backgroundColor: 'rgba(224, 90, 90, 0.08)',
+                    borderColor: 'rgba(224, 90, 90, 0.55)',
+                  }}
                 >
-                  <div className="font-semibold" style={{ color: 'var(--danger)' }}>
-                    Possible API key, secret, or credential detected before sending
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <ShieldAlert
+                      className="w-4 h-4 shrink-0 mt-0.5"
+                      style={{ color: 'var(--danger)' }}
+                    />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold" style={{ color: 'var(--text)' }}>
+                        Check before sending sensitive content
+                      </div>
+                      <div className="font-mono text-[11px]" style={{ color: 'var(--danger)' }}>
+                        {pendingSecretMessage.scan.findings
+                          .map((f) => `${f.label} (${f.sampleRedacted})`)
+                          .join(' · ')}
+                      </div>
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        {pendingSecretMessage.scan.disclaimer}
+                      </div>
+                    </div>
                   </div>
-                  <ul className="space-y-0.5 font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
-                    {pendingSecretMessage.scan.findings.map((finding, idx) => (
-                      <li key={idx}>
-                        • {finding.label}: {finding.sampleRedacted}
-                      </li>
-                    ))}
-                  </ul>
-                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                    {pendingSecretMessage.scan.disclaimer}
-                  </div>
-                  <div className="flex items-center justify-end gap-2">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={() => setPendingSecretMessage(null)}
-                      className="px-2.5 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                      style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                      className="h-8 px-3 text-xs font-semibold rounded-[7px] border cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleConfirmPendingSecretMessage()}
-                      className="px-3 py-1 text-xs font-semibold rounded-[4px] cursor-pointer"
-                      style={{ backgroundColor: 'var(--danger)', color: '#fff' }}
+                      className="h-8 px-3 text-xs font-semibold rounded-[7px] border cursor-pointer"
+                      style={{
+                        backgroundColor: 'rgba(224, 90, 90, 0.16)',
+                        borderColor: 'var(--danger)',
+                        color: 'var(--text)',
+                      }}
                     >
                       Send anyway
                     </button>
@@ -4965,46 +5072,72 @@ export default function App() {
                 <div
                   role="region"
                   aria-label="Confirm encrypted file offer"
-                  className="p-2.5 rounded-[4px] border space-y-2 text-xs"
-                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--accent-fill)' }}
+                  className="p-3 rounded-[10px] border space-y-2.5 text-xs"
+                  style={{
+                    backgroundColor: pendingOutgoingFile.secretScan?.hasWarnings
+                      ? 'rgba(224, 90, 90, 0.08)'
+                      : 'var(--bg)',
+                    borderColor: pendingOutgoingFile.secretScan?.hasWarnings
+                      ? 'rgba(224, 90, 90, 0.55)'
+                      : 'var(--accent-fill)',
+                  }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="font-mono font-semibold truncate">
-                        Offer file: {pendingOutgoingFile.sanitizedName} ({formatBytes(pendingOutgoingFile.size)})
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <ShieldAlert
+                        className="w-4 h-4 shrink-0 mt-0.5"
+                        style={{
+                          color: pendingOutgoingFile.secretScan?.hasWarnings
+                            ? 'var(--danger)'
+                            : 'var(--accent-text)',
+                        }}
+                      />
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-mono font-semibold truncate">
+                          {pendingOutgoingFile.secretScan?.hasWarnings
+                            ? `Check before sharing ${pendingOutgoingFile.sanitizedName}`
+                            : `Offer file: ${pendingOutgoingFile.sanitizedName} (${formatBytes(pendingOutgoingFile.size)})`}
+                        </div>
+                        <div style={{ color: 'var(--muted)' }}>
+                          {pendingOutgoingFile.mimeType} · {pendingOutgoingFile.totalChunks} encrypted chunks · SHA-256{' '}
+                          {pendingOutgoingFile.hashHex.slice(0, 12)}…
+                        </div>
+                        {pendingOutgoingFile.warning && (
+                          <div style={{ color: 'var(--warning)' }}>{pendingOutgoingFile.warning}</div>
+                        )}
                       </div>
-                      <div style={{ color: 'var(--muted)' }}>
-                        {pendingOutgoingFile.mimeType} · {pendingOutgoingFile.totalChunks} encrypted chunks · SHA-256{' '}
-                        {pendingOutgoingFile.hashHex.slice(0, 16)}…
-                      </div>
-                      {pendingOutgoingFile.warning && (
-                        <div style={{ color: 'var(--warning)' }}>{pendingOutgoingFile.warning}</div>
-                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={() => setPendingOutgoingFile(null)}
-                        className="px-2.5 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                        style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                        className="h-8 px-3 text-xs font-semibold rounded-[7px] border cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--bg)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--text)',
+                        }}
                       >
                         Cancel
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleConfirmSendFileOffer()}
-                        className="px-3 py-1 text-xs font-semibold rounded-[4px] cursor-pointer"
+                        className="h-8 px-3.5 text-xs font-semibold rounded-[7px] cursor-pointer"
                         style={{
                           backgroundColor: pendingOutgoingFile.secretScan?.hasWarnings
-                            ? 'var(--danger)'
+                            ? 'rgba(224, 90, 90, 0.16)'
                             : 'var(--accent-fill)',
+                          border: pendingOutgoingFile.secretScan?.hasWarnings
+                            ? '1px solid var(--danger)'
+                            : 'none',
                           color: pendingOutgoingFile.secretScan?.hasWarnings
-                            ? '#fff'
+                            ? 'var(--text)'
                             : 'var(--accent-on-fill)',
                         }}
                       >
                         {pendingOutgoingFile.secretScan?.hasWarnings
-                          ? 'Send file offer anyway'
+                          ? 'Send anyway'
                           : 'Send file offer'}
                       </button>
                     </div>
@@ -5012,25 +5145,33 @@ export default function App() {
 
                   {pendingOutgoingFile.patchSummary?.isPatch && (
                     <div
-                      className="p-2 rounded-[4px] border space-y-1 text-[11px]"
+                      className="p-2.5 rounded-[8px] border space-y-1 text-[11px]"
                       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
                     >
                       <div className="font-semibold">
                         Git diff / patch preview (transferred verbatim · never auto-executed)
                       </div>
                       <div className="font-mono" style={{ color: 'var(--muted)' }}>
-                        {pendingOutgoingFile.patchSummary.changedFiles.length} file(s) · +
-                        {pendingOutgoingFile.patchSummary.additions} / -
-                        {pendingOutgoingFile.patchSummary.deletions} lines ·{' '}
-                        {pendingOutgoingFile.patchSummary.hunks} hunk(s)
+                        {pendingOutgoingFile.patchSummary.changedFiles.length} file(s) ·{' '}
+                        <span style={{ color: 'var(--success)' }}>
+                          +{pendingOutgoingFile.patchSummary.additions}
+                        </span>{' '}
+                        /{' '}
+                        <span style={{ color: 'var(--danger)' }}>
+                          -{pendingOutgoingFile.patchSummary.deletions}
+                        </span>{' '}
+                        · {pendingOutgoingFile.patchSummary.hunks} hunk(s)
                       </div>
                       {pendingOutgoingFile.patchSummary.destructiveWarnings.map((w, idx) => (
-                        <div key={idx} style={{ color: 'var(--danger)' }}>
+                        <div key={idx} style={{ color: 'var(--warning)' }}>
                           Warning: {w}
                         </div>
                       ))}
                       {pendingOutgoingFile.patchSummary.previewText && (
-                        <pre className="p-2 rounded-[4px] overflow-x-auto max-h-32 font-mono text-[11px]">
+                        <pre
+                          className="p-2 rounded-[6px] overflow-x-auto max-h-32 font-mono text-[11px]"
+                          style={{ backgroundColor: 'var(--code-bg)' }}
+                        >
                           {pendingOutgoingFile.patchSummary.previewText}
                         </pre>
                       )}
@@ -5038,18 +5179,12 @@ export default function App() {
                   )}
 
                   {pendingOutgoingFile.secretScan?.hasWarnings && (
-                    <div
-                      className="p-2 rounded-[4px] border space-y-1 text-[11px]"
-                      style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--danger)' }}
-                    >
-                      <div className="font-semibold" style={{ color: 'var(--danger)' }}>
-                        Sensitive file or credential warning
+                    <div className="space-y-0.5 text-[11px] pl-6">
+                      <div className="font-mono" style={{ color: 'var(--danger)' }}>
+                        {pendingOutgoingFile.secretScan.findings
+                          .map((f) => `${f.label} (${f.sampleRedacted})`)
+                          .join(' · ')}
                       </div>
-                      {pendingOutgoingFile.secretScan.findings.map((finding, idx) => (
-                        <div key={idx} className="font-mono" style={{ color: 'var(--muted)' }}>
-                          • {finding.label}: {finding.sampleRedacted}
-                        </div>
-                      ))}
                       <div style={{ color: 'var(--muted)' }}>
                         {pendingOutgoingFile.secretScan.disclaimer}
                       </div>
@@ -5072,28 +5207,25 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setCodeMode((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border font-semibold cursor-pointer"
-                    style={{
-                      backgroundColor: codeMode ? 'var(--raised)' : 'transparent',
-                      borderColor: codeMode ? 'var(--accent-fill)' : 'var(--border)',
-                      color: codeMode ? 'var(--accent-text)' : 'var(--muted)',
-                    }}
-                  >
-                    <Code2 className="w-3.5 h-3.5" />
-                    <span>{codeMode ? 'Code block mode' : 'Code block'}</span>
-                  </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void handleFileOffer(file);
+                  e.target.value = '';
+                }}
+              />
 
+              {(codeMode || activeRoom.labModeEnabled) && (
+                <div className="flex flex-wrap items-center gap-2 text-xs pb-0.5">
                   {codeMode && (
                     <select
                       aria-label="Code language"
                       value={codeLanguage}
                       onChange={(e) => setCodeLanguage(e.target.value)}
-                      className="h-7 px-2 rounded-[4px] border font-mono text-xs"
+                      className="h-7 px-2.5 rounded-[6px] border font-mono text-xs"
                       style={{
                         backgroundColor: 'var(--bg)',
                         borderColor: 'var(--border)',
@@ -5108,26 +5240,6 @@ export default function App() {
                     </select>
                   )}
 
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void handleFileOffer(file);
-                      e.target.value = '';
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border font-semibold cursor-pointer"
-                    style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
-                  >
-                    <FileUp className="w-3.5 h-3.5" />
-                    <span>Attach file</span>
-                  </button>
-
                   {activeRoom.labModeEnabled && (
                     <>
                       <select
@@ -5138,7 +5250,7 @@ export default function App() {
                             e.target.value as 'normal' | 'lab_announcement' | 'lab_submission',
                           )
                         }
-                        className="h-7 px-2 rounded-[4px] border text-xs"
+                        className="h-7 px-2.5 rounded-[6px] border text-xs"
                         style={{
                           backgroundColor: 'var(--bg)',
                           borderColor: 'var(--border)',
@@ -5159,7 +5271,7 @@ export default function App() {
                             value={labAnnouncementTitle}
                             onChange={(e) => setLabAnnouncementTitle(e.target.value)}
                             placeholder="Announcement title"
-                            className="h-7 px-2 rounded-[4px] border text-xs w-36"
+                            className="h-7 px-2.5 rounded-[6px] border text-xs w-40"
                             style={{
                               backgroundColor: 'var(--bg)',
                               borderColor: 'var(--border)',
@@ -5171,7 +5283,7 @@ export default function App() {
                             value={labAssignmentId}
                             onChange={(e) => setLabAssignmentId(e.target.value)}
                             placeholder="Assignment ID"
-                            className="h-7 px-2 rounded-[4px] border font-mono text-xs w-28"
+                            className="h-7 px-2.5 rounded-[6px] border font-mono text-xs w-28"
                             style={{
                               backgroundColor: 'var(--bg)',
                               borderColor: 'var(--border)',
@@ -5187,7 +5299,7 @@ export default function App() {
                           value={labAssignmentId}
                           onChange={(e) => setLabAssignmentId(e.target.value)}
                           placeholder="Assignment ID"
-                          className="h-7 px-2 rounded-[4px] border font-mono text-xs w-28"
+                          className="h-7 px-2.5 rounded-[6px] border font-mono text-xs w-28"
                           style={{
                             backgroundColor: 'var(--bg)',
                             borderColor: 'var(--border)',
@@ -5198,29 +5310,40 @@ export default function App() {
                     </>
                   )}
                 </div>
+              )}
 
-                <span className="font-mono text-[11px] hidden sm:inline" style={{ color: 'var(--muted)' }}>
-                  {draft.length > 0 && (
-                    <span
-                      style={{
-                        color:
-                          new TextEncoder().encode(draft).length > MAX_TEXT_MESSAGE_BYTES
-                            ? 'var(--danger)'
-                            : 'var(--muted)',
-                        marginRight: '0.75rem',
-                      }}
-                    >
-                      {new TextEncoder().encode(draft).length.toLocaleString()} /{' '}
-                      {MAX_TEXT_MESSAGE_BYTES.toLocaleString()} B
-                    </span>
-                  )}
-                  Enter sends · Shift+Enter newline · Click any timestamp to inspect crypto
-                </span>
-              </div>
+              <div
+                className="rounded-[12px] border px-3 py-2 flex items-end gap-2"
+                style={{ backgroundColor: 'var(--raised)', borderColor: 'var(--border)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Attach encrypted file (up to 100 MB)"
+                  aria-label="Attach file"
+                  className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)] shrink-0"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <Paperclip className="w-4 h-4" />
+                </button>
 
-              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCodeMode((v) => !v)}
+                  title={codeMode ? 'Exit code block mode' : 'Code block (Ctrl+Shift+V)'}
+                  aria-label="Toggle code block mode"
+                  aria-pressed={codeMode}
+                  className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)] shrink-0"
+                  style={{
+                    backgroundColor: codeMode ? 'var(--accent-soft)' : 'transparent',
+                    color: codeMode ? 'var(--accent-text)' : 'var(--muted)',
+                  }}
+                >
+                  <Code2 className="w-4 h-4" />
+                </button>
+
                 <textarea
-                  rows={codeMode ? 4 : 2}
+                  rows={codeMode ? 4 : 1}
                   value={draft}
                   disabled={activeRoom.members[identity.authorId]?.status === 'removed'}
                   onChange={(e) => setDraft(e.target.value)}
@@ -5237,27 +5360,45 @@ export default function App() {
                       ? 'You were removed from this room (read-only archive).'
                       : codeMode
                         ? `Paste or type ${codeLanguage} code…`
-                        : `Message #${activeRoom.name} (encrypted with Epoch ${activeRoom.currentEpoch} key)`
+                        : `Message ${activeRoom.name}`
                   }
-                  className={`flex-1 resize-none p-2.5 rounded-[4px] border text-sm leading-5 disabled:opacity-55 ${
+                  className={`flex-1 resize-none py-1.5 px-1 bg-transparent border-0 text-sm leading-5 focus:outline-none disabled:opacity-55 ${
                     codeMode ? 'font-mono text-[13px]' : ''
                   }`}
-                  style={{
-                    backgroundColor: 'var(--bg)',
-                    borderColor: 'var(--border)',
-                    color: 'var(--text)',
-                  }}
+                  style={{ color: 'var(--text)' }}
                 />
+
                 <button
                   type="button"
                   onClick={() => void handleSendComposer()}
                   disabled={!draft.trim() || activeRoom.members[identity.authorId]?.status === 'removed'}
-                  className="h-9 px-4 text-sm font-semibold rounded-[4px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-45"
+                  aria-label="Send message"
+                  className="w-9 h-8 rounded-[8px] inline-flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-45 border-0"
                   style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Send</span>
+                  <Send className="w-4 h-4" />
                 </button>
+              </div>
+
+              <div
+                className="flex items-center justify-center gap-3 text-[11px] pt-0.5"
+                style={{ color: 'var(--muted)' }}
+              >
+                {draft.length > 0 && (
+                  <span
+                    className="font-mono tabular-nums"
+                    style={{
+                      color:
+                        new TextEncoder().encode(draft).length > MAX_TEXT_MESSAGE_BYTES
+                          ? 'var(--danger)'
+                          : 'var(--muted)',
+                    }}
+                  >
+                    {new TextEncoder().encode(draft).length.toLocaleString()} /{' '}
+                    {MAX_TEXT_MESSAGE_BYTES.toLocaleString()} B ·
+                  </span>
+                )}
+                <span>Enter sends · Shift+Enter for a new line · Drop a file to share, up to 100 MB</span>
               </div>
             </footer>
           </>
@@ -5291,176 +5432,64 @@ export default function App() {
         )}
       </main>
 
-      {/* Collapsible Right Panel (260px; auto-closes below 960px wide) */}
+      {/* Collapsible Right Contextual Panel (Info | Pins | Files; auto-closes below 960px wide) */}
       {showRightPanel && activeRoom && (
-        <aside
-          aria-label="Members and Invite"
-          className="w-[260px] shrink-0 border-l p-4 flex flex-col gap-6 overflow-y-auto"
-          style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-        >
-          <section className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-semibold m-0" style={{ color: 'var(--muted)' }}>
-                Members ({activeCount})
-              </h2>
-              <button
-                type="button"
-                onClick={() => setScreen('room-settings')}
-                className="text-xs underline bg-transparent border-0 p-0 cursor-pointer"
-                style={{ color: 'var(--muted)' }}
-              >
-                Manage
-              </button>
-            </div>
-
-            <ul className="m-0 p-0 list-none space-y-2">
-              {activeMembers.map((member) => {
-                const effectivePresence =
-                  member.status === 'removed'
-                    ? 'removed'
-                    : member.id === identity.authorId
-                      ? 'you'
-                      : allPeersOffline
-                        ? 'offline'
-                        : member.presence;
-                return (
-                  <li key={member.id} className="flex items-center justify-between gap-2 text-sm">
-                    <div className="min-w-0 truncate">
-                      <span
-                        className={member.status === 'removed' ? 'line-through' : 'font-medium'}
-                        style={{
-                          color:
-                            member.status === 'removed'
-                              ? 'var(--muted)'
-                              : member.id === identity.authorId
-                                ? 'var(--accent-text)'
-                                : 'var(--text)',
-                        }}
-                      >
-                        {member.displayName}
-                      </span>
-                      {member.role === 'owner' && (
-                        <span className="text-[11px] ml-1.5" style={{ color: 'var(--muted)' }}>
-                          owner
-                        </span>
-                      )}
-                    </div>
-                    <span
-                      className="text-xs font-mono shrink-0"
-                      style={{
-                        color:
-                          effectivePresence === 'connected' || effectivePresence === 'you'
-                            ? 'var(--success)'
-                            : effectivePresence === 'reconnecting'
-                              ? 'var(--warning)'
-                              : effectivePresence === 'nearby'
-                                ? 'var(--info)'
-                                : effectivePresence === 'removed'
-                                  ? 'var(--danger)'
-                                  : 'var(--muted)',
-                      }}
-                    >
-                      {effectivePresence}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-
-          <section className="pt-4 border-t space-y-2.5" style={{ borderColor: 'var(--border)' }}>
-            <h2 className="text-xs font-semibold m-0" style={{ color: 'var(--muted)' }}>
-              Invite to room
-            </h2>
-
-            {activeRoom.inviteActive && inviteSecondsRemaining > 0 ? (
-              <div
-                className="p-3 rounded-[4px] border space-y-2"
-                style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-              >
-                <div
-                  className="font-mono text-base font-semibold tracking-wider"
-                  style={{ color: 'var(--accent-text)' }}
-                >
-                  {activeRoom.joinCode}
-                </div>
-                <div className="text-xs font-mono tabular-nums" style={{ color: 'var(--muted)' }}>
-                  {identity.listenAddr}
-                </div>
-                <div className="text-xs font-mono tabular-nums" style={{ color: 'var(--success)' }}>
-                  Open · {inviteMin}:{inviteSec} remaining
-                </div>
-                {activeRoomHostFingerprint && (() => {
-                  try {
-                    const qr = createRoomInviteUri({
-                      joinCode: activeRoom.joinCode,
-                      hostFingerprint: activeRoomHostFingerprint,
-                      roomName: activeRoom.name,
-                      hostAddr: identity.listenAddr,
-                    });
-                    return (
-                      <div className="pt-1 flex justify-center">
-                        <InviteQrCode value={qr.uri} sizePx={132} />
-                      </div>
-                    );
-                  } catch {
-                    return null;
-                  }
-                })()}
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(activeRoom.joinCode);
-                        setCopiedInvite(true);
-                        setTimeout(() => setCopiedInvite(false), 1400);
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                    style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-                  >
-                    {copiedInvite ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    <span>{copiedInvite ? 'Copied' : 'Copy'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleToggleInvite(activeRoom.roomId)}
-                    className="px-2 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                    style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
-                  >
-                    Close
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
-                  Invite mode is closed. Open a 5-minute window to let a teammate join over LAN or in another browser tab.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => handleToggleInvite(activeRoom.roomId)}
-                  className="w-full py-1.5 px-3 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                  style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-                >
-                  Open invite mode
-                </button>
-              </div>
-            )}
-          </section>
-
-          <section className="pt-4 border-t space-y-1.5 text-xs" style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}>
-            <div className="font-semibold" style={{ color: 'var(--text)' }}>
-              Room security
-            </div>
-            <div>Encryption: AES-256-GCM (Epoch {activeRoom.currentEpoch})</div>
-            <div>Signing: ECDSA P-256 per message</div>
-            <div>Ordering: Hybrid Logical Clock</div>
-          </section>
-        </aside>
+        <RightContextPanel
+          tab={rightPanelTab}
+          room={activeRoom}
+          selfId={identity.authorId}
+          selfListenAddr={identity.listenAddr}
+          hostFingerprint={activeRoomHostFingerprint}
+          allPeersOffline={allPeersOffline}
+          inviteSecondsRemaining={inviteSecondsRemaining}
+          copiedInvite={copiedInvite}
+          orderedMessages={orderedMessages}
+          pinnedMessages={activePinnedMessages}
+          pinnedTasks={pinnedTasks}
+          transferViews={transferViews}
+          selectedFileId={selectedFileId}
+          secretScanPrefs={secretScanPrefs}
+          inspectFileBytes={(fileId) => fileTransferManagerRef.current.getInspectableFileBytes(fileId)}
+          onChangeTab={setRightPanelTab}
+          onClose={() => setRightPanelOpen(false)}
+          onOpenRoomSettings={() => setScreen('room-settings')}
+          onOpenGitHubUrl={(url) => {
+            if (!isValidGitHubRepoUrl(url)) return;
+            void openUrl(url).catch((err) => {
+              setComposerNotice(
+                `Unable to open external link: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }}
+          onToggleInvite={() => handleToggleInvite(activeRoom.roomId)}
+          onCopyInviteCode={() => {
+            void (async () => {
+              try {
+                await navigator.clipboard.writeText(activeRoom.joinCode);
+                setCopiedInvite(true);
+                setTimeout(() => setCopiedInvite(false), 1400);
+              } catch {
+                // ignore
+              }
+            })();
+          }}
+          onJumpToMessage={jumpToPinnedMessage}
+          onUnpinMessage={togglePinnedMessage}
+          onUpdatePinnedTask={updatePinnedTask}
+          onRemovePinnedTask={(messageId) => {
+            setPinnedTasks((current) => current.filter((t) => t.messageId !== messageId));
+          }}
+          onSelectFile={(msg) => {
+            if (msg.kind.type === 'file_offer') {
+              setSelectedFileId(msg.kind.fileId ?? msg.id);
+              jumpToPinnedMessage(msg.id);
+            }
+          }}
+          onClearSelectedFile={() => setSelectedFileId(null)}
+          onFetchOrSaveFile={(msg) => void handleFetchFile(msg)}
+          onCancelFile={(msg) => void handleCancelFileTransfer(msg)}
+          onResumeFile={(msg) => void handleResumeFileTransfer(msg)}
+        />
       )}
 
       {/* Global Dialogs */}

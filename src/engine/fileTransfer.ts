@@ -1173,6 +1173,23 @@ export class FileTransferManager {
     };
   }
 
+  /**
+   * Returns locally available verified/sent file bytes (read-only) so the UI
+   * can render Git diff previews and on-device secret checks without bypassing
+   * transfer verification or saving to disk automatically.
+   */
+  getInspectableFileBytes(fileId: string): { bytes: Uint8Array; hashVerified: boolean } | null {
+    const inbound = this.inbound.get(fileId);
+    if (inbound && inbound.status === 'completed' && inbound.verifiedBytes) {
+      return { bytes: inbound.verifiedBytes, hashVerified: true };
+    }
+    const outbound = this.outbound.get(fileId);
+    if (outbound && outbound.status !== 'cancelled' && outbound.bytes.byteLength > 0) {
+      return { bytes: outbound.bytes, hashVerified: true };
+    }
+    return null;
+  }
+
   /** Expires idle incomplete transfers after `idleTimeoutMs` to reclaim memory cleanly. */
   expireAbandonedTransfers(
     nowMs: number = Date.now(),

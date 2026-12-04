@@ -1,25 +1,49 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Bell,
+  BellOff,
+  Check,
   Copy,
   Download,
   KeyRound,
+  Link2,
+  LogOut,
+  Pin,
   QrCode,
+  Radio,
   RefreshCw,
   ShieldAlert,
-  UserMinus,
+  Users,
 } from 'lucide-react';
 import { formatPublicKeyFingerprint } from '../engine/crypto';
+import type { JoinRequestPacket } from '../engine/keyExchangePackets';
 import { createRoomInviteUri } from '../engine/qrInvite';
-import { getOrderedMessages } from '../engine/sync';
-import type { AuthorId, RoomData } from '../engine/types';
+import { getActiveMemberCount, getConnectedPeerCount, getOrderedMessages } from '../engine/sync';
+import type { AuthorId, Member, RoomData } from '../engine/types';
 import { InviteQrCode } from './InviteQrCode';
+import { PeerAvatar } from './PeerAvatar';
+
+export interface PendingRoomApprovalItem {
+  requestId: string;
+  roomId: string;
+  roomName: string;
+  request: JoinRequestPacket;
+  joinerFingerprint: string;
+}
 
 interface RoomSettingsScreenProps {
   room: RoomData;
   selfId: AuthorId;
   hostFingerprint: string;
   hostListenAddr?: string;
+  isPinned?: boolean;
+  inviteSecondsRemaining?: number;
+  pendingApprovals?: PendingRoomApprovalItem[];
+  onApproveJoinRequest?: (requestId: string) => void;
+  onRejectJoinRequest?: (requestId: string) => void;
+  onTogglePin?: () => void;
+  onExportHistory?: (format: 'txt' | 'json') => void;
   onBack: () => void;
   onToggleInvite: () => void;
   onResetJoinCode: () => void;
@@ -43,6 +67,13 @@ export function RoomSettingsScreen({
   selfId,
   hostFingerprint,
   hostListenAddr,
+  isPinned = false,
+  inviteSecondsRemaining = 0,
+  pendingApprovals = [],
+  onApproveJoinRequest,
+  onRejectJoinRequest,
+  onTogglePin,
+  onExportHistory,
   onBack,
   onToggleInvite,
   onResetJoinCode,
@@ -57,13 +88,14 @@ export function RoomSettingsScreen({
 }: RoomSettingsScreenProps) {
   const [confirmRemoveId, setConfirmRemoveId] = useState<AuthorId | null>(null);
   const [confirmRekey, setConfirmRekey] = useState(false);
-  const [copiedFp, setCopiedFp] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [copiedQrUri, setCopiedQrUri] = useState(false);
-  const [showQr, setShowQr] = useState(false);
+  const [copiedFp, setCopiedFp] = useState(false);
   const [eraseOnLeave, setEraseOnLeave] = useState(false);
-  const [sharePort, setSharePort] = useState('3000');
-  const [shareDuration, setShareDuration] = useState('15');
-  const [shareLabel, setShareLabel] = useState('Local dev server');
+  const [sharePort, setSharePort] = useState('5173');
+  const [shareDuration, setShareDuration] = useState('10');
+  const [shareLabel, setShareLabel] = useState('Vite preview');
   const [shareTargetId, setShareTargetId] = useState<AuthorId>(
     Object.values(room.members).find((m) => m.id !== selfId && m.status === 'active')?.id ?? '',
   );
@@ -84,7 +116,17 @@ export function RoomSettingsScreen({
 
   const isOwner = room.ownerId === selfId;
   const members = Object.values(room.members);
-  const epochs = Object.values(room.keys).sort((a, b) => b.epoch - a.epoch);
+  const activeCount = getActiveMemberCount(room);
+  const connectedCount = getConnectedPeerCount(room, selfId);
+  const epochs = Object.values(room.keys).sort((a, b) => a.epoch - b.epoch);
+  const retainedRange =
+    epochs.length > 1
+      ? `${epochs[0].epoch}–${epochs[epochs.length - 1].epoch}`
+      : `${room.currentEpoch}`;
+
+  const roomApprovals = pendingApprovals.filter((a) => a.roomId === room.roomId);
+  const inviteMin = String(Math.floor(inviteSecondsRemaining / 60)).padStart(2, '0');
+  const inviteSec = String(inviteSecondsRemaining % 60).padStart(2, '0');
 
   function handleExportArchive() {
     const ordered = getOrderedMessages(room);
@@ -117,495 +159,780 @@ export function RoomSettingsScreen({
     URL.revokeObjectURL(url);
   }
 
+  function renderPresenceBadge(m: Member) {
+    if (m.status === 'removed') {
+      return (
+        <span className="text-xs font-mono" style={{ color: 'var(--danger)' }}>
+          Removed (E{m.removedEpoch ?? room.currentEpoch})
+        </span>
+      );
+    }
+    if (m.id === selfId) {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: 'var(--success)' }}>
+          <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: 'var(--success)' }} />
+          <span>This device</span>
+        </span>
+      );
+    }
+    const color =
+      m.presence === 'connected'
+        ? 'var(--success)'
+        : m.presence === 'reconnecting'
+          ? 'var(--warning)'
+          : m.presence === 'nearby'
+            ? 'var(--info)'
+            : 'var(--muted)';
+    const label =
+      m.presence === 'connected'
+        ? 'Connected'
+        : m.presence === 'reconnecting'
+          ? 'Reconnecting'
+          : m.presence === 'nearby'
+            ? 'Nearby'
+            : 'Offline';
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs" style={{ color }}>
+        <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: color }} />
+        <span>{label}</span>
+      </span>
+    );
+  }
+
+  const inputClass =
+    'h-9 px-3 rounded-[8px] border text-xs focus:outline-none';
+  const inputStyle = {
+    backgroundColor: 'var(--bg)',
+    borderColor: 'var(--border)',
+    color: 'var(--text)',
+  };
+
   return (
-    <div className="max-w-[660px] mx-auto my-6 px-4 pb-10">
-      <div
-        className="p-6 rounded-[6px] border space-y-6"
-        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+    <div className="flex flex-col h-full overflow-hidden">
+      {/* Top Bar matching Room Management design */}
+      <header
+        className="h-[58px] px-6 border-b flex items-center justify-between gap-4 shrink-0"
+        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
       >
-        <div className="flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-[20px] font-semibold m-0 truncate">Room settings — {room.name}</h1>
-            <p className="text-xs font-mono m-0 mt-1" style={{ color: 'var(--muted)' }}>
-              Room ID {room.roomId.slice(0, 12)} · Current Epoch {room.currentEpoch} ·{' '}
-              {isOwner ? 'Owner authority' : 'Member'}
-            </p>
+        <div className="min-w-0">
+          <h1 className="text-[16px] font-semibold m-0 leading-tight">Room management</h1>
+          <div className="text-xs truncate mt-0.5" style={{ color: 'var(--muted)' }}>
+            {room.name} · {connectedCount} peer{connectedCount === 1 ? '' : 's'} connected · Encrypted, epoch{' '}
+            {room.currentEpoch}
           </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {onTogglePin && (
+            <button
+              type="button"
+              onClick={onTogglePin}
+              className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-colors hover:bg-[var(--hover)]"
+              style={{
+                backgroundColor: isPinned ? 'var(--raised)' : 'var(--surface)',
+                borderColor: isPinned ? 'var(--accent-fill)' : 'var(--border)',
+                color: isPinned ? 'var(--accent-text)' : 'var(--text)',
+              }}
+            >
+              <Pin className="w-3.5 h-3.5" />
+              <span>{isPinned ? 'Pinned' : 'Pin room'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleMute}
+            className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-colors hover:bg-[var(--hover)]"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--border)',
+              color: room.muted ? 'var(--warning)' : 'var(--text)',
+            }}
+          >
+            {room.muted ? <BellOff className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
+            <span>{room.muted ? 'Unmute' : 'Mute'}</span>
+          </button>
+
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border shrink-0 cursor-pointer"
-            style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+            className="h-8 px-3.5 rounded-[8px] inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer border-0"
+            style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to room</span>
+            <span>Back to chat</span>
           </button>
         </div>
+      </header>
 
-        {/* Invite & Join Code */}
-        <section className="pt-5 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
-          <h2 className="text-base font-semibold m-0">Invite & join code</h2>
-          <div
-            className="p-3.5 rounded-[4px] border flex flex-wrap items-center justify-between gap-3"
-            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-          >
-            <div>
-              <div className="font-mono text-base font-semibold" style={{ color: 'var(--accent-text)' }}>
-                {room.joinCode}
-              </div>
-              <div className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
-                {room.inviteActive
-                  ? 'Invite mode open — peers on your LAN can join via PAKE'
-                  : 'Invite mode closed — code is not currently advertised'}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onToggleInvite}
-                className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-              >
-                {room.inviteActive ? 'Close invite mode' : 'Open invite mode'}
-              </button>
-              {isOwner && (
-                <button
-                  type="button"
-                  onClick={onResetJoinCode}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                  style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Reset join code</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {inviteQrPayload && (
-            <div
-              className="p-3 rounded-[4px] border space-y-2.5"
-              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold">Invite QR code (no room keys included)</div>
-                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                    Contains only temporary join code, host SHA-256 fingerprint, and optional room address. Host approval still applies.
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowQr((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                    style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-                  >
-                    <QrCode className="w-3.5 h-3.5" />
-                    <span>{showQr ? 'Hide QR' : 'Show QR'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(inviteQrPayload.uri).catch(() => {});
-                      setCopiedQrUri(true);
-                      setTimeout(() => setCopiedQrUri(false), 1800);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                    style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>{copiedQrUri ? 'Copied URI' : 'Copy QR URI'}</span>
-                  </button>
-                </div>
-              </div>
-              {showQr && (
-                <div className="flex flex-col items-start gap-2 pt-1">
-                  <InviteQrCode value={inviteQrPayload.uri} sizePx={164} />
-                  <div className="font-mono text-[10px] break-all" style={{ color: 'var(--muted)' }}>
-                    {inviteQrPayload.uri}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {hostFingerprint && (
-            <div
-              className="p-3 rounded-[4px] border flex flex-wrap items-center justify-between gap-2"
-              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-            >
-              <div className="min-w-0">
-                <div className="text-xs font-semibold">Host public-key fingerprint (SHA-256)</div>
+      {/* Main Content Scroll */}
+      <div className="flex-1 overflow-y-auto px-6 py-5">
+        <div className="max-w-[1120px] mx-auto space-y-5">
+          {/* Room-specific Pending Join Approvals Banner */}
+          {roomApprovals.length > 0 && (
+            <div className="space-y-2">
+              {roomApprovals.map((item) => (
                 <div
-                  className="font-mono text-[11px] break-all mt-0.5"
-                  style={{ color: 'var(--accent-text)' }}
+                  key={item.requestId}
+                  className="p-3.5 rounded-[12px] border flex flex-wrap items-center justify-between gap-3"
+                  style={{
+                    backgroundColor: 'var(--surface)',
+                    borderColor: 'var(--accent-fill)',
+                  }}
                 >
-                  {formatPublicKeyFingerprint(hostFingerprint)}
-                </div>
-                <div className="text-[11px] mt-0.5" style={{ color: 'var(--muted)' }}>
-                  Share this fingerprint out-of-band so joiners can verify the room owner before trusting keys.
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(hostFingerprint).catch(() => {});
-                  setCopiedFp(true);
-                  setTimeout(() => setCopiedFp(false), 1800);
-                }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer shrink-0"
-                style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>{copiedFp ? 'Copied' : 'Copy fingerprint'}</span>
-              </button>
-            </div>
-          )}
-        </section>
-
-        {/* Members */}
-        <section className="pt-5 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
-          <h2 className="text-base font-semibold m-0">Members ({members.length})</h2>
-          <ul className="m-0 p-0 list-none divide-y" style={{ borderColor: 'var(--border)' }}>
-            {members.map((m) => (
-              <li
-                key={m.id}
-                className="py-2.5 flex flex-wrap items-center justify-between gap-3 border-b last:border-b-0"
-                style={{ borderColor: 'var(--border)' }}
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold">{m.displayName}</span>
-                    <span className="text-xs font-mono" style={{ color: 'var(--muted)' }}>
-                      {m.role} · joined epoch {m.joinedEpoch}
-                      {m.status === 'removed' && m.removedEpoch
-                        ? ` · removed at epoch ${m.removedEpoch}`
-                        : ` · ${m.presence}`}
-                    </span>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <PeerAvatar
+                      id={item.request.senderId}
+                      name={item.request.displayName}
+                      size="md"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold">
+                        {item.request.displayName} wants to join
+                      </div>
+                      <div
+                        className="font-mono text-[11px] break-all mt-0.5"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        {formatPublicKeyFingerprint(item.joinerFingerprint)}
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-[11px] font-mono" style={{ color: 'var(--muted)' }}>
-                    key {m.id.slice(0, 16)} · {m.status === 'active' ? `epoch ${room.currentEpoch}` : 'revoked'}{' '}
-                    {m.lanIp ? `· ${m.lanIp}` : ''}
-                  </div>
-                </div>
-
-                {isOwner && m.id !== selfId && m.status === 'active' && (
                   <div className="flex items-center gap-2 shrink-0">
-                    {room.labModeEnabled && onSetMemberRole && (
+                    {onRejectJoinRequest && (
                       <button
                         type="button"
-                        onClick={() =>
-                          onSetMemberRole(m.id, m.role === 'teacher' ? 'member' : 'teacher')
-                        }
-                        className="px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                        style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+                        onClick={() => onRejectJoinRequest(item.requestId)}
+                        className="h-8 px-3 rounded-[8px] border text-xs font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--bg)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--text)',
+                        }}
                       >
-                        {m.role === 'teacher' ? 'Set participant' : 'Make teacher'}
+                        Decline
                       </button>
                     )}
-                    {confirmRemoveId === m.id ? (
-                      <div className="flex items-center gap-2">
+                    {onApproveJoinRequest && (
+                      <button
+                        type="button"
+                        onClick={() => onApproveJoinRequest(item.requestId)}
+                        className="h-8 px-3.5 rounded-[8px] inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer border-0"
+                        style={{
+                          backgroundColor: 'var(--accent-fill)',
+                          color: 'var(--accent-on-fill)',
+                        }}
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Approve</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 2-Column Workspace Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-5 items-start">
+            {/* Left Column: Members, Localhost Sharing, Encryption/History, Danger Zone */}
+            <div className="space-y-4 min-w-0">
+              {/* Members Card */}
+              <section
+                className="p-4 rounded-[12px] border space-y-3"
+                style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex items-start gap-2.5">
+                  <Users className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--muted)' }} />
+                  <div>
+                    <h2 className="text-sm font-semibold m-0">Members</h2>
+                    <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+                      {activeCount} of 50 · removing someone rotates the room key
+                    </p>
+                  </div>
+                </div>
+
+                <ul className="m-0 p-0 list-none divide-y" style={{ borderColor: 'var(--border)' }}>
+                  {members.map((m) => {
+                    const roleText =
+                      m.role === 'owner'
+                        ? 'Owner'
+                        : m.role === 'teacher'
+                          ? 'Teacher'
+                          : 'Member';
+                    return (
+                      <li
+                        key={m.id}
+                        className="py-3 flex flex-wrap items-center justify-between gap-3 border-b last:border-b-0"
+                        style={{ borderColor: 'var(--border)' }}
+                      >
+                        <div className="flex items-center gap-3 min-w-[180px]">
+                          <PeerAvatar id={m.id} name={m.displayName} size="md" />
+                          <div className="min-w-0">
+                            <div
+                              className={`text-[13.5px] font-semibold truncate ${
+                                m.status === 'removed' ? 'line-through opacity-60' : ''
+                              }`}
+                            >
+                              {m.displayName}
+                              {m.id === selfId ? ' (you)' : ''}
+                            </div>
+                            <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                              {m.id.slice(0, 4)} {m.id.slice(4, 8)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3">
+                          <span
+                            className="px-2 py-0.5 rounded-[5px] border text-[11px] font-medium"
+                            style={{
+                              borderColor:
+                                m.role === 'owner' || m.role === 'teacher'
+                                  ? 'var(--accent-fill)'
+                                  : 'var(--border)',
+                              color:
+                                m.role === 'owner'
+                                  ? 'var(--accent-text)'
+                                  : m.role === 'teacher'
+                                    ? 'var(--info)'
+                                    : 'var(--muted)',
+                              backgroundColor: 'var(--bg)',
+                            }}
+                          >
+                            {roleText}
+                          </span>
+                          <div className="min-w-[92px]">{renderPresenceBadge(m)}</div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {m.id === selfId ? (
+                            <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                              Owner authority
+                            </span>
+                          ) : isOwner && m.status === 'active' ? (
+                            <>
+                              {room.labModeEnabled && onSetMemberRole && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSetMemberRole(
+                                      m.id,
+                                      m.role === 'teacher' ? 'member' : 'teacher',
+                                    )
+                                  }
+                                  className="px-2.5 py-1.5 text-xs font-medium rounded-[7px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0"
+                                  style={{ color: 'var(--text)' }}
+                                >
+                                  {m.role === 'teacher' ? 'Set participant' : 'Make teacher'}
+                                </button>
+                              )}
+
+                              {confirmRemoveId === m.id ? (
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onRemoveMember(m.id);
+                                      setConfirmRemoveId(null);
+                                    }}
+                                    className="px-3 py-1.5 text-xs font-semibold rounded-[7px] border inline-flex items-center gap-1.5 cursor-pointer"
+                                    style={{
+                                      borderColor: 'var(--danger)',
+                                      color: 'var(--danger)',
+                                      backgroundColor: 'var(--bg)',
+                                    }}
+                                  >
+                                    <KeyRound className="w-3.5 h-3.5" />
+                                    <span>Remove &amp; rotate key</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRemoveId(null)}
+                                    className="px-2 py-1.5 text-xs rounded-[7px] cursor-pointer bg-transparent border-0"
+                                    style={{ color: 'var(--muted)' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRemoveId(m.id)}
+                                  className="px-3 py-1.5 text-xs font-semibold rounded-[7px] border cursor-pointer"
+                                  style={{
+                                    borderColor: 'var(--danger)',
+                                    color: 'var(--danger)',
+                                    backgroundColor: 'transparent',
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+
+              {/* Lab Mode Toggle Card */}
+              {isOwner && onToggleLabMode && (
+                <section
+                  className="p-4 rounded-[12px] border flex flex-wrap items-center justify-between gap-3"
+                  style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                >
+                  <div>
+                    <h2 className="text-sm font-semibold m-0">Lab Mode</h2>
+                    <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+                      Enables teacher/owner announcements and student assignment submissions in this room.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onToggleLabMode(!room.labModeEnabled)}
+                    className="h-8 px-3.5 rounded-[8px] border text-xs font-semibold cursor-pointer shrink-0"
+                    style={{
+                      backgroundColor: room.labModeEnabled ? 'var(--accent-soft)' : 'var(--bg)',
+                      borderColor: room.labModeEnabled ? 'var(--accent-fill)' : 'var(--border)',
+                      color: room.labModeEnabled ? 'var(--accent-text)' : 'var(--text)',
+                    }}
+                  >
+                    {room.labModeEnabled ? 'Enabled (Turn off)' : 'Enable Lab Mode'}
+                  </button>
+                </section>
+              )}
+
+              {/* Localhost Sharing Card */}
+              {onRequestLocalhostShare && (
+                <section
+                  className="p-4 rounded-[12px] border space-y-3"
+                  style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <Radio className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--muted)' }} />
+                    <div>
+                      <h2 className="text-sm font-semibold m-0">Localhost sharing</h2>
+                      <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+                        Peer approval required · 127.0.0.1 only · expires and can be revoked
+                      </p>
+                    </div>
+                  </div>
+
+                  {members.some((m) => m.id !== selfId && m.status === 'active') ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-[150px_90px_90px_1fr_auto] gap-2">
+                      <select
+                        aria-label="Target peer for localhost sharing"
+                        value={shareTargetId}
+                        onChange={(e) => setShareTargetId(e.target.value)}
+                        className={inputClass}
+                        style={inputStyle}
+                      >
+                        {members
+                          .filter((m) => m.id !== selfId && m.status === 'active')
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.displayName}
+                            </option>
+                          ))}
+                      </select>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={sharePort}
+                        onChange={(e) => setSharePort(e.target.value)}
+                        placeholder="Port"
+                        className={`${inputClass} font-mono`}
+                        style={inputStyle}
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={120}
+                        value={shareDuration}
+                        onChange={(e) => setShareDuration(e.target.value)}
+                        placeholder="Minutes"
+                        className={`${inputClass} font-mono`}
+                        style={inputStyle}
+                      />
+                      <input
+                        type="text"
+                        value={shareLabel}
+                        onChange={(e) => setShareLabel(e.target.value)}
+                        placeholder="Label (e.g. Vite preview)"
+                        className={inputClass}
+                        style={inputStyle}
+                      />
+                      <button
+                        type="button"
+                        disabled={!shareTargetId}
+                        onClick={() => {
+                          onRequestLocalhostShare({
+                            targetId: shareTargetId,
+                            port: Number(sharePort),
+                            durationMinutes: Number(shareDuration),
+                            label: shareLabel,
+                          });
+                          onBack();
+                        }}
+                        className="h-9 px-4 rounded-[8px] border text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--raised)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        Request
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+                      Invite at least one active peer to request a scoped loopback preview session.
+                    </p>
+                  )}
+                </section>
+              )}
+
+              {/* Encryption & History Card */}
+              <section
+                className="p-4 rounded-[12px] border space-y-3.5"
+                style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 shrink-0" style={{ color: 'var(--muted)' }} />
+                  <h2 className="text-sm font-semibold m-0">Encryption and history</h2>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: 'var(--muted)' }}>Encryption</span>
+                    <span className="font-mono font-semibold">AES-256-GCM</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: 'var(--muted)' }}>Active epoch</span>
+                    <span className="font-mono font-semibold tabular-nums">{room.currentEpoch}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: 'var(--muted)' }}>Key exchange</span>
+                    <span className="font-mono font-semibold">ECDH P-256</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ color: 'var(--muted)' }}>Kept for history</span>
+                    <span className="font-mono font-semibold tabular-nums">{retainedRange}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {onRequestEpochCatchUp && (
+                    <button
+                      type="button"
+                      onClick={onRequestEpochCatchUp}
+                      className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Epoch catch-up</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleExportArchive}
+                    className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                    style={{
+                      backgroundColor: 'var(--bg)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--text)',
+                    }}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Signed archive</span>
+                  </button>
+
+                  {onExportHistory && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onExportHistory('txt')}
+                        className="h-8 px-2.5 rounded-[8px] text-xs font-mono font-semibold cursor-pointer hover:bg-[var(--hover)] bg-transparent border-0"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        TXT
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onExportHistory('json')}
+                        className="h-8 px-2.5 rounded-[8px] text-xs font-mono font-semibold cursor-pointer hover:bg-[var(--hover)] bg-transparent border-0"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        JSON
+                      </button>
+                    </>
+                  )}
+                </div>
+              </section>
+
+              {/* Danger Zone Card */}
+              <section
+                className="p-4 rounded-[12px] border space-y-3"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'rgba(224, 90, 90, 0.35)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold m-0" style={{ color: 'var(--danger)' }}>
+                      Danger zone
+                    </h2>
+                    <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+                      Emergency re-key issues a new key and join code immediately, excluding removed peers.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isOwner &&
+                      (confirmRekey ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onEmergencyRekey();
+                              setConfirmRekey(false);
+                            }}
+                            className="h-8 px-3 rounded-[8px] text-xs font-semibold cursor-pointer border-0"
+                            style={{ backgroundColor: 'var(--danger)', color: '#fff' }}
+                          >
+                            Confirm re-key (E{room.currentEpoch + 1})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRekey(false)}
+                            className="h-8 px-2 text-xs cursor-pointer bg-transparent border-0"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => {
-                            onRemoveMember(m.id);
-                            setConfirmRemoveId(null);
-                          }}
-                          className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                          onClick={() => setConfirmRekey(true)}
+                          className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
                           style={{
                             borderColor: 'var(--danger)',
                             color: 'var(--danger)',
-                            backgroundColor: 'var(--bg)',
+                            backgroundColor: 'transparent',
                           }}
                         >
-                          Confirm remove & rotate key
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          <span>Emergency re-key</span>
                         </button>
+                      ))}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (confirmLeave) {
+                          onLeaveRoom(eraseOnLeave);
+                        } else {
+                          setConfirmLeave(true);
+                        }
+                      }}
+                      className="h-8 px-3 rounded-[8px] border inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
+                      style={{
+                        borderColor: 'var(--danger)',
+                        color: confirmLeave ? '#fff' : 'var(--danger)',
+                        backgroundColor: confirmLeave ? 'var(--danger)' : 'transparent',
+                      }}
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>{confirmLeave ? `Confirm leave ${room.name}` : 'Leave room'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {confirmLeave && (
+                  <div className="pt-2 border-t flex flex-wrap items-center justify-between gap-2 text-xs" style={{ borderColor: 'var(--border)' }}>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={eraseOnLeave}
+                        onChange={(e) => setEraseOnLeave(e.target.checked)}
+                      />
+                      <span>Erase local history &amp; FTS5 search index for this room on exit</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmLeave(false)}
+                      className="underline cursor-pointer bg-transparent border-0 p-0 text-xs"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      Keep room
+                    </button>
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* Right Column: Dedicated Invite QR & Fingerprint Panel */}
+            <aside
+              className="p-4 rounded-[12px] border space-y-4"
+              style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-sm font-semibold">
+                  <QrCode className="w-4 h-4" style={{ color: 'var(--muted)' }} />
+                  <span>Invite</span>
+                </span>
+                {room.inviteActive && inviteSecondsRemaining > 0 ? (
+                  <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--success)' }}>
+                    Open · {inviteMin}:{inviteSec} left
+                  </span>
+                ) : (
+                  <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                    Closed
+                  </span>
+                )}
+              </div>
+
+              {room.inviteActive && inviteSecondsRemaining > 0 ? (
+                <>
+                  {inviteQrPayload && (
+                    <div className="flex justify-center pt-1">
+                      <InviteQrCode value={inviteQrPayload.uri} sizePx={188} />
+                    </div>
+                  )}
+
+                  <div className="text-center space-y-1">
+                    <div
+                      className="font-mono text-lg font-semibold tracking-widest"
+                      style={{ color: 'var(--accent-text)' }}
+                    >
+                      {room.joinCode}
+                    </div>
+                    {hostListenAddr && (
+                      <div className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
+                        {hostListenAddr}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(room.joinCode).catch(() => {});
+                        setCopiedCode(true);
+                        setTimeout(() => setCopiedCode(false), 1600);
+                      }}
+                      className="h-9 px-3 rounded-[8px] border inline-flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                      style={{
+                        backgroundColor: 'var(--bg)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>{copiedCode ? 'Copied!' : 'Copy code'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!inviteQrPayload}
+                      onClick={() => {
+                        if (!inviteQrPayload) return;
+                        void navigator.clipboard?.writeText(inviteQrPayload.uri).catch(() => {});
+                        setCopiedQrUri(true);
+                        setTimeout(() => setCopiedQrUri(false), 1600);
+                      }}
+                      className="h-9 px-3 rounded-[8px] border inline-flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer hover:bg-[var(--hover)] disabled:opacity-45"
+                      style={{
+                        backgroundColor: 'var(--bg)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>{copiedQrUri ? 'Copied URI' : 'Copy link'}</span>
+                    </button>
+                  </div>
+
+                  {hostFingerprint && (
+                    <div className="pt-3 border-t space-y-1.5" style={{ borderColor: 'var(--border)' }}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                          Host fingerprint · compare in person
+                        </span>
                         <button
                           type="button"
-                          onClick={() => setConfirmRemoveId(null)}
-                          className="px-2.5 py-1.5 text-xs rounded-[4px] cursor-pointer"
-                          style={{ color: 'var(--muted)' }}
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(hostFingerprint).catch(() => {});
+                            setCopiedFp(true);
+                            setTimeout(() => setCopiedFp(false), 1600);
+                          }}
+                          className="text-[11px] font-semibold cursor-pointer bg-transparent border-0 p-0"
+                          style={{ color: 'var(--accent-text)' }}
                         >
-                          Cancel
+                          {copiedFp ? 'Copied' : 'Copy'}
                         </button>
                       </div>
-                    ) : (
+                      <div className="font-mono text-[11px] leading-relaxed break-all">
+                        {formatPublicKeyFingerprint(hostFingerprint)}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t flex items-center justify-between gap-2 text-xs" style={{ borderColor: 'var(--border)' }}>
+                    <button
+                      type="button"
+                      onClick={onToggleInvite}
+                      className="px-2 py-1 rounded-[6px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0 font-medium"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      Close invite
+                    </button>
+                    {isOwner && (
                       <button
                         type="button"
-                        onClick={() => setConfirmRemoveId(m.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                        style={{ borderColor: 'var(--border)', color: 'var(--danger)' }}
+                        onClick={onResetJoinCode}
+                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[6px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0 font-medium"
+                        style={{ color: 'var(--text)' }}
                       >
-                        <UserMinus className="w-3.5 h-3.5" />
-                        <span>Remove</span>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Reset code</span>
                       </button>
                     )}
                   </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        {/* Lab Mode & Scoped Localhost Server Sharing */}
-        {(isOwner || onRequestLocalhostShare) && (
-          <section className="pt-5 border-t space-y-4" style={{ borderColor: 'var(--border)' }}>
-            {isOwner && onToggleLabMode && (
-              <div
-                className="p-3.5 rounded-[4px] border flex flex-wrap items-center justify-between gap-3"
-                style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold">
-                    Lab mode ({room.labModeEnabled ? 'enabled' : 'disabled'})
-                  </div>
-                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                    Supports role-checked teacher/admin announcements and participant lab submissions.
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onToggleLabMode(!room.labModeEnabled)}
-                  className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer shrink-0"
-                  style={{
-                    borderColor: room.labModeEnabled ? 'var(--accent-fill)' : 'var(--border)',
-                    color: room.labModeEnabled ? 'var(--accent-text)' : 'var(--text)',
-                  }}
-                >
-                  {room.labModeEnabled ? 'Disable Lab mode' : 'Enable Lab mode'}
-                </button>
-              </div>
-            )}
-
-            {onRequestLocalhostShare &&
-              members.some((m) => m.id !== selfId && m.status === 'active') && (
-                <div
-                  className="p-3.5 rounded-[4px] border space-y-2.5"
-                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-                >
-                  <div>
-                    <div className="text-xs font-semibold">
-                      Request scoped localhost server sharing (127.0.0.1 only)
-                    </div>
-                    <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                      Requires explicit peer approval, binds loopback only (never 0.0.0.0), expires automatically, and can be revoked anytime.
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
-                    <select
-                      aria-label="Target peer for localhost sharing"
-                      value={shareTargetId}
-                      onChange={(e) => setShareTargetId(e.target.value)}
-                      className="h-8 px-2 rounded-[4px] border"
-                      style={{
-                        backgroundColor: 'var(--surface)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--text)',
-                      }}
-                    >
-                      {members
-                        .filter((m) => m.id !== selfId && m.status === 'active')
-                        .map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.displayName}
-                          </option>
-                        ))}
-                    </select>
-                    <input
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      value={sharePort}
-                      onChange={(e) => setSharePort(e.target.value)}
-                      placeholder="Port (1024-65535)"
-                      className="h-8 px-2 rounded-[4px] border font-mono"
-                      style={{
-                        backgroundColor: 'var(--surface)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--text)',
-                      }}
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      max={120}
-                      value={shareDuration}
-                      onChange={(e) => setShareDuration(e.target.value)}
-                      placeholder="Minutes (1-120)"
-                      className="h-8 px-2 rounded-[4px] border font-mono"
-                      style={{
-                        backgroundColor: 'var(--surface)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--text)',
-                      }}
-                    />
-                    <input
-                      type="text"
-                      value={shareLabel}
-                      onChange={(e) => setShareLabel(e.target.value)}
-                      placeholder="Label (e.g. Vite preview)"
-                      className="h-8 px-2 rounded-[4px] border"
-                      style={{
-                        backgroundColor: 'var(--surface)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--text)',
-                      }}
-                    />
-                  </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={!shareTargetId}
-                      onClick={() => {
-                        onRequestLocalhostShare({
-                          targetId: shareTargetId,
-                          port: Number(sharePort),
-                          durationMinutes: Number(shareDuration),
-                          label: shareLabel,
-                        });
-                        onBack();
-                      }}
-                      className="px-3 py-1.5 text-xs font-semibold rounded-[4px] cursor-pointer disabled:opacity-50"
-                      style={{
-                        backgroundColor: 'var(--accent-fill)',
-                        color: 'var(--accent-on-fill)',
-                      }}
-                    >
-                      Send share request
-                    </button>
-                  </div>
-                </div>
-              )}
-          </section>
-        )}
-
-        {/* Key Epochs & Export */}
-        <section className="pt-5 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
-          <h2 className="text-base font-semibold m-0">Key epochs & export</h2>
-          <div className="space-y-1.5">
-            {epochs.map((ep) => (
-              <div
-                key={ep.epoch}
-                className="flex items-center justify-between text-xs font-mono px-3 py-2 rounded-[4px] border"
-                style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <KeyRound className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
-                  <span>Epoch {ep.epoch}</span>
-                </span>
-                <span style={{ color: 'var(--muted)' }}>
-                  {ep.epoch === room.currentEpoch
-                    ? 'Active AES-256-GCM key'
-                    : 'Retained for pre-rotation history'}
-                </span>
-              </div>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <button
-              type="button"
-              onClick={handleExportArchive}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-              style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Export signed room archive</span>
-            </button>
-            <button
-              type="button"
-              onClick={onToggleMute}
-              className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-              style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-            >
-              {room.muted ? 'Unmute room notifications' : 'Mute room notifications'}
-            </button>
-            {!isOwner && onRequestEpochCatchUp && (
-              <button
-                type="button"
-                onClick={onRequestEpochCatchUp}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
-                style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Request missed epoch catch-up</span>
-              </button>
-            )}
-          </div>
-
-          {isOwner && (
-            <div
-              className="p-3.5 rounded-[4px] border space-y-2 mt-2"
-              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold">
-                    Emergency room re-key (Epoch {room.currentEpoch} → Epoch {room.currentEpoch + 1})
-                  </div>
-                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                    Generates a fresh AES-256-GCM room key and join code immediately, excludes removed members, and invalidates prior-epoch sends.
-                  </div>
-                </div>
-                {confirmRekey ? (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onEmergencyRekey();
-                        setConfirmRekey(false);
-                      }}
-                      className="px-3 py-1.5 text-xs font-semibold rounded-[4px] cursor-pointer"
-                      style={{ backgroundColor: 'var(--danger)', color: '#fff' }}
-                    >
-                      Confirm emergency re-key
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRekey(false)}
-                      className="px-2.5 py-1.5 text-xs rounded-[4px] cursor-pointer"
-                      style={{ color: 'var(--muted)' }}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+                    Invite mode is closed. Open a 5-minute window to let trusted teammates request to join with this code and host approval.
+                  </p>
                   <button
                     type="button"
-                    onClick={() => setConfirmRekey(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer shrink-0"
-                    style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                    onClick={onToggleInvite}
+                    className="w-full h-9 px-3 rounded-[8px] text-xs font-semibold cursor-pointer border-0"
+                    style={{
+                      backgroundColor: 'var(--accent-fill)',
+                      color: 'var(--accent-on-fill)',
+                    }}
                   >
-                    <ShieldAlert className="w-3.5 h-3.5" />
-                    <span>Emergency re-key</span>
+                    Open invite mode
                   </button>
-                )}
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Leave Room */}
-        <section className="pt-5 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
-          <h2 className="text-base font-semibold m-0">Leave room</h2>
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
-            <input
-              type="checkbox"
-              checked={eraseOnLeave}
-              onChange={(e) => setEraseOnLeave(e.target.checked)}
-            />
-            <span>Erase local room history and FTS5 index entries from this device</span>
-          </label>
-          <button
-            type="button"
-            onClick={() => onLeaveRoom(eraseOnLeave)}
-            className="px-4 py-2 text-xs font-semibold rounded-[4px] border cursor-pointer"
-            style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
-          >
-            Leave {room.name}
-          </button>
-        </section>
+                </div>
+              )}
+            </aside>
+          </div>
+        </div>
       </div>
     </div>
   );

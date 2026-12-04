@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Search } from 'lucide-react';
 import { RoomSigil } from './RoomSigil';
 import type { RoomData } from '../engine/types';
 
@@ -38,8 +39,8 @@ export function CommandPalette({
   const q = query.trim().toLowerCase();
   const actions: Array<Extract<PaletteEntry, { kind: 'action' }>> = [
     { kind: 'action', id: 'create', label: 'Create new room', hint: 'Generate 60-bit code' },
-    { kind: 'action', id: 'join', label: 'Join room with code', hint: 'PAKE LAN join' },
-    { kind: 'action', id: 'diagnostics', label: 'Network diagnostics', hint: 'Adapters & SimNet' },
+    { kind: 'action', id: 'join', label: 'Join room with code', hint: 'PAKE / QR LAN join' },
+    { kind: 'action', id: 'diagnostics', label: 'Security & network diagnostics', hint: 'Peers & telemetry' },
     { kind: 'action', id: 'settings', label: 'Settings & identity backup', hint: 'Theme, keys' },
   ];
 
@@ -79,7 +80,7 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-center pt-20 px-4 bg-black/50"
+      className="fixed inset-0 z-50 flex justify-center pt-20 px-4 bg-black/55"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -89,32 +90,38 @@ export function CommandPalette({
         aria-modal="true"
         aria-label="Switch room or run command"
         onKeyDown={handleKeyDown}
-        className="w-full max-w-[440px] h-fit rounded-[6px] border p-3"
+        className="w-full max-w-[460px] h-fit rounded-[12px] border p-3"
         style={{
           backgroundColor: 'var(--raised)',
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-raised)',
         }}
       >
-        <input
-          ref={inputRef}
-          type="text"
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setSelectedIdx(0);
-          }}
-          placeholder="Jump to room or action…"
-          className="w-full h-9 px-3 rounded-[4px] border text-sm mb-2"
-          style={{
-            backgroundColor: 'var(--bg)',
-            borderColor: 'var(--border)',
-            color: 'var(--text)',
-          }}
-        />
-        <ul role="listbox" className="m-0 p-0 list-none max-h-[280px] overflow-y-auto space-y-0.5">
+        <div
+          className="h-9 px-3 rounded-[8px] border flex items-center gap-2 mb-2"
+          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+        >
+          <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--muted)' }} />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIdx(0);
+            }}
+            placeholder="Jump to room or action…"
+            className="flex-1 bg-transparent border-0 text-sm focus:outline-none"
+            style={{ color: 'var(--text)' }}
+          />
+          <span className="font-mono text-[10px]" style={{ color: 'var(--muted)' }}>
+            ESC
+          </span>
+        </div>
+
+        <ul role="listbox" className="m-0 p-0 list-none max-h-[290px] overflow-y-auto space-y-0.5">
           {entries.length === 0 ? (
-            <li className="px-2.5 py-2 text-xs" style={{ color: 'var(--muted)' }}>
+            <li className="px-3 py-3 text-xs text-center" style={{ color: 'var(--muted)' }}>
               No matching rooms or actions
             </li>
           ) : (
@@ -129,20 +136,22 @@ export function CommandPalette({
                     aria-selected={active}
                     onMouseEnter={() => setSelectedIdx(idx)}
                     onClick={() => triggerEntry(entry)}
-                    className="w-full min-h-[34px] px-2.5 py-1.5 rounded-[4px] flex items-center justify-between gap-3 text-left cursor-pointer"
+                    className="w-full min-h-[36px] px-2.5 py-1.5 rounded-[7px] flex items-center justify-between gap-3 text-left cursor-pointer border-0 transition-colors"
                     style={{
                       backgroundColor: active ? 'var(--surface)' : 'transparent',
                       color: active ? 'var(--accent-text)' : 'var(--text)',
                     }}
                   >
-                    <span className="flex items-center gap-2 min-w-0">
-                      {entry.kind === 'room' && <RoomSigil roomId={entry.room.roomId} />}
-                      <span className="truncate font-medium">
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {entry.kind === 'room' && (
+                        <RoomSigil roomId={entry.room.roomId} name={entry.room.name} size="xs" />
+                      )}
+                      <span className="truncate font-medium text-[13px]">
                         {entry.kind === 'room' ? entry.room.name : entry.label}
                       </span>
                     </span>
                     <span
-                      className="text-xs font-mono tabular-nums shrink-0"
+                      className="text-[11px] font-mono tabular-nums shrink-0"
                       style={{ color: 'var(--muted)' }}
                     >
                       {entry.kind === 'room'

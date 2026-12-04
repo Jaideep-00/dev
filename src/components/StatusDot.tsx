@@ -15,7 +15,7 @@ const DEFAULT_LABELS: Record<SyncDotState, string> = {
 
 const COLOR_MAP: Record<SyncDotState, string> = {
   connected: 'var(--success)',
-  syncing: 'var(--accent-fill)',
+  syncing: 'var(--warning)',
   offline: 'var(--muted)',
   error: 'var(--danger)',
 };
@@ -36,7 +36,7 @@ export function StatusDot({ state, showLabel = false, labelOverride }: StatusDot
         aria-hidden="true"
       />
       {showLabel && (
-        <span className="text-[10px] whitespace-nowrap" style={{ color: 'var(--muted)' }}>
+        <span className="text-[11px] whitespace-nowrap" style={{ color: 'var(--muted)' }}>
           {label}
         </span>
       )}

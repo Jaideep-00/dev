@@ -1,6 +1,6 @@
 import { MAX_TEXT_MESSAGE_BYTES, type AuthorId, type LocalIdentity, type RoomId } from './types';
 
-function bytesToHex(bytes: Uint8Array): string {
+export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
@@ -156,13 +156,9 @@ export function generateRoomKeyBase64(): string {
 }
 
 /**
- * Derives the stable author id (first 16 bytes of SHA-256 over the P-256
- * public coordinates) for an identity public key.
- *
- * Used both when creating an identity and when verifying that a peer's claimed
- * `authorId` actually matches the public key they presented.
+ * Derives the full 32-byte (64 hex char) SHA-256 fingerprint for an EC P-256 public key.
  */
-export async function deriveAuthorId(publicKeyJwk: JsonWebKey): Promise<AuthorId> {
+export async function computePublicKeyFingerprint(publicKeyJwk: JsonWebKey): Promise<string> {
   if (
     !publicKeyJwk ||
     publicKeyJwk.kty !== 'EC' ||
@@ -176,7 +172,34 @@ export async function deriveAuthorId(publicKeyJwk: JsonWebKey): Promise<AuthorId
     JSON.stringify({ x: publicKeyJwk.x, y: publicKeyJwk.y }),
   );
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', pubRaw));
-  return bytesToHex(digest.slice(0, 16));
+  return bytesToHex(digest);
+}
+
+export function normalizePublicKeyFingerprint(raw: string): string {
+  return raw.replace(/[-\s:]/g, '').toLowerCase();
+}
+
+export function parsePublicKeyFingerprint(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = normalizePublicKeyFingerprint(raw);
+  return /^[0-9a-f]{64}$/.test(clean) ? clean : null;
+}
+
+export function formatPublicKeyFingerprint(fingerprintHex: string): string {
+  const clean = normalizePublicKeyFingerprint(fingerprintHex).toUpperCase();
+  return clean.match(/.{1,4}/g)?.join('-') ?? clean;
+}
+
+/**
+ * Derives the stable author id (first 16 bytes of SHA-256 over the P-256
+ * public coordinates) for an identity public key.
+ *
+ * Used both when creating an identity and when verifying that a peer's claimed
+ * `authorId` actually matches the public key they presented.
+ */
+export async function deriveAuthorId(publicKeyJwk: JsonWebKey): Promise<AuthorId> {
+  const fullFingerprint = await computePublicKeyFingerprint(publicKeyJwk);
+  return fullFingerprint.slice(0, 32);
 }
 
 /** Generate an ECDSA P-256 identity keypair using real Web Crypto API. */
@@ -284,19 +307,56 @@ export async function deriveDiscoveryToken(
   return bytesToHex(mac.slice(0, 8));
 }
 
-export interface EncryptedIdentityBackup {
-  format: 'devchat-identity-backup-v1';
+export const IDENTITY_BACKUP_V1_FORMAT = 'devchat-identity-backup-v1';
+export const IDENTITY_BACKUP_V2_FORMAT = 'devchat-identity-backup-v2';
+export const IDENTITY_BACKUP_ITERATIONS = 600_000;
+const LEGACY_BACKUP_ITERATIONS = 120_000;
+const MIN_BACKUP_ITERATIONS = 120_000;
+const MAX_BACKUP_ITERATIONS = 5_000_000;
+const BACKUP_V2_AAD = 'devchat-identity-backup-v2';
+
+export interface EncryptedIdentityBackupV1 {
+  format: typeof IDENTITY_BACKUP_V1_FORMAT;
   saltBase64: string;
   ivBase64: string;
   ciphertextBase64: string;
   exportedAt: string;
 }
 
-/** Passphrase-encrypted identity backup using PBKDF2-SHA256 + AES-256-GCM. */
+export interface EncryptedIdentityBackupV2 {
+  format: typeof IDENTITY_BACKUP_V2_FORMAT;
+  version: 2;
+  kdf: 'PBKDF2-SHA256';
+  hash: 'SHA-256';
+  iterations: number;
+  cipher: 'AES-256-GCM';
+  saltBase64: string;
+  ivBase64: string;
+  ciphertextBase64: string;
+  exportedAt: string;
+}
+
+export type EncryptedIdentityBackup = EncryptedIdentityBackupV1 | EncryptedIdentityBackupV2;
+
+function decodeValidatedBase64(value: unknown, label: string): Uint8Array<ArrayBuffer> {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`Invalid backup ${label}: missing or empty.`);
+  }
+  try {
+    return base64ToBytes(value);
+  } catch {
+    throw new Error(`Invalid backup ${label}: malformed Base64 encoding.`);
+  }
+}
+
+/** Passphrase-encrypted identity backup using PBKDF2-SHA256 (600k iterations) + AES-256-GCM. */
 export async function exportEncryptedIdentityBackup(
   identity: LocalIdentity,
   passphrase: string,
-): Promise<EncryptedIdentityBackup> {
+): Promise<EncryptedIdentityBackupV2> {
+  if (typeof passphrase !== 'string' || passphrase.length === 0) {
+    throw new Error('Backup passphrase cannot be empty.');
+  }
   const salt = new Uint8Array(16);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(salt);
@@ -310,7 +370,7 @@ export async function exportEncryptedIdentityBackup(
     ['deriveKey'],
   );
   const wrapKey = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 120000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations: IDENTITY_BACKUP_ITERATIONS, hash: 'SHA-256' },
     baseKey,
     { name: 'AES-GCM', length: 256 },
     false,
@@ -318,10 +378,19 @@ export async function exportEncryptedIdentityBackup(
   );
 
   const encoded = new TextEncoder().encode(JSON.stringify(identity));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wrapKey, encoded);
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(BACKUP_V2_AAD) },
+    wrapKey,
+    encoded,
+  );
 
   return {
-    format: 'devchat-identity-backup-v1',
+    format: IDENTITY_BACKUP_V2_FORMAT,
+    version: 2,
+    kdf: 'PBKDF2-SHA256',
+    hash: 'SHA-256',
+    iterations: IDENTITY_BACKUP_ITERATIONS,
+    cipher: 'AES-256-GCM',
     saltBase64: bytesToBase64(salt),
     ivBase64: bytesToBase64(iv),
     ciphertextBase64: bytesToBase64(new Uint8Array(ct)),
@@ -330,15 +399,55 @@ export async function exportEncryptedIdentityBackup(
 }
 
 export async function importEncryptedIdentityBackup(
-  backup: EncryptedIdentityBackup,
+  backup: unknown,
   passphrase: string,
 ): Promise<LocalIdentity> {
-  if (backup.format !== 'devchat-identity-backup-v1') {
-    throw new Error('Unrecognized backup file format.');
+  if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
+    throw new Error('Malformed identity backup object.');
   }
-  const salt = base64ToBytes(backup.saltBase64) as BufferSource;
-  const iv = base64ToBytes(backup.ivBase64) as BufferSource;
-  const ct = base64ToBytes(backup.ciphertextBase64) as BufferSource;
+  if (typeof passphrase !== 'string' || passphrase.length === 0) {
+    throw new Error('Backup passphrase is required.');
+  }
+
+  const record = backup as Record<string, unknown>;
+  let iterations: number;
+  let aadBytes: Uint8Array<ArrayBuffer> | undefined;
+
+  if (record.format === IDENTITY_BACKUP_V2_FORMAT) {
+    if (
+      record.version !== 2 ||
+      record.kdf !== 'PBKDF2-SHA256' ||
+      record.hash !== 'SHA-256' ||
+      record.cipher !== 'AES-256-GCM' ||
+      typeof record.iterations !== 'number' ||
+      !Number.isSafeInteger(record.iterations) ||
+      record.iterations < MIN_BACKUP_ITERATIONS ||
+      record.iterations > MAX_BACKUP_ITERATIONS
+    ) {
+      throw new Error('Unsupported or unsafe backup v2 KDF parameters.');
+    }
+    iterations = record.iterations;
+    aadBytes = new TextEncoder().encode(BACKUP_V2_AAD);
+  } else if (record.format === IDENTITY_BACKUP_V1_FORMAT) {
+    // Safe compatibility for legacy Phase 1-7 identity backups (120,000 PBKDF2 iterations, no AAD)
+    iterations = LEGACY_BACKUP_ITERATIONS;
+    aadBytes = undefined;
+  } else {
+    throw new Error('Unrecognized or unsupported backup file format.');
+  }
+
+  const salt = decodeValidatedBase64(record.saltBase64, 'salt');
+  if (salt.length !== 16) {
+    throw new Error('Invalid backup salt length (expected 16 bytes).');
+  }
+  const iv = decodeValidatedBase64(record.ivBase64, 'IV');
+  if (iv.length !== 12) {
+    throw new Error('Invalid backup IV length (expected 12 bytes).');
+  }
+  const ct = decodeValidatedBase64(record.ciphertextBase64, 'ciphertext');
+  if (ct.length < 16 || ct.length > 64 * 1024) {
+    throw new Error('Invalid backup ciphertext length.');
+  }
 
   const baseKey = await crypto.subtle.importKey(
     'raw',
@@ -348,15 +457,52 @@ export async function importEncryptedIdentityBackup(
     ['deriveKey'],
   );
   const wrapKey = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 120000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
     baseKey,
     { name: 'AES-GCM', length: 256 },
     false,
     ['decrypt'],
   );
 
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, wrapKey, ct);
-  return JSON.parse(new TextDecoder().decode(plain)) as LocalIdentity;
+  let plain: ArrayBuffer;
+  try {
+    plain = await crypto.subtle.decrypt(
+      aadBytes ? { name: 'AES-GCM', iv, additionalData: aadBytes } : { name: 'AES-GCM', iv },
+      wrapKey,
+      ct,
+    );
+  } catch {
+    throw new Error('Failed to decrypt backup: incorrect passphrase or corrupted ciphertext.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    throw new Error('Decrypted backup payload is not valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Decrypted backup does not contain a valid identity object.');
+  }
+
+  const id = parsed as Partial<LocalIdentity>;
+  if (
+    typeof id.authorId !== 'string' ||
+    typeof id.displayName !== 'string' ||
+    id.displayName.trim().length === 0 ||
+    !id.publicKeyJwk ||
+    !id.privateKeyJwk ||
+    typeof id.privateKeyJwk.d !== 'string' ||
+    id.privateKeyJwk.d.length === 0
+  ) {
+    throw new Error('Decrypted backup is missing required identity key material.');
+  }
+
+  const derived = await deriveAuthorId(id.publicKeyJwk);
+  if (derived !== id.authorId) {
+    throw new Error('Decrypted backup authorId does not match its public key.');
+  }
+  return id as LocalIdentity;
 }
 
 export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {

@@ -1,9 +1,11 @@
 import { createClock } from './clock';
 import {
+  computePublicKeyFingerprint,
   createJoinCodeMac,
   createJoinRequestProof,
   deriveAuthorId,
   isValidEcdsaSignatureHex,
+  parsePublicKeyFingerprint,
   signPayload,
   verifyJoinCodeMac,
   verifyJoinRequestProof,
@@ -23,7 +25,12 @@ import {
   wrapSecretForRecipient,
   type WrappedSecret,
 } from './keyExchange';
-import { isValidGitHubRepoUrl, type LanWirePacket, type RoomJoinMetadata } from './lanChannel';
+import {
+  EMERGENCY_REKEY_SENTINEL_ID,
+  isValidGitHubRepoUrl,
+  type LanWirePacket,
+  type RoomJoinMetadata,
+} from './lanChannel';
 import { getActiveMemberCount } from './sync';
 import {
   MAX_MEMBERS_PER_ROOM,
@@ -45,8 +52,11 @@ export type SyncRequestPacket = Extract<LanWirePacket, { type: 'sync_request' }>
 
 /** Join requests older than this are ignored to bound proof replay. */
 export const JOIN_REQUEST_MAX_SKEW_MS = 2 * 60_000;
+/** Explicit host approval grants expire after 2 minutes unless used earlier. */
+export const HOST_APPROVAL_TTL_MS = 2 * 60_000;
 
 const JOIN_ACCEPT_DOMAIN = 'devchat:key-exchange:join-accept:v1:';
+const HOST_APPROVAL_DOMAIN = 'devchat:host-join-approval:v1:';
 const JOIN_REJECT_DOMAIN = 'devchat:join-reject:v1:';
 const KEY_ROTATE_DOMAIN = 'devchat:key-exchange:key-rotate:v1:';
 const KEY_ROTATE_ACK_DOMAIN = 'devchat:key-exchange:key-rotate-ack:v1:';
@@ -118,6 +128,7 @@ export function canonicalKeyRotatePayload(fields: {
   roomId: RoomId;
   senderId: AuthorId;
   removedMemberId: AuthorId;
+  rotationKind?: 'member_removal' | 'emergency_rekey';
   newEpoch: Epoch;
   wrappedKeys: Record<AuthorId, WrappedSecret>;
 }): string {
@@ -131,6 +142,9 @@ export function canonicalKeyRotatePayload(fields: {
       roomId: fields.roomId,
       senderId: fields.senderId,
       removedMemberId: fields.removedMemberId,
+      ...(fields.rotationKind === 'emergency_rekey'
+        ? { rotationKind: 'emergency_rekey' }
+        : {}),
       newEpoch: fields.newEpoch,
       wrappedKeys,
     })
@@ -304,16 +318,207 @@ export async function matchJoinRequest(params: {
   return { status: 'no-match' };
 }
 
+export interface HostJoinApproval {
+  roomId: RoomId;
+  requesterId: AuthorId;
+  requesterDisplayName: string;
+  requesterPublicKeyJwk: JsonWebKey;
+  requestId: string;
+  epoch: Epoch;
+  approvedByHostId: AuthorId;
+  approvedAtMs: number;
+  expiresAtMs: number;
+  approvalSignatureHex: string;
+}
+
+export function canonicalHostApprovalPayload(fields: {
+  roomId: RoomId;
+  requesterId: AuthorId;
+  requesterPublicKeyJwk: JsonWebKey;
+  requestId: string;
+  epoch: Epoch;
+  approvedByHostId: AuthorId;
+  approvedAtMs: number;
+  expiresAtMs: number;
+}): string {
+  return (
+    HOST_APPROVAL_DOMAIN +
+    stableStringify({
+      roomId: fields.roomId,
+      requesterId: fields.requesterId,
+      requesterPublicKeyJwk: {
+        kty: fields.requesterPublicKeyJwk.kty,
+        crv: fields.requesterPublicKeyJwk.crv,
+        x: fields.requesterPublicKeyJwk.x,
+        y: fields.requesterPublicKeyJwk.y,
+      },
+      requestId: fields.requestId,
+      epoch: fields.epoch,
+      approvedByHostId: fields.approvedByHostId,
+      approvedAtMs: fields.approvedAtMs,
+      expiresAtMs: fields.expiresAtMs,
+    })
+  );
+}
+
 /**
- * Wraps the current epoch room key for exactly one joiner and signs the whole
- * accept payload with the owner identity.
+ * Creates a cryptographically signed host approval bound to a specific room,
+ * requester identity + public key, request id, current epoch, and expiration window.
+ */
+export async function createHostJoinApproval(params: {
+  room: RoomData;
+  hostIdentity: LocalIdentity;
+  request: Pick<JoinRequestPacket, 'senderId' | 'displayName' | 'publicKeyJwk' | 'requestId'>;
+  nowMs?: number;
+  ttlMs?: number;
+}): Promise<HostJoinApproval> {
+  const { room, hostIdentity, request } = params;
+  if (room.ownerId !== hostIdentity.authorId) {
+    throw new Error('Only the room owner can approve join requests');
+  }
+  if (!isValidEcP256PublicJwk(hostIdentity.publicKeyJwk)) {
+    throw new Error('Owner has no valid EC P-256 public key');
+  }
+  const derivedOwner = await deriveAuthorId(hostIdentity.publicKeyJwk);
+  if (derivedOwner !== hostIdentity.authorId) {
+    throw new Error('Owner author id does not match its public key');
+  }
+  if (
+    !isValidEcP256PublicJwk(request.publicKeyJwk) ||
+    !(await verifyEcP256PublicJwkImport(request.publicKeyJwk))
+  ) {
+    throw new Error('Requester has no valid EC P-256 public key');
+  }
+  const derivedRequester = await deriveAuthorId(request.publicKeyJwk);
+  if (derivedRequester !== request.senderId) {
+    throw new Error('Requester author id does not match its public key');
+  }
+  if (!request.requestId) {
+    throw new Error('Join request id is required');
+  }
+
+  const approvedAtMs = params.nowMs ?? Date.now();
+  const ttlMs = params.ttlMs ?? HOST_APPROVAL_TTL_MS;
+  if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > 10 * 60_000) {
+    throw new Error('Invalid host approval lifetime');
+  }
+  const expiresAtMs = approvedAtMs + ttlMs;
+
+  const approvalSignatureHex = await signPayload(
+    hostIdentity.privateKeyJwk,
+    canonicalHostApprovalPayload({
+      roomId: room.roomId,
+      requesterId: request.senderId,
+      requesterPublicKeyJwk: request.publicKeyJwk,
+      requestId: request.requestId,
+      epoch: room.currentEpoch,
+      approvedByHostId: hostIdentity.authorId,
+      approvedAtMs,
+      expiresAtMs,
+    }),
+  );
+
+  return {
+    roomId: room.roomId,
+    requesterId: request.senderId,
+    requesterDisplayName: request.displayName,
+    requesterPublicKeyJwk: request.publicKeyJwk,
+    requestId: request.requestId,
+    epoch: room.currentEpoch,
+    approvedByHostId: hostIdentity.authorId,
+    approvedAtMs,
+    expiresAtMs,
+    approvalSignatureHex,
+  };
+}
+
+/**
+ * Verifies an explicit host approval grant against the current room, epoch,
+ * requester identity/public key, expiration window, and replay cache.
+ */
+export async function verifyHostJoinApproval(params: {
+  room: RoomData;
+  request: Pick<JoinRequestPacket, 'senderId' | 'publicKeyJwk' | 'requestId'>;
+  approval: HostJoinApproval;
+  nowMs?: number;
+  consumedRequestIds?: Set<string>;
+}): Promise<void> {
+  const { room, request, approval } = params;
+  const now = params.nowMs ?? Date.now();
+
+  if (approval.roomId !== room.roomId) {
+    throw new Error('Host approval is for a different room');
+  }
+  if (approval.epoch !== room.currentEpoch) {
+    throw new Error('Host approval epoch does not match current room epoch');
+  }
+  if (approval.approvedByHostId !== room.ownerId) {
+    throw new Error('Host approval was not issued by the room owner');
+  }
+  if (approval.requestId !== request.requestId || !approval.requestId) {
+    throw new Error('Host approval does not match this request id');
+  }
+  if (approval.requesterId !== request.senderId) {
+    throw new Error('Host approval requester identity does not match');
+  }
+  if (!sameEcPublicKey(approval.requesterPublicKeyJwk, request.publicKeyJwk)) {
+    throw new Error('Host approval public key does not match requester public key');
+  }
+  if (
+    !Number.isSafeInteger(approval.approvedAtMs) ||
+    !Number.isSafeInteger(approval.expiresAtMs) ||
+    approval.expiresAtMs < approval.approvedAtMs ||
+    now > approval.expiresAtMs ||
+    now + 5_000 < approval.approvedAtMs
+  ) {
+    throw new Error('Host approval has expired or has an invalid timestamp');
+  }
+  if (params.consumedRequestIds?.has(`${approval.roomId}:${approval.requestId}`)) {
+    throw new Error('Host approval has already been consumed (replay rejected)');
+  }
+
+  const owner = room.members[room.ownerId];
+  if (
+    !owner ||
+    owner.role !== 'owner' ||
+    owner.status !== 'active' ||
+    !isValidEcP256PublicJwk(owner.publicKeyJwk)
+  ) {
+    throw new Error('Owner public key is unavailable for approval verification');
+  }
+
+  const sigValid = await verifyPayload(
+    owner.publicKeyJwk,
+    canonicalHostApprovalPayload({
+      roomId: approval.roomId,
+      requesterId: approval.requesterId,
+      requesterPublicKeyJwk: approval.requesterPublicKeyJwk,
+      requestId: approval.requestId,
+      epoch: approval.epoch,
+      approvedByHostId: approval.approvedByHostId,
+      approvedAtMs: approval.approvedAtMs,
+      expiresAtMs: approval.expiresAtMs,
+    }),
+    approval.approvalSignatureHex,
+  );
+  if (!sigValid) {
+    throw new Error('Host approval signature is invalid');
+  }
+}
+
+/**
+ * Wraps the current epoch room key for exactly one approved joiner and signs the
+ * whole accept payload with the owner identity.
  */
 export async function buildJoinAcceptPacket(params: {
   room: RoomData;
   senderIdentity: LocalIdentity;
   request: Pick<JoinRequestPacket, 'senderId' | 'displayName' | 'publicKeyJwk' | 'requestId'>;
+  approval: HostJoinApproval;
+  nowMs?: number;
+  consumedRequestIds?: Set<string>;
 }): Promise<JoinAcceptPacket> {
-  const { room, senderIdentity, request } = params;
+  const { room, senderIdentity, request, approval } = params;
   if (room.ownerId !== senderIdentity.authorId) {
     throw new Error('Only the room owner can accept joins');
   }
@@ -330,10 +535,18 @@ export async function buildJoinAcceptPacket(params: {
   if (request.senderId === senderIdentity.authorId) {
     throw new Error('The owner is already a member of this room');
   }
+  await verifyHostJoinApproval({
+    room,
+    request,
+    approval,
+    nowMs: params.nowMs,
+    consumedRequestIds: params.consumedRequestIds,
+  });
   const epochKey = room.keys[room.currentEpoch];
   if (!epochKey) {
     throw new Error('Room has no key for the current epoch');
   }
+  params.consumedRequestIds?.add(`${approval.roomId}:${approval.requestId}`);
   const ownerMember = room.members[room.ownerId];
   if (
     !ownerMember ||
@@ -420,6 +633,7 @@ export async function verifyAndUnwrapJoinAccept(params: {
   identity: LocalIdentity;
   packet: JoinAcceptPacket;
   localJoinCode: string;
+  expectedHostFingerprint: string;
   expectedRequestId?: string;
   nowMs?: number;
 }): Promise<RoomData> {
@@ -448,6 +662,14 @@ export async function verifyAndUnwrapJoinAccept(params: {
   const derivedHost = await deriveAuthorId(packet.senderPublicKeyJwk);
   if (derivedHost !== packet.senderId) {
     throw new Error('Host author id does not match its public key');
+  }
+  const normalizedExpectedFp = parsePublicKeyFingerprint(params.expectedHostFingerprint);
+  if (!normalizedExpectedFp) {
+    throw new Error('Expected host public-key fingerprint is required (64 hex chars)');
+  }
+  const actualHostFp = await computePublicKeyFingerprint(packet.senderPublicKeyJwk);
+  if (normalizedExpectedFp !== actualHostFp) {
+    throw new Error('Host public-key fingerprint does not match the trusted fingerprint');
   }
   const owner = packet.roomMeta.members[packet.senderId];
   if (
@@ -595,11 +817,13 @@ export async function buildKeyRotationPacket(params: {
   room: RoomData;
   senderIdentity: LocalIdentity;
   removedMemberId: AuthorId;
+  rotationKind?: 'member_removal' | 'emergency_rekey';
   newEpoch: Epoch;
   newKeyBase64: string;
   newJoinCode: string;
 }): Promise<KeyRotatePacket> {
   const { room, senderIdentity, removedMemberId, newEpoch } = params;
+  const rotationKind = params.rotationKind ?? 'member_removal';
   if (room.ownerId !== senderIdentity.authorId) {
     throw new Error('Only the room owner can rotate keys');
   }
@@ -624,10 +848,19 @@ export async function buildKeyRotationPacket(params: {
   if (newEpoch !== room.currentEpoch + 1) {
     throw new Error('New epoch must advance sequentially (currentEpoch + 1)');
   }
-  const target = room.members[removedMemberId];
-  if (!target) throw new Error('Removed member is not in the room');
-  if (target.status !== 'active') throw new Error('Member is already removed');
-  if (removedMemberId === room.ownerId) throw new Error('The room owner cannot be removed');
+  if (removedMemberId === room.ownerId) {
+    throw new Error('The room owner cannot be removed');
+  }
+  if (rotationKind === 'member_removal') {
+    const target = room.members[removedMemberId];
+    if (!target) throw new Error('Removed member is not in the room');
+    if (target.status !== 'active') throw new Error('Member is already removed');
+  } else if (removedMemberId !== EMERGENCY_REKEY_SENTINEL_ID) {
+    const target = room.members[removedMemberId];
+    if (!target || target.status !== 'active') {
+      throw new Error('Excluded member for emergency re-key is not active in the room');
+    }
+  }
   assertRoomKeyBase64(params.newKeyBase64);
   const parsedCode = parseJoinCode(params.newJoinCode);
   if (!parsedCode.ok) throw new Error(parsedCode.error);
@@ -671,6 +904,7 @@ export async function buildKeyRotationPacket(params: {
       roomId: room.roomId,
       senderId: senderIdentity.authorId,
       removedMemberId,
+      rotationKind,
       newEpoch,
       wrappedKeys,
     }),
@@ -681,6 +915,7 @@ export async function buildKeyRotationPacket(params: {
     senderId: senderIdentity.authorId,
     roomId: room.roomId,
     removedMemberId,
+    ...(rotationKind === 'emergency_rekey' ? { rotationKind: 'emergency_rekey' } : {}),
     newEpoch,
     wrappedKeys,
     signatureHex,
@@ -694,6 +929,7 @@ export interface VerifiedKeyRotation {
   keyBase64: string;
   joinCode: string;
   removedMemberId: AuthorId;
+  rotationKind?: 'member_removal' | 'emergency_rekey';
 }
 
 /**
@@ -734,12 +970,14 @@ export async function verifyKeyRotation(params: {
   if (derivedOwner !== packet.senderId) {
     throw new Error('Owner author id does not match its public key');
   }
+  const rotationKind = packet.rotationKind ?? 'member_removal';
   const signatureValid = await verifyPayload(
     owner.publicKeyJwk,
     canonicalKeyRotatePayload({
       roomId: packet.roomId,
       senderId: packet.senderId,
       removedMemberId: packet.removedMemberId,
+      ...(rotationKind === 'emergency_rekey' ? { rotationKind: 'emergency_rekey' } : {}),
       newEpoch: packet.newEpoch,
       wrappedKeys: packet.wrappedKeys,
     }),
@@ -748,12 +986,19 @@ export async function verifyKeyRotation(params: {
   if (!signatureValid) {
     throw new Error('Key rotation signature is invalid');
   }
-  const target = room.members[packet.removedMemberId];
-  if (!target || target.status !== 'active') {
-    throw new Error('Removed member is not active in this room');
-  }
   if (packet.removedMemberId === room.ownerId) {
     throw new Error('The room owner cannot be removed');
+  }
+  if (rotationKind === 'member_removal') {
+    const target = room.members[packet.removedMemberId];
+    if (!target || target.status !== 'active') {
+      throw new Error('Removed member is not active in this room');
+    }
+  } else if (packet.removedMemberId !== EMERGENCY_REKEY_SENTINEL_ID) {
+    const target = room.members[packet.removedMemberId];
+    if (!target || target.status !== 'active') {
+      throw new Error('Excluded member for emergency re-key is not active in this room');
+    }
   }
   if (Object.prototype.hasOwnProperty.call(packet.wrappedKeys, packet.removedMemberId)) {
     throw new Error('Key rotation must not include a wrapped key for the removed member');
@@ -817,6 +1062,7 @@ export async function verifyKeyRotation(params: {
     keyBase64: record.roomKeyBase64,
     joinCode: parsedCode.grouped,
     removedMemberId: packet.removedMemberId,
+    rotationKind,
   };
 }
 
@@ -971,7 +1217,10 @@ export function applyKeyRotation(
   if (!Number.isSafeInteger(rotation.newEpoch) || rotation.newEpoch !== room.currentEpoch + 1) {
     return room;
   }
-  const target = room.members[rotation.removedMemberId];
+  const target =
+    rotation.removedMemberId === EMERGENCY_REKEY_SENTINEL_ID
+      ? undefined
+      : room.members[rotation.removedMemberId];
   const nextPending = options?.pendingAckIds?.filter(
     (id) => id !== rotation.removedMemberId && room.members[id]?.status === 'active',
   );

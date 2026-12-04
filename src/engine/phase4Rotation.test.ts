@@ -13,6 +13,7 @@ import {
   buildKeyRotateAckPacket,
   buildKeyRotationPacket,
   buildMemberJoinedPacket,
+  createHostJoinApproval,
   createJoinRequest,
   createSyncRequest,
   getCatchUpPacketsForPeer,
@@ -24,8 +25,13 @@ import {
   verifyMemberJoined,
   verifySelfRemovalNotice,
 } from './keyExchangePackets';
-import { buildDataPacket, validateLanWirePacket, wireMessageToMessage } from './lanChannel';
-import { executeMemberRemoval } from './memberRemoval';
+import {
+  EMERGENCY_REKEY_SENTINEL_ID,
+  buildDataPacket,
+  validateLanWirePacket,
+  wireMessageToMessage,
+} from './lanChannel';
+import { executeEmergencyRekey, executeMemberRemoval } from './memberRemoval';
 import { signMessage, verifyMessage } from './messageAuth';
 import { INITIAL_DIAGNOSTICS } from './seed';
 import {
@@ -349,11 +355,19 @@ describe('Phase 4 - Secure Member Removal and Room-Key Rotation', () => {
       nowMs: NOW,
     });
     expect(rejoinMatch.status).toBe('removed');
+    const approval = await createHostJoinApproval({
+      room: reopenInviteRoom,
+      hostIdentity: host,
+      request: rejoinReq,
+      nowMs: NOW,
+    });
     await expect(
       buildJoinAcceptPacket({
         room: reopenInviteRoom,
         senderIdentity: host,
         request: rejoinReq,
+        approval,
+        nowMs: NOW,
       }),
     ).rejects.toThrow(/Removed members cannot rejoin/);
 
@@ -1159,5 +1173,162 @@ describe('Phase 4 Fixes - Issue 3: Self-Removal Notice Verification', () => {
         identity: mallory,
       }),
     ).rejects.toThrow(/must not include a wrapped key/);
+  });
+});
+
+describe('Phase 8.3 & 8.4 emergency room re-keying, catch-up, and wire secrecy', () => {
+  let host: LocalIdentity;
+  let bob: LocalIdentity;
+  let carol: LocalIdentity;
+  let mallory: LocalIdentity;
+
+  beforeAll(async () => {
+    host = await generateIdentityKeypair('Host');
+    bob = await generateIdentityKeypair('Bob');
+    carol = await generateIdentityKeypair('Carol');
+    mallory = await generateIdentityKeypair('Mallory');
+  });
+
+  it('executes atomic emergency re-key, rotates key/join code/epoch, excludes removed members, blocks old-epoch sends, and recovers missed rotations', async () => {
+    const epoch1Key = generateRoomKeyBase64();
+    const epoch1Code = generateJoinCode();
+    let hostRoom = makeRoom(host, [host, bob, carol, mallory], epoch1Code, epoch1Key);
+    let bobRoom = structuredClone(hostRoom);
+    let carolRoom = structuredClone(hostRoom);
+    const inFlight = new Set<string>();
+
+    // Non-owner cannot emergency re-key.
+    const bobAttempt = await executeEmergencyRekey({
+      roomId: hostRoom.roomId,
+      inFlightRooms: inFlight,
+      getIdentity: () => bob,
+      getRoom: () => hostRoom,
+      commitRoom: () => true,
+    });
+    expect(bobAttempt.ok).toBe(false);
+    expect(bobAttempt.error).toMatch(/owner/);
+
+    // Lock contention blocks concurrent rotation safely.
+    inFlight.add(hostRoom.roomId);
+    const concurrent = await executeEmergencyRekey({
+      roomId: hostRoom.roomId,
+      inFlightRooms: inFlight,
+      getIdentity: () => host,
+      getRoom: () => hostRoom,
+      commitRoom: () => true,
+    });
+    expect(concurrent.ok).toBe(false);
+    expect(concurrent.error).toMatch(/progress/);
+    inFlight.delete(hostRoom.roomId);
+
+    // First remove Mallory (Epoch 1 -> 2), then trigger emergency re-key (Epoch 2 -> 3).
+    const commitHost = (_roomId: string, fn: (latest: RoomData) => RoomData | null) => {
+      const next = fn(hostRoom);
+      if (!next) return false;
+      hostRoom = next;
+      return true;
+    };
+
+    const removeRes = await executeMemberRemoval({
+      roomId: hostRoom.roomId,
+      targetId: mallory.authorId,
+      inFlightRooms: inFlight,
+      getIdentity: () => host,
+      getRoom: () => hostRoom,
+      commitRoom: commitHost,
+      nowFn: () => NOW + 1000,
+    });
+    expect(removeRes.ok).toBe(true);
+    expect(removeRes.rotationPacket?.newEpoch).toBe(2);
+
+    const rekeyRes = await executeEmergencyRekey({
+      roomId: hostRoom.roomId,
+      inFlightRooms: inFlight,
+      getIdentity: () => host,
+      getRoom: () => hostRoom,
+      commitRoom: commitHost,
+      nowFn: () => NOW + 2000,
+    });
+    expect(rekeyRes.ok).toBe(true);
+    const rekeyPkt = rekeyRes.rotationPacket!;
+    expect(rekeyPkt.newEpoch).toBe(3);
+    expect(rekeyPkt.rotationKind).toBe('emergency_rekey');
+    expect(rekeyPkt.removedMemberId).toBe(EMERGENCY_REKEY_SENTINEL_ID);
+    expect(validateLanWirePacket(rekeyPkt)).toBe(true);
+    expect(hostRoom.currentEpoch).toBe(3);
+    expect(hostRoom.joinCode).not.toBe(epoch1Code);
+    expect(hostRoom.keys[3].keyBase64).not.toBe(hostRoom.keys[2].keyBase64);
+
+    // Excluded removed member Mallory must NOT receive a wrapped key during emergency re-key.
+    expect(rekeyPkt.wrappedKeys[mallory.authorId]).toBeUndefined();
+    expect(rekeyPkt.wrappedKeys[bob.authorId]).toBeDefined();
+    expect(rekeyPkt.wrappedKeys[carol.authorId]).toBeDefined();
+
+    // Wire secrecy: serialized rotation packet never exposes plaintext room keys or join codes.
+    const serialized = JSON.stringify(rekeyPkt);
+    expect(serialized).not.toContain(hostRoom.keys[3].keyBase64);
+    expect(serialized).not.toContain(hostRoom.keys[2].keyBase64);
+    expect(serialized).not.toContain(hostRoom.joinCode.replace(/-/g, ''));
+
+    // Bob was online for Epoch 2 and 3; Carol missed Epoch 2 and catches up via sync_request -> Epoch 3.
+    bobRoom = applyKeyRotation(
+      bobRoom,
+      await verifyKeyRotation({ room: bobRoom, packet: removeRes.rotationPacket!, identity: bob }),
+      NOW + 1000,
+    );
+    bobRoom = applyKeyRotation(
+      bobRoom,
+      await verifyKeyRotation({ room: bobRoom, packet: rekeyPkt, identity: bob }),
+      NOW + 2000,
+    );
+    expect(bobRoom.currentEpoch).toBe(3);
+    expect(bobRoom.keys[3].keyBase64).toBe(hostRoom.keys[3].keyBase64);
+
+    // Carol missed Epoch 2 and receives sync catch-up from host in epoch order.
+    const syncReq = createSyncRequest({
+      senderId: carol.authorId,
+      targetId: host.authorId,
+      roomId: carolRoom.roomId,
+      currentEpoch: carolRoom.currentEpoch,
+    });
+    const catchUp = getCatchUpPacketsForPeer(
+      hostRoom,
+      carol.authorId,
+      syncReq.currentEpoch!,
+    ).filter((p) => p.type === 'key_rotate');
+    expect(catchUp.map((p) => p.newEpoch)).toEqual([2, 3]);
+    for (const stepPkt of catchUp) {
+      const verified = await verifyKeyRotation({ room: carolRoom, packet: stepPkt, identity: carol });
+      carolRoom = applyKeyRotation(carolRoom, verified, NOW + 2500);
+    }
+    expect(carolRoom.currentEpoch).toBe(3);
+    expect(carolRoom.keys[3].keyBase64).toBe(hostRoom.keys[3].keyBase64);
+
+    // Active member ack works for Epoch 3; old-epoch (Epoch 2) messages are rejected at Epoch 3.
+    const ack = await buildKeyRotateAckPacket({
+      roomId: hostRoom.roomId,
+      targetId: host.authorId,
+      epoch: 3,
+      senderIdentity: carol,
+    });
+    expect(await verifyKeyRotateAckPacket({ room: hostRoom, packet: ack })).toBe(true);
+
+    const oldEpochMsg = await makeSignedMessage(bobRoom, bob, 2, hostRoom.keys[2].keyBase64, 1, 'Stale epoch 2');
+    const oldIngest = ingestMessage(carolRoom, INITIAL_DIAGNOSTICS, oldEpochMsg, true, true);
+    expect(oldIngest.accepted).toBe(false);
+    expect(oldIngest.dropReason).toBe('stale_epoch');
+
+    const freshMsg = await makeSignedMessage(bobRoom, bob, 3, hostRoom.keys[3].keyBase64, 2, 'Fresh epoch 3');
+    const freshWire = buildDataPacket(bob.authorId, bobRoom.roomId, freshMsg);
+    expect(JSON.stringify(freshWire)).not.toContain('Fresh epoch 3');
+    const aad = `${freshWire.message.roomId}:${freshWire.message.epoch}:${freshWire.message.authorId}:${freshWire.message.sequence}`;
+    const plaintext = await decryptRoomPayload(
+      carolRoom.keys[freshWire.message.epoch].keyBase64,
+      aad,
+      freshWire.message.ciphertextHex,
+    );
+    const recovered = wireMessageToMessage(freshWire.message, plaintext);
+    const freshIngest = ingestMessage(carolRoom, INITIAL_DIAGNOSTICS, recovered, true, true);
+    expect(freshIngest.accepted).toBe(true);
   });
 });

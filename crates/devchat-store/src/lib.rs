@@ -110,6 +110,8 @@ impl LocalStore {
         self.conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS workspace_state (
@@ -246,13 +248,15 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Saves the full workspace JSON encrypted via Windows DPAPI on Windows hosts.
+    /// Saves the full workspace JSON encrypted via Windows DPAPI on Windows hosts
+    /// inside an ACID SQLite transaction so interrupted writes roll back safely.
     pub fn save_workspace_json(&self, workspace_json: &str, now_ms: i64) -> Result<(), StoreError> {
         if workspace_json.is_empty() || workspace_json.len() > MAX_WORKSPACE_JSON_BYTES {
             return Err(StoreError::InvalidInput("workspace JSON length out of bounds"));
         }
         let protected = protect_secret(workspace_json.as_bytes())?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             r#"
             INSERT INTO workspace_state (id, protected_blob, updated_at_ms)
             VALUES (1, ?1, ?2)
@@ -262,6 +266,7 @@ impl LocalStore {
             "#,
             params![protected, now_ms],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -648,5 +653,92 @@ mod tests {
         store.delete_room_messages("room-a").unwrap();
         assert!(store.search_room_fts("room-a", "Café", 10).unwrap().is_empty());
         assert_eq!(store.search_room_fts("room-b", "Café", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_write_rollback_preserves_previous_workspace_across_reopen() {
+        let db_path = unique_temp_db_path("phase9_crash_rollback");
+        let original = r#"{"version":2,"rooms":{"r1":{"currentEpoch":2,"localNextSeq":4}}}"#;
+
+        {
+            let store = LocalStore::open(&db_path).unwrap();
+            store.save_workspace_json(original, 1_000).unwrap();
+
+            // Simulate an interrupted write transaction that drops before commit.
+            {
+                let tx = store.conn.unchecked_transaction().unwrap();
+                let partial_blob = protect_secret(br#"{"corrupt":true}"#).unwrap();
+                tx.execute(
+                    "UPDATE workspace_state SET protected_blob = ?1, updated_at_ms = 2000 WHERE id = 1",
+                    params![partial_blob],
+                )
+                .unwrap();
+                drop(tx);
+            }
+        }
+
+        // Reopen from disk after simulated crash and verify original committed state survived.
+        {
+            let reopened = LocalStore::open(&db_path).unwrap();
+            assert_eq!(reopened.load_workspace_json().unwrap().as_deref(), Some(original));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn indexes_and_searches_large_message_history_within_bounds() {
+        let db_path = unique_temp_db_path("phase13_perf_fts");
+        let store = LocalStore::open(&db_path).unwrap();
+
+        let index_start = std::time::Instant::now();
+        for seq in 1..=1000u32 {
+            let msg_id = format!("author-a:{seq}");
+            let body = if seq == 950 {
+                "Release audit sentinel message for latency benchmark".to_string()
+            } else {
+                format!("Routine encrypted LAN status update packet sequence #{seq}")
+            };
+            store
+                .index_message(&msg_id, "room-perf", "Alice", &body)
+                .unwrap();
+        }
+        store
+            .index_message(
+                "author-b:1",
+                "room-isolated",
+                "Bob",
+                "Release audit sentinel should remain isolated",
+            )
+            .unwrap();
+        let index_elapsed = index_start.elapsed();
+        assert!(
+            index_elapsed.as_secs() < 20,
+            "1000-message DPAPI+WAL FTS5 index exceeded latency budget: {index_elapsed:?}"
+        );
+
+        let search_start = std::time::Instant::now();
+        let hits = store
+            .search_room_fts("room-perf", "sentinel benchmark", 25)
+            .unwrap();
+        let search_elapsed = search_start.elapsed();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "author-a:950");
+        assert!(
+            search_elapsed.as_millis() < 250,
+            "FTS5 room query exceeded sub-second latency budget: {search_elapsed:?}"
+        );
+
+        let isolated = store
+            .search_room_fts("room-isolated", "benchmark", 25)
+            .unwrap();
+        assert!(isolated.is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }

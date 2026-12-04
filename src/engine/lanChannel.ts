@@ -1,5 +1,8 @@
 import {
+  FILE_CHUNK_RAW_BYTES,
+  FILE_CHUNK_WINDOW,
   MAX_FILE_BYTES,
+  MAX_FILE_CHUNKS,
   MAX_MEMBERS_PER_ROOM,
   MAX_TEXT_MESSAGE_BYTES,
   MAX_UDP_PACKET_BYTES,
@@ -9,6 +12,7 @@ import {
   type Member,
   type Message,
   type RoomId,
+  type Sequence,
   type WantRange,
 } from './types';
 import { isHexString, isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
@@ -31,6 +35,7 @@ export const MAX_SYNC_RANGE_SPAN = 64;
 export const MAX_SEQUENCE_NUMBER = 1_000_000_000;
 export const MAX_CIPHERTEXT_HEX_CHARS = (MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2;
 export const MAX_SIGNATURE_HEX_CHARS = 256;
+export const EMERGENCY_REKEY_SENTINEL_ID = '__emergency_rekey__';
 
 /**
  * Minimal room metadata that is safe to include in a `join_accept` packet.
@@ -93,8 +98,8 @@ function isValidMessageKind(kind: unknown): kind is Message['kind'] {
       );
     case 'system_code_reset':
       return Number.isSafeInteger(kind.epoch) && (kind.epoch as number) > 0;
-    case 'file_offer':
-      return (
+    case 'file_offer': {
+      const baseValid =
         isBoundedNonEmptyString(kind.hash, 128) &&
         isBoundedNonEmptyString(kind.name, 260) &&
         isBoundedNonEmptyString(kind.rawName, 260) &&
@@ -103,7 +108,48 @@ function isValidMessageKind(kind: unknown): kind is Message['kind'] {
         kind.size >= 0 &&
         kind.size <= MAX_FILE_BYTES &&
         (kind.state === 'offered' || kind.state === 'fetching' || kind.state === 'stored') &&
-        (kind.blobUrl === undefined || isBoundedNonEmptyString(kind.blobUrl, MAX_URL_LENGTH))
+        (kind.blobUrl === undefined || isBoundedNonEmptyString(kind.blobUrl, MAX_URL_LENGTH));
+      if (!baseValid) return false;
+      if (kind.fileId !== undefined && !isBoundedNonEmptyString(kind.fileId, 64)) return false;
+      if (kind.mimeType !== undefined && !isBoundedNonEmptyString(kind.mimeType, 128)) return false;
+      if (kind.isPatch !== undefined && typeof kind.isPatch !== 'boolean') return false;
+      if (kind.chunkSize !== undefined) {
+        if (
+          typeof kind.chunkSize !== 'number' ||
+          !Number.isSafeInteger(kind.chunkSize) ||
+          kind.chunkSize <= 0 ||
+          kind.chunkSize > FILE_CHUNK_RAW_BYTES
+        ) {
+          return false;
+        }
+      }
+      if (kind.totalChunks !== undefined) {
+        if (
+          typeof kind.totalChunks !== 'number' ||
+          !Number.isSafeInteger(kind.totalChunks) ||
+          kind.totalChunks <= 0 ||
+          kind.totalChunks > MAX_FILE_CHUNKS
+        ) {
+          return false;
+        }
+        const effectiveChunkSize =
+          typeof kind.chunkSize === 'number' ? kind.chunkSize : FILE_CHUNK_RAW_BYTES;
+        const expectedChunks = Math.max(1, Math.ceil((kind.size as number) / effectiveChunkSize));
+        if (kind.totalChunks !== expectedChunks) return false;
+      }
+      return true;
+    }
+    case 'lab_announcement':
+      return (
+        isBoundedNonEmptyString(kind.title, MAX_NAME_LENGTH) &&
+        isBoundedNonEmptyString(kind.assignmentId, 64)
+      );
+    case 'lab_submission':
+      return (
+        isBoundedNonEmptyString(kind.assignmentId, 64) &&
+        (kind.status === 'submitted' || kind.status === 'reviewed') &&
+        (kind.attachmentFileId === undefined ||
+          isBoundedNonEmptyString(kind.attachmentFileId, 64))
       );
     default:
       return false;
@@ -214,6 +260,7 @@ export type LanWirePacket =
       senderId: AuthorId;
       roomId: RoomId;
       removedMemberId: AuthorId;
+      rotationKind?: 'member_removal' | 'emergency_rekey';
       newEpoch: Epoch;
       /**
        * Per-recipient wrapped `{ roomKeyBase64, joinCode }` payloads.
@@ -247,6 +294,108 @@ export type LanWirePacket =
       targetId: AuthorId;
       roomId: RoomId;
       currentEpoch?: Epoch;
+    }
+  | {
+      type: 'message_ack';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      messageId: string;
+      epoch: Epoch;
+      sequence: Sequence;
+      /** Signature over the canonical message acknowledgement by the recipient member. */
+      signatureHex: string;
+    }
+  | {
+      type: 'file_accept';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      fileId: string;
+      epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'file_chunk_req';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      fileId: string;
+      epoch: Epoch;
+      chunkIndices: number[];
+      signatureHex: string;
+    }
+  | {
+      type: 'file_chunk';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      fileId: string;
+      epoch: Epoch;
+      chunkIndex: number;
+      totalChunks: number;
+      ivBase64: string;
+      ciphertextBase64: string;
+      signatureHex: string;
+    }
+  | {
+      type: 'file_cancel';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      fileId: string;
+      epoch: Epoch;
+      reason?: string;
+      signatureHex: string;
+    }
+  | {
+      type: 'localhost_share_request';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      shareId: string;
+      port: number;
+      durationMinutes: number;
+      scope: 'room_members_only' | 'selected_peer';
+      label: string;
+      epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'localhost_share_response';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      shareId: string;
+      approved: boolean;
+      port: number;
+      durationMinutes: number;
+      scope: 'room_members_only' | 'selected_peer';
+      epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'localhost_share_revoke';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      shareId: string;
+      epoch: Epoch;
+      reason?: string;
+      signatureHex: string;
+    }
+  | {
+      type: 'lab_control';
+      senderId: AuthorId;
+      roomId: RoomId;
+      action: 'toggle_lab' | 'set_role' | 'review_submission';
+      enabled?: boolean;
+      targetMemberId?: AuthorId;
+      targetRole?: 'teacher' | 'member';
+      submissionMsgId?: string;
+      status?: 'submitted' | 'reviewed';
+      epoch: Epoch;
+      signatureHex: string;
     };
 
 const CHANNEL_NAME = 'devchat-lan-v1';
@@ -534,6 +683,10 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
         !isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) ||
         !isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) ||
         !isBoundedNonEmptyString(pkt.removedMemberId, MAX_ID_LENGTH) ||
+        pkt.removedMemberId === pkt.senderId ||
+        (pkt.rotationKind !== undefined &&
+          pkt.rotationKind !== 'member_removal' &&
+          pkt.rotationKind !== 'emergency_rekey') ||
         !Number.isSafeInteger(pkt.newEpoch) ||
         pkt.newEpoch <= 0 ||
         !isPlainObject(pkt.wrappedKeys) ||
@@ -577,6 +730,154 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
         (pkt.currentEpoch === undefined ||
           (Number.isSafeInteger(pkt.currentEpoch) && pkt.currentEpoch > 0))
       );
+    case 'message_ack':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.messageId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        Number.isSafeInteger(pkt.sequence) &&
+        pkt.sequence > 0 &&
+        pkt.sequence <= MAX_SEQUENCE_NUMBER &&
+        pkt.messageId === `${pkt.targetId}:${pkt.sequence}` &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'file_accept':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.fileId, 64) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'file_chunk_req':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.fileId, 64) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        Array.isArray(pkt.chunkIndices) &&
+        pkt.chunkIndices.length > 0 &&
+        pkt.chunkIndices.length <= FILE_CHUNK_WINDOW &&
+        pkt.chunkIndices.every(
+          (idx) => Number.isSafeInteger(idx) && idx >= 0 && idx < MAX_FILE_CHUNKS,
+        ) &&
+        new Set(pkt.chunkIndices).size === pkt.chunkIndices.length &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'file_chunk':
+      return (
+        !('data' in pkt) &&
+        !('body' in pkt) &&
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.fileId, 64) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        Number.isSafeInteger(pkt.totalChunks) &&
+        pkt.totalChunks > 0 &&
+        pkt.totalChunks <= MAX_FILE_CHUNKS &&
+        Number.isSafeInteger(pkt.chunkIndex) &&
+        pkt.chunkIndex >= 0 &&
+        pkt.chunkIndex < pkt.totalChunks &&
+        isBoundedNonEmptyString(pkt.ivBase64, 32) &&
+        isBoundedNonEmptyString(pkt.ciphertextBase64, 52_000) &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'file_cancel':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.fileId, 64) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        (pkt.reason === undefined || isBoundedNonEmptyString(pkt.reason, MAX_REASON_LENGTH)) &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'localhost_share_request':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.shareId, 64) &&
+        Number.isSafeInteger(pkt.port) &&
+        pkt.port >= 1024 &&
+        pkt.port <= 65535 &&
+        Number.isSafeInteger(pkt.durationMinutes) &&
+        pkt.durationMinutes >= 1 &&
+        pkt.durationMinutes <= 120 &&
+        (pkt.scope === 'room_members_only' || pkt.scope === 'selected_peer') &&
+        isBoundedNonEmptyString(pkt.label, MAX_NAME_LENGTH) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'localhost_share_response':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.shareId, 64) &&
+        typeof pkt.approved === 'boolean' &&
+        Number.isSafeInteger(pkt.port) &&
+        pkt.port >= 1024 &&
+        pkt.port <= 65535 &&
+        Number.isSafeInteger(pkt.durationMinutes) &&
+        pkt.durationMinutes >= 1 &&
+        pkt.durationMinutes <= 120 &&
+        (pkt.scope === 'room_members_only' || pkt.scope === 'selected_peer') &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'localhost_share_revoke':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.shareId, 64) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        (pkt.reason === undefined || isBoundedNonEmptyString(pkt.reason, MAX_REASON_LENGTH)) &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'lab_control':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        (pkt.action === 'toggle_lab' ||
+          pkt.action === 'set_role' ||
+          pkt.action === 'review_submission') &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        (pkt.enabled === undefined || typeof pkt.enabled === 'boolean') &&
+        (pkt.targetMemberId === undefined ||
+          isBoundedNonEmptyString(pkt.targetMemberId, MAX_ID_LENGTH)) &&
+        (pkt.targetRole === undefined ||
+          pkt.targetRole === 'teacher' ||
+          pkt.targetRole === 'member') &&
+        (pkt.submissionMsgId === undefined ||
+          isBoundedNonEmptyString(pkt.submissionMsgId, MAX_ID_LENGTH)) &&
+        (pkt.status === undefined ||
+          pkt.status === 'submitted' ||
+          pkt.status === 'reviewed') &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
     default:
       return false;
   }
@@ -588,7 +889,7 @@ function isValidMember(value: unknown): value is Member {
   return (
     isBoundedNonEmptyString(member.id, MAX_ID_LENGTH) &&
     isBoundedNonEmptyString(member.displayName, MAX_NAME_LENGTH) &&
-    (member.role === 'owner' || member.role === 'member') &&
+    (member.role === 'owner' || member.role === 'teacher' || member.role === 'member') &&
     (member.status === 'active' || member.status === 'removed') &&
     Number.isSafeInteger(member.joinedEpoch) &&
     (member.joinedEpoch as number) > 0 &&
@@ -596,7 +897,8 @@ function isValidMember(value: unknown): value is Member {
       (Number.isSafeInteger(member.removedEpoch) && (member.removedEpoch as number) > 0)) &&
     (member.presence === 'connected' ||
       member.presence === 'nearby' ||
-      member.presence === 'offline') &&
+      member.presence === 'offline' ||
+      member.presence === 'reconnecting') &&
     (member.lanIp === undefined ||
       (typeof member.lanIp === 'string' && member.lanIp.length <= 128)) &&
     (member.publicKeyJwk === undefined || isValidEcP256PublicJwk(member.publicKeyJwk))

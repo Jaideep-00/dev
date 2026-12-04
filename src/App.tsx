@@ -22,7 +22,8 @@ import { CommandPalette } from './components/CommandPalette';
 import { CreateRoomModal } from './components/CreateRoomModal';
 import { DiagnosticsScreen } from './components/DiagnosticsScreen';
 import { FirstRunScreen } from './components/FirstRunScreen';
-import { JoinRoomModal } from './components/JoinRoomModal';
+import { InviteQrCode } from './components/InviteQrCode';
+import { JoinRoomModal, type PendingHostVerification } from './components/JoinRoomModal';
 import { MessageLine } from './components/MessageLine';
 import { RoomSettingsScreen } from './components/RoomSettingsScreen';
 import { RoomSigil } from './components/RoomSigil';
@@ -31,35 +32,46 @@ import { ShortcutsDialog } from './components/ShortcutsDialog';
 import { StatusDot } from './components/StatusDot';
 import { createClock, tickLocal } from './engine/clock';
 import {
+  computePublicKeyFingerprint,
   decryptRoomPayload,
   deriveAuthorId,
   encryptRoomPayload,
+  formatPublicKeyFingerprint,
   generateIdentityKeypair,
   generateRoomKeyBase64,
+  parsePublicKeyFingerprint,
   randomRoomId,
   sha256Hex,
 } from './engine/crypto';
 import { generateJoinCode } from './engine/joinCode';
+import { isValidEcP256PublicJwk, sameEcPublicKey } from './engine/keyExchange';
 import { signMessage, verifyMessage } from './engine/messageAuth';
 import {
+  applyMessageAckToRoom,
   applySendOutcomeToRoom,
+  buildMessageAckPacket,
+  getMessagesDueForRetry,
   markMessageDeliveryPending,
   prepareDataPacketForSend,
+  verifyMessageAckPacket,
 } from './engine/delivery';
 import {
   BrowserLanMesh,
+  MAX_HELLO_ROOMS,
   buildDataPacket,
   isValidGitHubRepoUrl,
   type LanWirePacket,
   wireMessageToMessage,
 } from './engine/lanChannel';
 import {
+  HOST_APPROVAL_TTL_MS,
   applyKeyRotation,
   applySelfRemovalNotice,
   buildJoinAcceptPacket,
   buildJoinRejectPacket,
   buildKeyRotateAckPacket,
   buildMemberJoinedPacket,
+  createHostJoinApproval,
   createJoinRequest,
   createSyncRequest,
   getCatchUpPacketsForPeer,
@@ -72,11 +84,35 @@ import {
   verifyKeyRotation,
   verifyMemberJoined,
   verifySelfRemovalNotice,
+  type JoinAcceptPacket,
   type JoinRequestPacket,
 } from './engine/keyExchangePackets';
-import { executeMemberRemoval } from './engine/memberRemoval';
+import {
+  executeEmergencyRekey,
+  executeMemberRemoval,
+  type MemberRemovalResult,
+} from './engine/memberRemoval';
 import { NetworkPacketGuard } from './engine/packetSecurity';
-import { nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
+import {
+  FileTransferManager,
+  buildFileAcceptPacket,
+  buildFileCancelPacket,
+  buildFileChunkReqPacket,
+  encryptAndSignFileChunk,
+  saveVerifiedFileWithPicker,
+  validateIncomingFileOfferMetadata,
+  validateOutgoingFileCandidate,
+  verifyAndDecryptFileChunk,
+  verifyFileControlPacket,
+  type TransferProgressView,
+  type ValidatedOutgoingFile,
+} from './engine/fileTransfer';
+import { formatBytes, nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  buildDesktopNotificationPayload,
+} from './engine/notifications';
+import { createRoomInviteUri } from './engine/qrInvite';
 import {
   createInitialWorkspace,
   DISCOVERABLE_LAN_ROOMS,
@@ -89,17 +125,41 @@ import {
   isTauriRuntime,
   loadNativeWorkspaceResult,
   saveNativeWorkspaceResult,
+  subscribeCliFileOffers,
+  takeCliStagedFile,
+  validateNativeLocalhostShare,
 } from './engine/tauriBridge';
+import {
+  DEFAULT_SECRET_SCAN_PREFS,
+  buildLabControlPacket,
+  buildLocalhostShareRequest,
+  buildLocalhostShareResponse,
+  buildLocalhostShareRevoke,
+  canManageLabAnnouncements,
+  inspectGitDiffOrPatch,
+  scanForSensitiveSecrets,
+  validateLocalhostShareInputs,
+  verifyAndApplyLabControlPacket,
+  verifyLocalhostSharePacket,
+  type GitPatchSummary,
+  type LocalhostShareSession,
+  type SecretScanResult,
+} from './engine/standoutFeatures';
 import {
   loadProtectedWorkspace,
   saveProtectedWorkspace,
   type WorkspaceLoadReason,
 } from './engine/localStorageCrypto';
 import {
+  HEARTBEAT_INTERVAL_MS,
+  PEER_OFFLINE_TIMEOUT_MS,
+  PEER_RECONNECTING_TIMEOUT_MS,
+  PeerSyncCoordinator,
   buildHaveSummary,
   computeWants,
   createEmptyLogState,
   filterMessagesForSync,
+  filterRoomMessagesByQuery,
   getActiveMemberCount,
   getAuthorsWithGaps,
   getConnectedPeerCount,
@@ -107,10 +167,12 @@ import {
   highestSeen,
   ingestMessage,
   logContains,
+  reconcileWorkspaceOnRestart,
   recordDrop,
   recordSequence,
 } from './engine/sync';
 import {
+  FILE_CHUNK_WINDOW,
   MAX_FILE_BYTES,
   MAX_TEXT_MESSAGE_BYTES,
   type AuthorId,
@@ -120,8 +182,10 @@ import {
   type Member,
   type Message,
   type MessageKind,
+  type NotificationPreferences,
   type RoomData,
   type RoomId,
+  type SecretScanPreferences,
   type SimNetSettings,
   type SyncDotState,
 } from './engine/types';
@@ -143,9 +207,26 @@ interface PersistedWorkspace {
   rooms: Record<RoomId, RoomData>;
   activeRoomId: RoomId | null;
   diagnostics: DiagnosticsCounters;
+  notificationPrefs?: NotificationPreferences;
+  secretScanPrefs?: SecretScanPreferences;
 }
 
-const CODE_LANGUAGES = ['rust', 'typescript', 'sql', 'powershell', 'bash', 'json', 'plaintext'];
+const CODE_LANGUAGES = [
+  'rust',
+  'typescript',
+  'javascript',
+  'tsx',
+  'python',
+  'go',
+  'sql',
+  'bash',
+  'powershell',
+  'json',
+  'yaml',
+  'toml',
+  'diff',
+  'plaintext',
+];
 
 export default function App() {
   const [ready, setReady] = useState(false);
@@ -154,8 +235,15 @@ export default function App() {
     message: string;
     dataPreserved: boolean;
   } | null>(null);
+  const [persistenceError, setPersistenceError] = useState<string | null>(null);
   const [confirmResetChecked, setConfirmResetChecked] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(
+    DEFAULT_NOTIFICATION_PREFS,
+  );
+  const [secretScanPrefs, setSecretScanPrefs] = useState<SecretScanPreferences>(
+    DEFAULT_SECRET_SCAN_PREFS,
+  );
   const [screen, setScreen] = useState<ScreenKind>('room');
   const [identity, setIdentity] = useState<LocalIdentity | null>(null);
   const [rooms, setRooms] = useState<Record<RoomId, RoomData>>({});
@@ -273,16 +361,75 @@ export default function App() {
       (res: { ok: true; roomId: string } | { ok: false; kind: 'wrong-code'; message: string }) => void
     >
   >(new Map());
-  // Join code typed by the local user, keyed by request id (never transmitted).
-  const pendingJoinMetaRef = useRef<Map<string, { canonicalCode: string }>>(new Map());
+  // Join code & optional expected host fingerprint keyed by request id (never transmitted).
+  const pendingJoinMetaRef = useRef<
+    Map<
+      string,
+      {
+        canonicalCode: string;
+        expectedHostFingerprint: string | null;
+        cancelTimeout?: () => void;
+      }
+    >
+  >(new Map());
   // Recently handled join request ids, used to reject exact replays.
   const seenJoinRequestsRef = useRef<Map<string, number>>(new Map());
+  // Consumed host approval request ids (enforces one-time approval consumption).
+  const approvedJoinRequestIdsRef = useRef<Set<string>>(new Set());
+  // Host-side queue of incoming verified PAKE requests awaiting explicit user approval.
+  const [pendingJoinApprovals, setPendingJoinApprovals] = useState<
+    Array<{
+      requestId: string;
+      roomId: RoomId;
+      roomName: string;
+      request: JoinRequestPacket;
+      joinerFingerprint: string;
+      receivedAtMs: number;
+      expiresAtMs: number;
+    }>
+  >([]);
+  // Joiner-side pending host public-key fingerprint confirmation prior to admitting keys.
+  const [pendingHostVerification, setPendingHostVerification] = useState<
+    (PendingHostVerification & { packet: JoinAcceptPacket; canonicalCode: string }) | null
+  >(null);
+  const pendingHostVerificationRef = useRef(pendingHostVerification);
+  pendingHostVerificationRef.current = pendingHostVerification;
+  const [selfFingerprint, setSelfFingerprint] = useState<string>('');
+  const [activeRoomHostFingerprint, setActiveRoomHostFingerprint] = useState<string>('');
   // Bounded automatic retry counter for unacknowledged key rotations: `${roomId}:${epoch}` -> attempts.
   const rotationRetryCountRef = useRef<Map<string, number>>(new Map());
+  // Tracks peer liveness timeouts and sync cooldowns without causing persistence churn.
+  const syncCoordinatorRef = useRef<PeerSyncCoordinator>(new PeerSyncCoordinator());
+  // In-flight per-message retry lock preventing duplicate concurrent send/retry attempts.
+  const retryingMessagesRef = useRef<Set<string>>(new Set());
   // Per-room lock preventing concurrent member removals / key rotations.
   const removingRoomsRef = useRef<Set<RoomId>>(new Set());
   // Serializes async workspace encryption & persistence writes to prevent stale overwrites.
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Encrypted LAN file transfer session manager and UI snapshot state.
+  const fileTransferManagerRef = useRef<FileTransferManager>(new FileTransferManager());
+  const inFlightFileWindowsRef = useRef<
+    Map<string, { roomId: RoomId; senderId: AuthorId; requestedAtMs: number; remaining: Set<number> }>
+  >(new Map());
+  const [pendingOutgoingFile, setPendingOutgoingFile] = useState<
+    (ValidatedOutgoingFile & {
+      roomId: RoomId;
+      patchSummary?: GitPatchSummary;
+      secretScan?: SecretScanResult;
+    }) | null
+  >(null);
+  const [pendingSecretMessage, setPendingSecretMessage] = useState<{
+    roomId: RoomId;
+    kind: MessageKind;
+    body: string;
+    scan: SecretScanResult;
+  } | null>(null);
+  const [pendingLocalhostRequests, setPendingLocalhostRequests] = useState<LocalhostShareSession[]>([]);
+  const [activeLocalhostShares, setActiveLocalhostShares] = useState<LocalhostShareSession[]>([]);
+  const [composerLabKind, setComposerLabKind] = useState<'normal' | 'lab_announcement' | 'lab_submission'>('normal');
+  const [labAnnouncementTitle, setLabAnnouncementTitle] = useState('');
+  const [labAssignmentId, setLabAssignmentId] = useState('lab-1');
+  const [transferViews, setTransferViews] = useState<Record<string, TransferProgressView>>({});
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
@@ -290,8 +437,26 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Refs for fresh state inside BroadcastChannel callback
-  const stateRef = useRef({ identity, rooms, activeRoomId, screen, diagnostics, allPeersOffline });
-  stateRef.current = { identity, rooms, activeRoomId, screen, diagnostics, allPeersOffline };
+  const stateRef = useRef({
+    identity,
+    rooms,
+    activeRoomId,
+    screen,
+    diagnostics,
+    allPeersOffline,
+    notificationPrefs,
+    secretScanPrefs,
+  });
+  stateRef.current = {
+    identity,
+    rooms,
+    activeRoomId,
+    screen,
+    diagnostics,
+    allPeersOffline,
+    notificationPrefs,
+    secretScanPrefs,
+  };
 
   // Apply theme to document root
   useEffect(() => {
@@ -312,6 +477,44 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  // Derive local public-key fingerprint for host display and verification.
+  useEffect(() => {
+    if (!identity || !isValidEcP256PublicJwk(identity.publicKeyJwk)) {
+      setSelfFingerprint('');
+      return;
+    }
+    let cancelled = false;
+    void computePublicKeyFingerprint(identity.publicKeyJwk).then((fp) => {
+      if (!cancelled) setSelfFingerprint(fp);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [identity]);
+
+  // Derive the active room owner's public-key fingerprint for RoomSettingsScreen.
+  const currentActiveRoom = activeRoomId ? rooms[activeRoomId] : undefined;
+  const activeOwnerPubJwk = currentActiveRoom?.members[currentActiveRoom.ownerId]?.publicKeyJwk;
+  useEffect(() => {
+    if (!currentActiveRoom) {
+      setActiveRoomHostFingerprint('');
+      return;
+    }
+    if (!activeOwnerPubJwk || !isValidEcP256PublicJwk(activeOwnerPubJwk)) {
+      setActiveRoomHostFingerprint(
+        currentActiveRoom.ownerId === identity?.authorId ? selfFingerprint : '',
+      );
+      return;
+    }
+    let cancelled = false;
+    void computePublicKeyFingerprint(activeOwnerPubJwk).then((fp) => {
+      if (!cancelled) setActiveRoomHostFingerprint(fp);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentActiveRoom, activeOwnerPubJwk, identity?.authorId, selfFingerprint]);
+
   const runWorkspaceBoot = useCallback(async (isCancelled?: () => boolean) => {
     try {
       const result = await loadProtectedWorkspace({
@@ -326,13 +529,36 @@ export default function App() {
       if (result.status === 'ok') {
         const parsed = JSON.parse(result.workspaceJson) as PersistedWorkspace;
         if (parsed.identity && parsed.rooms) {
+          const reconciled = reconcileWorkspaceOnRestart(
+            parsed,
+            parsed.identity.authorId,
+            Date.now(),
+          );
           setStorageRecovery(null);
+          setPersistenceError(
+            reconciled.warnings.length > 0 ? reconciled.warnings.join(' ') : null,
+          );
           setConfirmResetChecked(false);
-          setTheme(parsed.theme ?? 'dark');
-          setIdentity(parsed.identity);
-          setRooms(parsed.rooms);
-          setActiveRoomId(parsed.activeRoomId ?? Object.keys(parsed.rooms)[0] ?? null);
-          setDiagnostics(parsed.diagnostics ?? INITIAL_DIAGNOSTICS);
+          setTheme(reconciled.workspace.theme ?? 'dark');
+          setNotificationPrefs(
+            reconciled.workspace.notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS,
+          );
+          setSecretScanPrefs(
+            reconciled.workspace.secretScanPrefs ?? DEFAULT_SECRET_SCAN_PREFS,
+          );
+          setIdentity(reconciled.workspace.identity);
+          setRooms(reconciled.workspace.rooms);
+          setActiveRoomId(
+            reconciled.workspace.activeRoomId ??
+              Object.keys(reconciled.workspace.rooms)[0] ??
+              null,
+          );
+          setDiagnostics(reconciled.workspace.diagnostics ?? INITIAL_DIAGNOSTICS);
+          if (reconciled.recoveredPendingCount > 0 || reconciled.preservedFailedCount > 0) {
+            setComposerNotice(
+              `Restored ${reconciled.recoveredPendingCount} pending (auto-retrying) and ${reconciled.preservedFailedCount} failed message(s) across restart.`,
+            );
+          }
           setReady(true);
           return;
         }
@@ -403,6 +629,8 @@ export default function App() {
         rooms,
         activeRoomId,
         diagnostics,
+        notificationPrefs,
+        secretScanPrefs,
       };
       const serialized = JSON.stringify(payload);
       persistQueueRef.current = persistQueueRef.current
@@ -414,19 +642,28 @@ export default function App() {
             loadNative: loadNativeWorkspaceResult,
             saveNative: saveNativeWorkspaceResult,
           });
-          if (!res.ok && res.error) {
-            setComposerNotice(res.error);
+          if (!res.ok) {
+            const msg = res.error || 'Failed to save workspace securely.';
+            setPersistenceError(msg);
+            setComposerNotice(msg);
+          } else {
+            setPersistenceError(null);
           }
         })
-        .catch(() => {
-          // keep queue alive across transient errors
+        .catch((err) => {
+          const detail =
+            err instanceof Error
+              ? `Local persistence failure: ${err.message}`
+              : 'Local persistence failure.';
+          setPersistenceError(detail);
+          setComposerNotice(detail);
         });
     } catch (err) {
-      setComposerNotice(
-        `Unable to prepare workspace for saving: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      const detail = `Unable to prepare workspace for saving: ${err instanceof Error ? err.message : String(err)}`;
+      setPersistenceError(detail);
+      setComposerNotice(detail);
     }
-  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics]);
+  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs]);
 
   const pulseSync = useCallback((roomId: RoomId) => {
     setSyncingRooms((prev) => ({ ...prev, [roomId]: true }));
@@ -445,6 +682,107 @@ export default function App() {
         stateRef.current;
       if (!me) return;
       if ('senderId' in pkt && pkt.senderId === me.authorId) return;
+
+      const notePeerActivity = (roomId: RoomId, peerId: AuthorId) => {
+        const currentRoom = stateRef.current.rooms[roomId];
+        if (!currentRoom) return;
+        const now = Date.now();
+        const res = syncCoordinatorRef.current.recordPeerActivity(currentRoom, peerId, now);
+        if (res.room !== currentRoom) {
+          setRooms((prev) => {
+            const latest = prev[roomId];
+            if (!latest) return prev;
+            const latestRes = syncCoordinatorRef.current.recordPeerActivity(latest, peerId, now);
+            return latestRes.room === latest
+              ? prev
+              : { ...prev, [roomId]: latestRes.room };
+          });
+        }
+        if (
+          res.reconnected &&
+          !stateRef.current.allPeersOffline &&
+          syncCoordinatorRef.current.shouldSendSync(`recon:${roomId}:${peerId}`, now)
+        ) {
+          mesh.send({
+            type: 'have',
+            senderId: me.authorId,
+            summary: buildHaveSummary(res.room),
+          });
+          mesh.send(
+            createSyncRequest({
+              senderId: me.authorId,
+              targetId: peerId,
+              roomId,
+              currentEpoch: res.room.currentEpoch,
+            }),
+          );
+          for (const unacked of Object.values(res.room.messages)
+            .filter(
+              (m) =>
+                m.authorId === me.authorId &&
+                m.epoch === res.room.currentEpoch &&
+                (m.deliveryStatus === 'pending' ||
+                  (m.deliveryStatus === 'sent' && !(m.ackedBy ?? []).includes(peerId))),
+            )
+            .sort((a, b) => a.sequence - b.sequence)
+            .slice(0, 16)) {
+            const prep = prepareDataPacketForSend(me.authorId, roomId, unacked);
+            if (prep.ok) {
+              void mesh.send(prep.packet);
+            }
+          }
+          for (const fileId of fileTransferManagerRef.current.listInboundResumableForSender(
+            roomId,
+            peerId,
+          )) {
+            void requestMissingFileChunks(roomId, peerId, fileId);
+          }
+          pulseSync(roomId);
+        }
+      };
+
+      if (pkt.type === 'hello') {
+        void (async () => {
+          let derivedId: string;
+          try {
+            derivedId = await deriveAuthorId(pkt.publicKeyJwk);
+          } catch {
+            return;
+          }
+          if (derivedId !== pkt.senderId) return;
+          for (const roomId of pkt.roomIds.slice(0, MAX_HELLO_ROOMS)) {
+            const targetRoom = stateRef.current.rooms[roomId];
+            const member = targetRoom?.members[pkt.senderId];
+            if (!member || member.status !== 'active') continue;
+            if (!sameEcPublicKey(member.publicKeyJwk, pkt.publicKeyJwk)) continue;
+            notePeerActivity(roomId, pkt.senderId);
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'message_ack' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyMessageAckPacket({ room, packet: pkt });
+          if (!valid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          notePeerActivity(pkt.roomId, pkt.senderId);
+          setRooms((prev) => {
+            const target = prev[pkt.roomId];
+            if (!target) return prev;
+            return {
+              ...prev,
+              [pkt.roomId]: applyMessageAckToRoom(target, pkt.senderId, pkt.messageId),
+            };
+          });
+          pulseSync(pkt.roomId);
+        })();
+        return;
+      }
 
       if (pkt.type === 'data') {
         const room = currentRooms[pkt.roomId];
@@ -476,15 +814,22 @@ export default function App() {
         }
         if (pkt.message.epoch > room.currentEpoch && !room.keys[pkt.message.epoch]) {
           // Active peer is at a newer epoch; request catch-up rotations from the sender and owner.
-          mesh.send(
-            createSyncRequest({
-              senderId: me.authorId,
-              targetId: pkt.senderId,
-              roomId: room.roomId,
-              currentEpoch: room.currentEpoch,
-            }),
-          );
-          if (room.ownerId !== pkt.senderId && room.ownerId !== me.authorId) {
+          const now = Date.now();
+          if (syncCoordinatorRef.current.shouldSendSync(`sr:${room.roomId}:${pkt.senderId}:${room.currentEpoch}`, now)) {
+            mesh.send(
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: pkt.senderId,
+                roomId: room.roomId,
+                currentEpoch: room.currentEpoch,
+              }),
+            );
+          }
+          if (
+            room.ownerId !== pkt.senderId &&
+            room.ownerId !== me.authorId &&
+            syncCoordinatorRef.current.shouldSendSync(`sr:${room.roomId}:${room.ownerId}:${room.currentEpoch}`, now)
+          ) {
             mesh.send(
               createSyncRequest({
                 senderId: me.authorId,
@@ -498,6 +843,35 @@ export default function App() {
         }
         const existingLog = room.logs[pkt.message.authorId];
         if (existingLog && logContains(existingLog, pkt.message.sequence)) {
+          const existingStored = room.messages[pkt.message.id];
+          if (
+            existingStored &&
+            existingStored.epoch === pkt.message.epoch &&
+            existingStored.signatureHex === pkt.message.signatureHex &&
+            pkt.message.authorId !== me.authorId &&
+            member.publicKeyJwk &&
+            !stateRef.current.allPeersOffline &&
+            syncCoordinatorRef.current.shouldSendSync(`ack:${pkt.roomId}:${pkt.message.id}`, Date.now(), 2000)
+          ) {
+            void (async () => {
+              const sigValid = await verifyMessage(
+                member.publicKeyJwk!,
+                pkt.message,
+                pkt.message.signatureHex,
+              );
+              if (!sigValid) return;
+              notePeerActivity(pkt.roomId, pkt.senderId);
+              const ack = await buildMessageAckPacket({
+                roomId: pkt.roomId,
+                targetId: pkt.message.authorId,
+                messageId: pkt.message.id,
+                epoch: pkt.message.epoch,
+                sequence: pkt.message.sequence,
+                senderIdentity: me,
+              });
+              void mesh.send(ack);
+            })();
+          }
           setDiagnostics((d) => recordDrop(d, 'duplicate'));
           return;
         }
@@ -522,6 +896,7 @@ export default function App() {
             return;
           }
 
+          notePeerActivity(pkt.roomId, pkt.senderId);
           const isViewing = currentScreen === 'room' && currentActive === pkt.roomId;
           const messageForIngest = wireMessageToMessage(pkt.message, decryptedBody);
           setRooms((prev) => {
@@ -542,15 +917,55 @@ export default function App() {
               return prev;
             }
             if (isTauriRuntime()) {
+              const indexBody =
+                messageForIngest.kind.type === 'file_offer'
+                  ? `${messageForIngest.body} ${messageForIngest.kind.name} ${messageForIngest.kind.rawName} ${messageForIngest.kind.mimeType ?? ''}`.trim()
+                  : messageForIngest.body;
               void indexNativeMessageFts(
                 messageForIngest.id,
                 messageForIngest.roomId,
                 messageForIngest.authorName,
-                messageForIngest.body,
+                indexBody,
               );
+            }
+            const notif = buildDesktopNotificationPayload({
+              msg: messageForIngest,
+              room: target,
+              localAuthorId: me.authorId,
+              prefs: stateRef.current.notificationPrefs,
+              isViewingRoom: isViewing,
+              documentHidden: typeof document !== 'undefined' ? document.hidden : true,
+            });
+            if (
+              notif &&
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted'
+            ) {
+              queueMicrotask(() => {
+                try {
+                  new Notification(notif.title, { body: notif.body, tag: notif.tag });
+                } catch {
+                  // Ignore OS notification denial or headless error.
+                }
+              });
             }
             return { ...prev, [pkt.roomId]: res.room };
           });
+          if (pkt.message.authorId !== me.authorId && !stateRef.current.allPeersOffline) {
+            try {
+              const ack = await buildMessageAckPacket({
+                roomId: pkt.roomId,
+                targetId: pkt.message.authorId,
+                messageId: pkt.message.id,
+                epoch: pkt.message.epoch,
+                sequence: pkt.message.sequence,
+                senderIdentity: me,
+              });
+              void mesh.send(ack);
+            } catch {
+              // Ack signing/sending failure does not block local ingestion.
+            }
+          }
           pulseSync(pkt.roomId);
         })();
         return;
@@ -561,30 +976,39 @@ export default function App() {
         if (!room) return;
         const sender = room.members[pkt.senderId];
         if (!sender || sender.status !== 'active') return;
+        notePeerActivity(room.roomId, pkt.senderId);
+        const now = Date.now();
         if (pkt.summary.currentEpoch !== undefined) {
           if (pkt.summary.currentEpoch > room.currentEpoch) {
-            mesh.send(
-              createSyncRequest({
-                senderId: me.authorId,
-                targetId: pkt.senderId,
-                roomId: room.roomId,
-                currentEpoch: room.currentEpoch,
-              }),
-            );
+            if (syncCoordinatorRef.current.shouldSendSync(`sr:${room.roomId}:${pkt.senderId}:${room.currentEpoch}`, now)) {
+              mesh.send(
+                createSyncRequest({
+                  senderId: me.authorId,
+                  targetId: pkt.senderId,
+                  roomId: room.roomId,
+                  currentEpoch: room.currentEpoch,
+                }),
+              );
+            }
             return;
           }
           if (pkt.summary.currentEpoch < room.currentEpoch) {
-            for (const catchUp of getCatchUpPacketsForPeer(
-              room,
-              pkt.senderId,
-              pkt.summary.currentEpoch,
-            )) {
-              mesh.send(catchUp);
+            if (syncCoordinatorRef.current.shouldSendSync(`cu:${room.roomId}:${pkt.senderId}:${pkt.summary.currentEpoch}`, now)) {
+              for (const catchUp of getCatchUpPacketsForPeer(
+                room,
+                pkt.senderId,
+                pkt.summary.currentEpoch,
+              )) {
+                mesh.send(catchUp);
+              }
             }
           }
         }
         const wants = computeWants(room.logs, pkt.summary, 32);
-        if (wants.length > 0) {
+        if (
+          wants.length > 0 &&
+          syncCoordinatorRef.current.shouldSendSync(`want:${room.roomId}:${pkt.senderId}`, now)
+        ) {
           mesh.send({
             type: 'want',
             senderId: me.authorId,
@@ -599,6 +1023,7 @@ export default function App() {
       if (pkt.type === 'want' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
+        notePeerActivity(room.roomId, pkt.senderId);
         const messages = filterMessagesForSync(room, pkt.senderId, pkt.wants, 64);
         void (async () => {
           for (const msg of messages) {
@@ -630,6 +1055,7 @@ export default function App() {
                     sendRes,
                     me.authorId,
                     stateRef.current.allPeersOffline,
+                    { allowAutoRetry: true },
                   ),
                 };
               });
@@ -700,47 +1126,39 @@ export default function App() {
           }
 
           try {
-            const accept = await buildJoinAcceptPacket({
-              room: match.room,
-              senderIdentity: host,
-              request: pkt,
-            });
-            mesh.send(accept);
-
-            const joiner = accept.roomMeta.members[pkt.senderId];
-            const announcement = await buildMemberJoinedPacket({
-              room: match.room,
-              senderIdentity: host,
-              member: joiner,
-            });
-            setRooms((prev) => {
-              const target = prev[match.room.roomId];
-              if (!target) return prev;
-              if (target.members[pkt.senderId]?.status === 'active') return prev;
-              if (target.members[pkt.senderId]?.status === 'removed') return prev;
-              return {
-                ...prev,
-                [match.room.roomId]: {
-                  ...target,
-                  members: { ...target.members, [joiner.id]: joiner },
-                  logs: {
-                    ...target.logs,
-                    [joiner.id]: target.logs[joiner.id] ?? createEmptyLogState(),
-                  },
-                  memberAnnouncements: {
-                    ...(target.memberAnnouncements ?? {}),
-                    [joiner.id]: announcement,
-                  },
+            if (!isValidEcP256PublicJwk(pkt.publicKeyJwk)) return;
+            const joinerFingerprint = await computePublicKeyFingerprint(pkt.publicKeyJwk);
+            const receivedAtMs = Date.now();
+            const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
+            setPendingJoinApprovals((prev) => {
+              const pruned = prev.filter((item) => item.expiresAtMs > receivedAtMs);
+              if (pruned.some((item) => item.requestId === pkt.requestId)) {
+                return pruned;
+              }
+              const withoutSamePeer = pruned.filter(
+                (item) =>
+                  !(
+                    item.roomId === match.room.roomId &&
+                    item.request.senderId === pkt.senderId
+                  ),
+              );
+              const next = [
+                ...withoutSamePeer,
+                {
+                  requestId: pkt.requestId,
+                  roomId: match.room.roomId,
+                  roomName: match.room.name,
+                  request: pkt,
+                  joinerFingerprint,
+                  receivedAtMs,
+                  expiresAtMs,
                 },
-              };
+              ];
+              return next.slice(-32);
             });
-
-            mesh.send(announcement);
-            mesh.send({
-              type: 'have',
-              senderId: host.authorId,
-              summary: buildHaveSummary(match.room),
-            });
+            setComposerNotice(
+              `Join request from ${pkt.displayName} for ${match.room.name} — verify fingerprint and approve or decline above.`,
+            );
           } catch {
             // Ignore malformed or unsupported join attempts.
           }
@@ -755,52 +1173,34 @@ export default function App() {
         if (!pending) return;
         void (async () => {
           try {
-            const joinedRoom = await verifyAndUnwrapJoinAccept({
-              identity: me,
-              packet: pkt,
-              localJoinCode: pending.canonicalCode,
-              expectedRequestId: pkt.requestId,
-            });
-            pendingJoinMetaRef.current.delete(pkt.requestId);
-            setRooms((prev) => {
-              const existing = prev[joinedRoom.roomId];
-              if (!existing) return { ...prev, [joinedRoom.roomId]: joinedRoom };
-              // Never downgrade an already-installed newer epoch.
-              if (joinedRoom.currentEpoch < existing.currentEpoch) return prev;
-              return {
-                ...prev,
-                [joinedRoom.roomId]: {
-                  ...existing,
-                  name: joinedRoom.name,
-                  ownerId: joinedRoom.ownerId,
-                  currentEpoch: joinedRoom.currentEpoch,
-                  joinCode: joinedRoom.joinCode,
-                  keys: { ...existing.keys, ...joinedRoom.keys },
-                  members: { ...existing.members, ...joinedRoom.members },
-                },
-              };
-            });
-            setActiveRoomId(joinedRoom.roomId);
-            setScreen('room');
-            pulseSync(joinedRoom.roomId);
-            const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
-            pendingJoinResolversRef.current.delete(pkt.requestId);
-            failedJoinAttemptsRef.current = 0;
-            resolver?.({ ok: true, roomId: joinedRoom.roomId });
+            if (!isValidEcP256PublicJwk(pkt.senderPublicKeyJwk)) return;
+            const receivedFingerprint = await computePublicKeyFingerprint(
+              pkt.senderPublicKeyJwk,
+            );
+            pending.cancelTimeout?.();
 
-            // Ask the host for its have summary once the room state is installed.
-            window.setTimeout(() => {
-              meshRef.current?.send(
-                createSyncRequest({
-                  senderId: me.authorId,
-                  targetId: pkt.senderId,
-                  roomId: joinedRoom.roomId,
-                  currentEpoch: joinedRoom.currentEpoch,
-                }),
-              );
-            }, 50);
+            if (pending.expectedHostFingerprint) {
+              await completeVerifiedJoinAccept({
+                me,
+                packet: pkt,
+                canonicalCode: pending.canonicalCode,
+                expectedHostFingerprint: pending.expectedHostFingerprint,
+              });
+              return;
+            }
+
+            setPendingHostVerification({
+              requestId: pkt.requestId,
+              roomId: pkt.roomMeta.roomId,
+              roomName: pkt.roomMeta.name,
+              hostId: pkt.senderId,
+              hostDisplayName: pkt.roomMeta.members[pkt.senderId]?.displayName ?? 'Room host',
+              hostFingerprint: receivedFingerprint,
+              packet: pkt,
+              canonicalCode: pending.canonicalCode,
+            });
           } catch {
-            // Leave the pending request open; another host may still accept.
+            // Leave pending error handling or let user retry if unverified.
           }
         })();
         return;
@@ -987,6 +1387,297 @@ export default function App() {
         });
         return;
       }
+
+      if (pkt.type === 'file_accept' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyFileControlPacket({
+            room,
+            localAuthorId: me.authorId,
+            packet: pkt,
+          });
+          if (!valid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          notePeerActivity(pkt.roomId, pkt.senderId);
+          fileTransferManagerRef.current.handleIncomingAccept(
+            pkt.fileId,
+            pkt.roomId,
+            pkt.senderId,
+          );
+          syncTransferView(pkt.fileId);
+        })();
+        return;
+      }
+
+      if (pkt.type === 'file_chunk_req' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyFileControlPacket({
+            room,
+            localAuthorId: me.authorId,
+            packet: pkt,
+          });
+          if (!valid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          notePeerActivity(pkt.roomId, pkt.senderId);
+          const bundle = fileTransferManagerRef.current.getOutgoingChunkSlices({
+            fileId: pkt.fileId,
+            roomId: pkt.roomId,
+            requesterId: pkt.senderId,
+            chunkIndices: pkt.chunkIndices,
+          });
+          if (!bundle) return;
+
+          const latestRoom = stateRef.current.rooms[pkt.roomId];
+          const latestIdentity = stateRef.current.identity;
+          if (!latestRoom || !latestIdentity || latestRoom.currentEpoch !== pkt.epoch) return;
+
+          for (const slice of bundle.slices) {
+            if (stateRef.current.allPeersOffline) break;
+            try {
+              const chunkPkt = await encryptAndSignFileChunk({
+                room: latestRoom,
+                senderIdentity: latestIdentity,
+                recipientId: pkt.senderId,
+                fileId: bundle.entry.fileId,
+                fileHashHex: bundle.entry.hashHex,
+                fileSize: bundle.entry.size,
+                totalChunks: bundle.entry.totalChunks,
+                chunkIndex: slice.chunkIndex,
+                plaintextChunk: slice.bytes,
+              });
+              const res = await mesh.send(chunkPkt);
+              if (!res.ok) break;
+            } catch {
+              break;
+            }
+          }
+          syncTransferView(pkt.fileId);
+          pulseSync(pkt.roomId);
+        })();
+        return;
+      }
+
+      if (pkt.type === 'file_chunk' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        const meta = fileTransferManagerRef.current.getInboundMetadata(pkt.fileId);
+        if (!meta || meta.roomId !== pkt.roomId) return;
+
+        void (async () => {
+          let plainBytes: Uint8Array;
+          try {
+            plainBytes = await verifyAndDecryptFileChunk({
+              room,
+              localIdentity: me,
+              expectedFileHashHex: meta.hashHex,
+              expectedFileSize: meta.size,
+              expectedTotalChunks: meta.totalChunks,
+              expectedChunkSize: meta.chunkSize,
+              expectedSenderId: meta.senderId,
+              packet: pkt,
+            });
+          } catch {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+
+          notePeerActivity(pkt.roomId, pkt.senderId);
+          const win = inFlightFileWindowsRef.current.get(pkt.fileId);
+          win?.remaining.delete(pkt.chunkIndex);
+
+          const outcome = await fileTransferManagerRef.current.receiveVerifiedChunk({
+            fileId: pkt.fileId,
+            chunkIndex: pkt.chunkIndex,
+            chunkBytes: plainBytes,
+          });
+          syncTransferView(pkt.fileId);
+
+          if (outcome.status === 'progress') {
+            if ((!win || win.remaining.size === 0) && outcome.nextWindow.length > 0) {
+              inFlightFileWindowsRef.current.delete(pkt.fileId);
+              void requestMissingFileChunks(pkt.roomId, meta.senderId, pkt.fileId);
+            }
+            pulseSync(pkt.roomId);
+          } else if (outcome.status === 'completed') {
+            inFlightFileWindowsRef.current.delete(pkt.fileId);
+            updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'stored');
+            setComposerNotice(
+              `File "${outcome.sanitizedName}" verified (SHA-256 matched). Click Save file… to choose its destination.`,
+            );
+            pulseSync(pkt.roomId);
+          } else if (outcome.status === 'failed') {
+            inFlightFileWindowsRef.current.delete(pkt.fileId);
+            updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'offered');
+            setComposerNotice(`File integrity check failed: ${outcome.error}`);
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'file_cancel' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyFileControlPacket({
+            room,
+            localAuthorId: me.authorId,
+            packet: pkt,
+          });
+          if (!valid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          fileTransferManagerRef.current.cancelTransfer(pkt.fileId, pkt.senderId, pkt.reason);
+          inFlightFileWindowsRef.current.delete(pkt.fileId);
+          syncTransferView(pkt.fileId);
+          updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'offered');
+        })();
+        return;
+      }
+
+      if (pkt.type === 'localhost_share_request' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyLocalhostSharePacket({
+            room,
+            localAuthorId: me.authorId,
+            packet: pkt,
+          });
+          const bounds = validateLocalhostShareInputs({
+            port: pkt.port,
+            durationMinutes: pkt.durationMinutes,
+            label: pkt.label,
+          });
+          if (!valid || !bounds.ok) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          const now = Date.now();
+          const session: LocalhostShareSession = {
+            shareId: pkt.shareId,
+            roomId: pkt.roomId,
+            hostId: pkt.senderId,
+            peerId: me.authorId,
+            port: pkt.port,
+            durationMinutes: pkt.durationMinutes,
+            scope: pkt.scope,
+            label: bounds.label,
+            bindAddress: '127.0.0.1',
+            status: 'pending_approval',
+            createdAtMs: now,
+            expiresAtMs: now + pkt.durationMinutes * 60_000,
+          };
+          setPendingLocalhostRequests((prev) =>
+            prev.some((s) => s.shareId === session.shareId)
+              ? prev
+              : [...prev, session].slice(-8),
+          );
+          setComposerNotice(
+            `Peer requested scoped localhost share (${bounds.label} · 127.0.0.1:${pkt.port} for ${pkt.durationMinutes} min). Review approval banner.`,
+          );
+        })();
+        return;
+      }
+
+      if (pkt.type === 'localhost_share_response' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyLocalhostSharePacket({
+            room,
+            localAuthorId: me.authorId,
+            packet: pkt,
+          });
+          if (!valid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          const now = Date.now();
+          if (pkt.approved) {
+            setActiveLocalhostShares((prev) => {
+              const existing = prev.find((s) => s.shareId === pkt.shareId);
+              if (existing) {
+                return prev.map((s) =>
+                  s.shareId === pkt.shareId
+                    ? { ...s, status: 'active', expiresAtMs: now + pkt.durationMinutes * 60_000 }
+                    : s,
+                );
+              }
+              return [
+                ...prev,
+                {
+                  shareId: pkt.shareId,
+                  roomId: pkt.roomId,
+                  hostId: me.authorId,
+                  peerId: pkt.senderId,
+                  port: pkt.port,
+                  durationMinutes: pkt.durationMinutes,
+                  scope: pkt.scope,
+                  label: `Local service :${pkt.port}`,
+                  bindAddress: '127.0.0.1',
+                  status: 'active',
+                  createdAtMs: now,
+                  expiresAtMs: now + pkt.durationMinutes * 60_000,
+                },
+              ];
+            });
+            setComposerNotice(
+              `Localhost share approved for 127.0.0.1:${pkt.port} (${pkt.durationMinutes} min). Use Stop / Revoke anytime.`,
+            );
+          } else {
+            setActiveLocalhostShares((prev) => prev.filter((s) => s.shareId !== pkt.shareId));
+            setComposerNotice(`Peer declined localhost share request for port ${pkt.port}.`);
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'localhost_share_revoke' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const valid = await verifyLocalhostSharePacket({
+            room,
+            localAuthorId: me.authorId,
+            packet: pkt,
+          });
+          if (!valid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          setPendingLocalhostRequests((prev) => prev.filter((s) => s.shareId !== pkt.shareId));
+          setActiveLocalhostShares((prev) => prev.filter((s) => s.shareId !== pkt.shareId));
+          setComposerNotice(pkt.reason || 'Peer stopped/revoked the scoped localhost share.');
+        })();
+        return;
+      }
+
+      if (pkt.type === 'lab_control') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          const applied = await verifyAndApplyLabControlPacket({ room, packet: pkt });
+          if (!applied.ok) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          setRooms((prev) => {
+            const latest = prev[pkt.roomId];
+            if (!latest || latest.currentEpoch !== room.currentEpoch) return prev;
+            return { ...prev, [pkt.roomId]: applied.room };
+          });
+          pulseSync(pkt.roomId);
+        })();
+        return;
+      }
     }, {
       guard,
       onRejected: (reason) => {
@@ -1007,60 +1698,268 @@ export default function App() {
     };
   }, [ready, pulseSync]);
 
-  // Bounded retries for unacknowledged key rotations and recovery when coming back online.
+  // Bounded retries (rotations & messages), peer heartbeat/timeout detection, and reconnect catch-up.
   useEffect(() => {
     if (!ready || !identity) return;
     const wasOffline = prevAllPeersOfflineRef.current;
     prevAllPeersOfflineRef.current = allPeersOffline;
 
-    if (allPeersOffline) return;
+    const triggerOnlineRecovery = (reason: 'reconnect' | 'online_event') => {
+      const currentMesh = meshRef.current;
+      const me = stateRef.current.identity;
+      if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
 
-    const mesh = meshRef.current;
-    if (wasOffline && mesh) {
       rotationRetryCountRef.current.clear();
-      for (const room of Object.values(stateRef.current.rooms)) {
-        const selfMember = room.members[identity.authorId];
-        if (!selfMember || selfMember.status !== 'active') continue;
-        if (room.ownerId === identity.authorId) {
+      const activeRooms = Object.values(stateRef.current.rooms).filter(
+        (r) => r.members[me.authorId]?.status === 'active',
+      );
+      if (activeRooms.length > 0) {
+        void currentMesh.send({
+          type: 'hello',
+          senderId: me.authorId,
+          displayName: me.displayName,
+          roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
+          publicKeyJwk: me.publicKeyJwk,
+        });
+      }
+
+      const now = Date.now();
+      for (const room of activeRooms) {
+        if (room.ownerId === me.authorId) {
           for (const rot of getPendingRotationPacketsForRetry(room)) {
-            mesh.send(rot);
+            void currentMesh.send(rot);
           }
-        } else {
-          mesh.send(
+        } else if (
+          syncCoordinatorRef.current.shouldSendSync(
+            `${reason}:sr:${room.roomId}:${room.currentEpoch}`,
+            now,
+          )
+        ) {
+          void currentMesh.send(
             createSyncRequest({
-              senderId: identity.authorId,
+              senderId: me.authorId,
               targetId: room.ownerId,
               roomId: room.roomId,
               currentEpoch: room.currentEpoch,
             }),
           );
         }
-        mesh.send({
-          type: 'have',
-          senderId: identity.authorId,
-          summary: buildHaveSummary(room),
-        });
+        if (syncCoordinatorRef.current.shouldSendSync(`${reason}:have:${room.roomId}`, now)) {
+          void currentMesh.send({
+            type: 'have',
+            senderId: me.authorId,
+            summary: buildHaveSummary(room),
+          });
+        }
+        for (const pendingMsg of getMessagesDueForRetry(room, me.authorId, now + 60_000)) {
+          void attemptSendStoredMessage(room.roomId, pendingMsg.id, { allowAutoRetry: true });
+        }
       }
+    };
+
+    const onBrowserOnline = () => {
+      setComposerNotice(null);
+      triggerOnlineRecovery('online_event');
+    };
+    const onBrowserOffline = () => {
+      setComposerNotice('Network offline detected. Outgoing messages remain queued locally.');
+    };
+    window.addEventListener('online', onBrowserOnline);
+    window.addEventListener('offline', onBrowserOffline);
+
+    if (allPeersOffline) {
+      return () => {
+        window.removeEventListener('online', onBrowserOnline);
+        window.removeEventListener('offline', onBrowserOffline);
+      };
+    }
+
+    if (wasOffline) {
+      triggerOnlineRecovery('reconnect');
     }
 
     const timer = window.setInterval(() => {
       const currentMesh = meshRef.current;
       const me = stateRef.current.identity;
       if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
-      for (const room of Object.values(stateRef.current.rooms)) {
-        if (room.ownerId !== me.authorId) continue;
-        for (const rot of getPendingRotationPacketsForRetry(room)) {
-          const retryKey = `${room.roomId}:${rot.newEpoch}`;
-          const count = rotationRetryCountRef.current.get(retryKey) ?? 0;
-          if (count >= 12) continue;
-          rotationRetryCountRef.current.set(retryKey, count + 1);
-          currentMesh.send(rot);
+
+      const now = Date.now();
+      const activeRooms = Object.values(stateRef.current.rooms).filter(
+        (r) => r.members[me.authorId]?.status === 'active',
+      );
+
+      // Periodic authenticated hello heartbeat so peers detect disconnection/reconnection.
+      if (
+        activeRooms.length > 0 &&
+        syncCoordinatorRef.current.shouldSendSync('hello:heartbeat', now, HEARTBEAT_INTERVAL_MS)
+      ) {
+        void currentMesh.send({
+          type: 'hello',
+          senderId: me.authorId,
+          displayName: me.displayName,
+          roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
+          publicKeyJwk: me.publicKeyJwk,
+        });
+      }
+
+      for (const room of activeRooms) {
+        // Detect peers entering 'reconnecting' state before full offline timeout.
+        const reconnecting = syncCoordinatorRef.current.findReconnectingPeers(
+          room,
+          me.authorId,
+          now,
+          PEER_RECONNECTING_TIMEOUT_MS,
+          PEER_OFFLINE_TIMEOUT_MS,
+        );
+        if (reconnecting.length > 0) {
+          setRooms((prev) => {
+            const latest = prev[room.roomId];
+            if (!latest) return prev;
+            const next = syncCoordinatorRef.current.applyPeersPresence(
+              latest,
+              reconnecting,
+              'reconnecting',
+            );
+            return next === latest ? prev : { ...prev, [room.roomId]: next };
+          });
+        }
+
+        // Detect peers whose heartbeat timed out cleanly.
+        const timedOut = syncCoordinatorRef.current.findTimedOutPeers(
+          room,
+          me.authorId,
+          now,
+          PEER_OFFLINE_TIMEOUT_MS,
+        );
+        if (timedOut.length > 0) {
+          setRooms((prev) => {
+            const latest = prev[room.roomId];
+            if (!latest) return prev;
+            const next = syncCoordinatorRef.current.applyPeersOffline(latest, timedOut);
+            return next === latest ? prev : { ...prev, [room.roomId]: next };
+          });
+          for (const timedOutPeerId of timedOut) {
+            for (const fid of fileTransferManagerRef.current.listInboundResumableForSender(
+              room.roomId,
+              timedOutPeerId,
+            )) {
+              fileTransferManagerRef.current.pauseInboundTransfer(
+                fid,
+                'Sender disconnected; waiting for reconnect to resume…',
+              );
+              syncTransferView(fid);
+            }
+          }
+        }
+
+        // Bounded automatic retries for queued/transiently failed outbound messages.
+        for (const dueMsg of getMessagesDueForRetry(room, me.authorId, now)) {
+          void attemptSendStoredMessage(room.roomId, dueMsg.id, { allowAutoRetry: true });
+        }
+
+        // Bounded automatic retries for unacknowledged key rotations.
+        if (room.ownerId === me.authorId) {
+          for (const rot of getPendingRotationPacketsForRetry(room)) {
+            const retryKey = `${room.roomId}:${rot.newEpoch}`;
+            const count = rotationRetryCountRef.current.get(retryKey) ?? 0;
+            if (count >= 12) continue;
+            rotationRetryCountRef.current.set(retryKey, count + 1);
+            void currentMesh.send(rot);
+          }
         }
       }
-    }, 5000);
 
-    return () => window.clearInterval(timer);
+      // Expire idle abandoned file transfers and re-request stalled chunk windows cleanly.
+      const expiredFiles = fileTransferManagerRef.current.expireAbandonedTransfers(now);
+      for (const expiredId of expiredFiles) {
+        inFlightFileWindowsRef.current.delete(expiredId);
+        syncTransferView(expiredId);
+      }
+      for (const [fid, win] of inFlightFileWindowsRef.current.entries()) {
+        if (now - win.requestedAtMs > 2500) {
+          inFlightFileWindowsRef.current.delete(fid);
+          void requestMissingFileChunks(win.roomId, win.senderId, fid);
+        }
+      }
+      setPendingLocalhostRequests((prev) =>
+        prev.some((s) => s.expiresAtMs <= now) ? prev.filter((s) => s.expiresAtMs > now) : prev,
+      );
+      setActiveLocalhostShares((prev) =>
+        prev.some((s) => s.expiresAtMs <= now) ? prev.filter((s) => s.expiresAtMs > now) : prev,
+      );
+    }, 1500);
+
+    return () => {
+      window.removeEventListener('online', onBrowserOnline);
+      window.removeEventListener('offline', onBrowserOffline);
+      window.clearInterval(timer);
+    };
   }, [ready, identity, allPeersOffline]);
+
+  // Listen for files staged by the authenticated loopback devchat-cli desktop bridge.
+  useEffect(() => {
+    if (!ready || !identity || !isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void subscribeCliFileOffers((offer) => {
+      if (!active) return;
+      void (async () => {
+        const stagedPayload = await takeCliStagedFile(offer.requestId);
+        if (!stagedPayload || !active) return;
+        const me = stateRef.current.identity;
+        if (!me) return;
+        const needle = stagedPayload.room.trim().toLowerCase();
+        const targetRoom = Object.values(stateRef.current.rooms).find(
+          (r) =>
+            r.members[me.authorId]?.status === 'active' &&
+            (r.roomId.toLowerCase() === needle || r.name.toLowerCase() === needle),
+        );
+        if (!targetRoom) {
+          setComposerNotice(
+            `CLI staged "${stagedPayload.sanitizedName}", but no active room matched "${stagedPayload.room}".`,
+          );
+          return;
+        }
+        const bin = atob(stagedPayload.bytesBase64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const validated = await validateOutgoingFileCandidate({
+          rawName: stagedPayload.sanitizedName,
+          size: bytes.byteLength,
+          mimeType: 'application/octet-stream',
+          bytes,
+        });
+        const patchSummary = inspectGitDiffOrPatch(validated.sanitizedName, bytes);
+        const fileTextSample = new TextDecoder('utf-8', { fatal: false }).decode(
+          bytes.subarray(0, Math.min(bytes.byteLength, 256 * 1024)),
+        );
+        const secretScan = scanForSensitiveSecrets({
+          filename: validated.sanitizedName,
+          fileTextSample,
+          prefs: stateRef.current.secretScanPrefs,
+        });
+        setActiveRoomId(targetRoom.roomId);
+        setScreen('room');
+        setPendingOutgoingFile({
+          ...validated,
+          roomId: targetRoom.roomId,
+          patchSummary,
+          secretScan,
+        });
+        setComposerNotice(
+          `CLI queued "${validated.sanitizedName}" for ${targetRoom.name}. Review and confirm before sharing.`,
+        );
+      })();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [ready, identity]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+/, Ctrl+F, Escape)
   useEffect(() => {
@@ -1149,13 +2048,7 @@ export default function App() {
 
   const filteredMessages = useMemo(() => {
     if (!searchOpen || !searchQuery.trim()) return orderedMessages;
-    const q = searchQuery.trim().toLowerCase();
-    return orderedMessages.filter(
-      (m) =>
-        m.body.toLowerCase().includes(q) ||
-        m.authorName.toLowerCase().includes(q) ||
-        (m.kind.type === 'file_offer' && m.kind.name.toLowerCase().includes(q)),
-    );
+    return filterRoomMessagesByQuery(orderedMessages, searchQuery);
   }, [orderedMessages, searchOpen, searchQuery]);
 
   // Scroll to bottom when active room messages grow
@@ -1289,9 +2182,218 @@ export default function App() {
     return { roomId, joinCode };
   }
 
+  async function completeVerifiedJoinAccept(params: {
+    me: LocalIdentity;
+    packet: JoinAcceptPacket;
+    canonicalCode: string;
+    expectedHostFingerprint: string;
+  }) {
+    const { me, packet, canonicalCode, expectedHostFingerprint } = params;
+    const joinedRoom = await verifyAndUnwrapJoinAccept({
+      identity: me,
+      packet,
+      localJoinCode: canonicalCode,
+      expectedHostFingerprint,
+      expectedRequestId: packet.requestId,
+    });
+    pendingJoinMetaRef.current.delete(packet.requestId);
+    setPendingHostVerification(null);
+    setRooms((prev) => {
+      const existing = prev[joinedRoom.roomId];
+      if (!existing) return { ...prev, [joinedRoom.roomId]: joinedRoom };
+      // Never downgrade an already-installed newer epoch.
+      if (joinedRoom.currentEpoch < existing.currentEpoch) return prev;
+      return {
+        ...prev,
+        [joinedRoom.roomId]: {
+          ...existing,
+          name: joinedRoom.name,
+          ownerId: joinedRoom.ownerId,
+          currentEpoch: joinedRoom.currentEpoch,
+          joinCode: joinedRoom.joinCode,
+          keys: { ...existing.keys, ...joinedRoom.keys },
+          members: { ...existing.members, ...joinedRoom.members },
+        },
+      };
+    });
+    setActiveRoomId(joinedRoom.roomId);
+    setScreen('room');
+    pulseSync(joinedRoom.roomId);
+    const resolver = pendingJoinResolversRef.current.get(packet.requestId);
+    pendingJoinResolversRef.current.delete(packet.requestId);
+    failedJoinAttemptsRef.current = 0;
+    resolver?.({ ok: true, roomId: joinedRoom.roomId });
+
+    // Ask the host for its have summary once the room state is installed.
+    window.setTimeout(() => {
+      meshRef.current?.send(
+        createSyncRequest({
+          senderId: me.authorId,
+          targetId: packet.senderId,
+          roomId: joinedRoom.roomId,
+          currentEpoch: joinedRoom.currentEpoch,
+        }),
+      );
+    }, 50);
+  }
+
+  async function handleConfirmHostVerification(requestId: string) {
+    const pending = pendingHostVerificationRef.current;
+    const me = stateRef.current.identity;
+    if (!pending || !me || pending.requestId !== requestId) return;
+    try {
+      await completeVerifiedJoinAccept({
+        me,
+        packet: pending.packet,
+        canonicalCode: pending.canonicalCode,
+        expectedHostFingerprint: pending.hostFingerprint,
+      });
+    } catch {
+      pendingJoinMetaRef.current.delete(requestId);
+      setPendingHostVerification(null);
+      const resolver = pendingJoinResolversRef.current.get(requestId);
+      pendingJoinResolversRef.current.delete(requestId);
+      resolver?.({
+        ok: false,
+        kind: 'wrong-code',
+        message: 'Join acceptance failed cryptographic verification (invalid key, code, or signature).',
+      });
+    }
+  }
+
+  function handleRejectHostVerification(requestId: string) {
+    const pending = pendingHostVerificationRef.current;
+    if (!pending || pending.requestId !== requestId) return;
+    pendingJoinMetaRef.current.delete(requestId);
+    setPendingHostVerification(null);
+    const resolver = pendingJoinResolversRef.current.get(requestId);
+    pendingJoinResolversRef.current.delete(requestId);
+    resolver?.({
+      ok: false,
+      kind: 'wrong-code',
+      message: 'Host public-key fingerprint rejected. No room keys were admitted.',
+    });
+  }
+
+  function handleCancelJoinModal() {
+    for (const [reqId, meta] of pendingJoinMetaRef.current.entries()) {
+      meta.cancelTimeout?.();
+      pendingJoinMetaRef.current.delete(reqId);
+      const resolver = pendingJoinResolversRef.current.get(reqId);
+      pendingJoinResolversRef.current.delete(reqId);
+      resolver?.({
+        ok: false,
+        kind: 'wrong-code',
+        message: 'Join attempt cancelled.',
+      });
+    }
+    setPendingHostVerification(null);
+    setScreen('room');
+  }
+
+  async function handleApproveJoinRequest(requestId: string) {
+    const item = pendingJoinApprovals.find((p) => p.requestId === requestId);
+    setPendingJoinApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
+    if (!item) return;
+
+    const host = stateRef.current.identity;
+    const room = stateRef.current.rooms[item.roomId];
+    if (!host || !room) {
+      setComposerNotice('Cannot approve join request: room is no longer available.');
+      return;
+    }
+    if (Date.now() > item.expiresAtMs) {
+      setComposerNotice('Join request expired before approval. Ask the peer to re-request.');
+      return;
+    }
+
+    try {
+      const approval = await createHostJoinApproval({
+        room,
+        hostIdentity: host,
+        request: item.request,
+      });
+      const accept = await buildJoinAcceptPacket({
+        room,
+        senderIdentity: host,
+        request: item.request,
+        approval,
+        consumedRequestIds: approvedJoinRequestIdsRef.current,
+      });
+      meshRef.current?.send(accept);
+
+      const joiner = accept.roomMeta.members[item.request.senderId];
+      const announcement = await buildMemberJoinedPacket({
+        room,
+        senderIdentity: host,
+        member: joiner,
+      });
+      setRooms((prev) => {
+        const target = prev[item.roomId];
+        if (!target) return prev;
+        if (target.members[item.request.senderId]?.status === 'active') return prev;
+        if (target.members[item.request.senderId]?.status === 'removed') return prev;
+        return {
+          ...prev,
+          [item.roomId]: {
+            ...target,
+            members: { ...target.members, [joiner.id]: joiner },
+            logs: {
+              ...target.logs,
+              [joiner.id]: target.logs[joiner.id] ?? createEmptyLogState(),
+            },
+            memberAnnouncements: {
+              ...(target.memberAnnouncements ?? {}),
+              [joiner.id]: announcement,
+            },
+          },
+        };
+      });
+
+      meshRef.current?.send(announcement);
+      meshRef.current?.send({
+        type: 'have',
+        senderId: host.authorId,
+        summary: buildHaveSummary(room),
+      });
+      setComposerNotice(
+        `Approved ${item.request.displayName} (${formatPublicKeyFingerprint(item.joinerFingerprint).slice(0, 23)}…) to join ${room.name}.`,
+      );
+    } catch (err) {
+      setComposerNotice(
+        `Unable to approve join request: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async function handleRejectJoinRequest(requestId: string) {
+    const item = pendingJoinApprovals.find((p) => p.requestId === requestId);
+    setPendingJoinApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
+    if (!item) return;
+
+    const host = stateRef.current.identity;
+    const room = stateRef.current.rooms[item.roomId];
+    if (!host || !room) return;
+    try {
+      const reject = await buildJoinRejectPacket({
+        room,
+        senderId: host.authorId,
+        targetId: item.request.senderId,
+        requestId: item.request.requestId,
+        reason: 'Join request declined by the room owner.',
+        attemptsRemaining: 3,
+      });
+      meshRef.current?.send(reject);
+      setComposerNotice(`Declined join request from ${item.request.displayName}.`);
+    } catch {
+      // Best-effort rejection notice.
+    }
+  }
+
   async function handleJoinRoom(
     canonicalCode: string,
     manualAddr: string | null,
+    expectedHostFingerprint: string | null = null,
   ): Promise<
     | { ok: true; roomId: string }
     | { ok: false; kind: 'wrong-code' | 'not-found'; message: string; attemptsRemaining?: number }
@@ -1300,7 +2402,23 @@ export default function App() {
       return { ok: false, kind: 'not-found', message: 'Local identity is not initialized.' };
     }
 
-    // 1. Check live multi-tab peers first via BroadcastChannel
+    let normalizedExpectedFp: string | null = null;
+    if (expectedHostFingerprint && expectedHostFingerprint.trim()) {
+      normalizedExpectedFp = parsePublicKeyFingerprint(expectedHostFingerprint);
+      if (!normalizedExpectedFp) {
+        return {
+          ok: false,
+          kind: 'wrong-code',
+          message: 'Host public-key fingerprint must be a 64-character SHA-256 hex digest.',
+        };
+      }
+    }
+
+    const demoMatch = DISCOVERABLE_LAN_ROOMS.find(
+      (r) => r.joinCode.replace(/-/g, '').toUpperCase() === canonicalCode.toUpperCase(),
+    );
+
+    // 1. Check live multi-tab / LAN peers first
     if (meshRef.current) {
       const requestId = randomRoomId();
       let request: JoinRequestPacket;
@@ -1319,18 +2437,29 @@ export default function App() {
         };
       }
 
-      pendingJoinMetaRef.current.set(requestId, { canonicalCode });
-
+      const waitMs = demoMatch ? 1500 : HOST_APPROVAL_TTL_MS;
       const tabResult = await new Promise<
         { ok: true; roomId: string } | { ok: false; kind: 'wrong-code'; message: string } | null
       >((resolve) => {
+        let settled = false;
         const timeout = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
           pendingJoinResolversRef.current.delete(requestId);
           pendingJoinMetaRef.current.delete(requestId);
+          setPendingHostVerification((curr) => (curr?.requestId === requestId ? null : curr));
           resolve(null);
-        }, 1500);
+        }, waitMs);
+
+        pendingJoinMetaRef.current.set(requestId, {
+          canonicalCode,
+          expectedHostFingerprint: normalizedExpectedFp,
+          cancelTimeout: () => window.clearTimeout(timeout),
+        });
 
         pendingJoinResolversRef.current.set(requestId, (res) => {
+          if (settled) return;
+          settled = true;
           window.clearTimeout(timeout);
           resolve(res);
         });
@@ -1344,9 +2473,7 @@ export default function App() {
     }
 
     // 2. Check discoverable simulated LAN rooms
-    const match = DISCOVERABLE_LAN_ROOMS.find(
-      (r) => r.joinCode.replace(/-/g, '').toUpperCase() === canonicalCode.toUpperCase(),
-    );
+    const match = demoMatch;
 
     if (match) {
       if (rooms[match.roomId]) {
@@ -1355,6 +2482,16 @@ export default function App() {
       }
 
       const hostKey = await generateIdentityKeypair(match.hostName, match.hostAddr);
+      if (normalizedExpectedFp) {
+        const simHostFp = await computePublicKeyFingerprint(hostKey.publicKeyJwk);
+        if (simHostFp !== normalizedExpectedFp) {
+          return {
+            ok: false,
+            kind: 'wrong-code',
+            message: 'Host public-key fingerprint mismatch. Rejected unverified host.',
+          };
+        }
+      }
       const roomKey = generateRoomKeyBase64();
       const now = Date.now();
 
@@ -1545,7 +2682,7 @@ export default function App() {
       signatureHex: '',
       verified: true,
       deliveredTo: 0,
-      deliveryStatus: 'pending',
+      deliveryStatus: allPeersOffline ? 'pending' : 'sending',
     };
     msg.signatureHex = await signMessage(identity.privateKeyJwk, msg);
 
@@ -1582,7 +2719,8 @@ export default function App() {
       return { acceptedLocal: true, transmitted: false };
     }
 
-    // Broadcast to live browser tabs or native LAN UDP peers and record explicit outcome
+    // Broadcast to live browser tabs or native LAN UDP peers and schedule retry on failure.
+    const nowMs = Date.now();
     const sendRes = await meshRef.current.send(prep.packet);
     setRooms((prev) => {
       const target = prev[roomId];
@@ -1595,6 +2733,7 @@ export default function App() {
           sendRes,
           identity.authorId,
           stateRef.current.allPeersOffline,
+          { nowMs, allowAutoRetry: true },
         ),
       };
     });
@@ -1603,7 +2742,9 @@ export default function App() {
       setDiagnostics((d) =>
         recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
       );
-      setComposerNotice(`Failed to send message over LAN: ${sendRes.error}`);
+      setComposerNotice(
+        `Failed to send message over LAN (${sendRes.error}); queued for automatic retry.`,
+      );
       return { acceptedLocal: true, transmitted: false };
     }
 
@@ -1614,14 +2755,96 @@ export default function App() {
     return { acceptedLocal: true, transmitted: true };
   }
 
+  async function attemptSendStoredMessage(
+    roomId: RoomId,
+    msgId: string,
+    options: { resetRetries?: boolean; allowAutoRetry?: boolean } = {},
+  ): Promise<boolean> {
+    const me = stateRef.current.identity;
+    if (!me) return false;
+    if (stateRef.current.allPeersOffline) {
+      return false;
+    }
+    const mesh = meshRef.current;
+    if (!mesh) {
+      return false;
+    }
+    const room = stateRef.current.rooms[roomId];
+    if (!room) return false;
+    const selfMember = room.members[me.authorId];
+    if (!selfMember || selfMember.status !== 'active') {
+      return false;
+    }
+    const existing = room.messages[msgId];
+    if (!existing) return false;
+    if (retryingMessagesRef.current.has(msgId)) return false;
+
+    const prep = prepareDataPacketForSend(me.authorId, roomId, existing);
+    if (!prep.ok) {
+      setDiagnostics((d) => recordDrop(d, 'oversized_body'));
+      setComposerNotice(prep.error);
+      return false;
+    }
+
+    retryingMessagesRef.current.add(msgId);
+    const nowMs = Date.now();
+    try {
+      setRooms((prev) => {
+        const target = prev[roomId];
+        if (!target) return prev;
+        return {
+          ...prev,
+          [roomId]: markMessageDeliveryPending(target, msgId, {
+            status: 'sending',
+            resetRetries: options.resetRetries,
+            nowMs,
+          }),
+        };
+      });
+
+      const sendRes = await mesh.send(prep.packet);
+      const completedAtMs = Date.now();
+      setRooms((prev) => {
+        const target = prev[roomId];
+        if (!target) return prev;
+        return {
+          ...prev,
+          [roomId]: applySendOutcomeToRoom(
+            target,
+            msgId,
+            sendRes,
+            me.authorId,
+            stateRef.current.allPeersOffline,
+            { nowMs: completedAtMs, allowAutoRetry: options.allowAutoRetry },
+          ),
+        };
+      });
+
+      if (!sendRes.ok) {
+        setDiagnostics((d) =>
+          recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
+        );
+        setComposerNotice(`Retry failed: ${sendRes.error}`);
+        return false;
+      }
+
+      setComposerNotice(null);
+      if (getConnectedPeerCount(room, me.authorId) > 0) {
+        pulseSync(roomId);
+      }
+      return true;
+    } finally {
+      retryingMessagesRef.current.delete(msgId);
+    }
+  }
+
   async function handleRetryMessage(roomId: RoomId, msgId: string): Promise<boolean> {
     if (!identity) return false;
     if (stateRef.current.allPeersOffline) {
       setComposerNotice('Go back online to retry sending pending or failed messages.');
       return false;
     }
-    const mesh = meshRef.current;
-    if (!mesh) {
+    if (!meshRef.current) {
       setComposerNotice('LAN mesh is not ready yet.');
       return false;
     }
@@ -1632,51 +2855,10 @@ export default function App() {
       setComposerNotice('You were removed from this room and cannot retry messages.');
       return false;
     }
-    const existing = room.messages[msgId];
-    if (!existing) return false;
-
-    const prep = prepareDataPacketForSend(identity.authorId, roomId, existing);
-    if (!prep.ok) {
-      setDiagnostics((d) => recordDrop(d, 'oversized_body'));
-      setComposerNotice(prep.error);
-      return false;
-    }
-
-    setRooms((prev) => {
-      const target = prev[roomId];
-      if (!target) return prev;
-      return { ...prev, [roomId]: markMessageDeliveryPending(target, msgId) };
+    return attemptSendStoredMessage(roomId, msgId, {
+      resetRetries: true,
+      allowAutoRetry: true,
     });
-
-    const sendRes = await mesh.send(prep.packet);
-    setRooms((prev) => {
-      const target = prev[roomId];
-      if (!target) return prev;
-      return {
-        ...prev,
-        [roomId]: applySendOutcomeToRoom(
-          target,
-          msgId,
-          sendRes,
-          identity.authorId,
-          stateRef.current.allPeersOffline,
-        ),
-      };
-    });
-
-    if (!sendRes.ok) {
-      setDiagnostics((d) =>
-        recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
-      );
-      setComposerNotice(`Retry failed: ${sendRes.error}`);
-      return false;
-    }
-
-    setComposerNotice(null);
-    if (getConnectedPeerCount(room, identity.authorId) > 0) {
-      pulseSync(roomId);
-    }
-    return true;
   }
 
   async function deliverSimulatedPeerMessage(
@@ -1764,33 +2946,563 @@ export default function App() {
     pulseSync(roomId);
   }
 
-  async function handleSendComposer() {
-    const trimmed = draft.trim();
-    if (!trimmed || !activeRoom) return;
-    const kind: MessageKind = codeMode
-      ? { type: 'code', language: codeLanguage }
-      : { type: 'text' };
-    const result = await appendLocalMessage(activeRoom.roomId, kind, draft);
+  async function finalizeSendComposerMessage(roomId: RoomId, kind: MessageKind, body: string) {
+    const result = await appendLocalMessage(roomId, kind, body);
     if (result.acceptedLocal) {
       setDraft('');
       setCodeMode(false);
+      setComposerLabKind('normal');
+      setLabAnnouncementTitle('');
+    }
+  }
+
+  async function handleSendComposer() {
+    const trimmed = draft.trim();
+    if (!trimmed || !activeRoom || !identity) return;
+
+    let kind: MessageKind;
+    if (composerLabKind === 'lab_announcement') {
+      if (!activeRoom.labModeEnabled || !canManageLabAnnouncements(activeRoom, identity.authorId)) {
+        setComposerNotice('Only room owners or teachers can post Lab Mode announcements.');
+        return;
+      }
+      kind = {
+        type: 'lab_announcement',
+        title: labAnnouncementTitle.trim() || 'Lab announcement',
+        assignmentId: labAssignmentId.trim() || 'lab-1',
+      };
+    } else if (composerLabKind === 'lab_submission') {
+      if (!activeRoom.labModeEnabled) {
+        setComposerNotice('Enable Lab Mode before sending lab submissions.');
+        return;
+      }
+      kind = {
+        type: 'lab_submission',
+        assignmentId: labAssignmentId.trim() || 'lab-1',
+        status: 'submitted',
+      };
+    } else {
+      kind = codeMode ? { type: 'code', language: codeLanguage } : { type: 'text' };
+    }
+
+    const scan = scanForSensitiveSecrets({
+      text: draft,
+      prefs: secretScanPrefs,
+    });
+    if (scan.hasWarnings) {
+      setPendingSecretMessage({
+        roomId: activeRoom.roomId,
+        kind,
+        body: draft,
+        scan,
+      });
+      return;
+    }
+
+    await finalizeSendComposerMessage(activeRoom.roomId, kind, draft);
+  }
+
+  async function handleConfirmPendingSecretMessage() {
+    if (!pendingSecretMessage) return;
+    const queued = pendingSecretMessage;
+    setPendingSecretMessage(null);
+    await finalizeSendComposerMessage(queued.roomId, queued.kind, queued.body);
+  }
+
+  async function handleToggleLabMode(roomId: RoomId, enabled: boolean) {
+    const room = stateRef.current.rooms[roomId];
+    const me = stateRef.current.identity;
+    if (!room || !me || me.authorId !== room.ownerId) return;
+    try {
+      const pkt = await buildLabControlPacket({
+        room,
+        senderIdentity: me,
+        action: 'toggle_lab',
+        enabled,
+      });
+      const applied = await verifyAndApplyLabControlPacket({ room, packet: pkt });
+      if (!applied.ok) {
+        setComposerNotice(applied.error);
+        return;
+      }
+      setRooms((prev) => ({ ...prev, [roomId]: applied.room }));
+      if (!allPeersOffline) {
+        await meshRef.current?.send(pkt);
+      }
+      pulseSync(roomId);
+      setComposerNotice(`Lab Mode ${enabled ? 'enabled' : 'disabled'} for ${room.name}.`);
+    } catch (err) {
+      setComposerNotice(err instanceof Error ? err.message : 'Unable to update Lab Mode.');
+    }
+  }
+
+  async function handleSetLabMemberRole(
+    roomId: RoomId,
+    memberId: AuthorId,
+    role: 'teacher' | 'member',
+  ) {
+    const room = stateRef.current.rooms[roomId];
+    const me = stateRef.current.identity;
+    if (!room || !me || me.authorId !== room.ownerId) return;
+    try {
+      const pkt = await buildLabControlPacket({
+        room,
+        senderIdentity: me,
+        action: 'set_role',
+        targetMemberId: memberId,
+        targetRole: role,
+      });
+      const applied = await verifyAndApplyLabControlPacket({ room, packet: pkt });
+      if (!applied.ok) {
+        setComposerNotice(applied.error);
+        return;
+      }
+      setRooms((prev) => ({ ...prev, [roomId]: applied.room }));
+      if (!allPeersOffline) {
+        await meshRef.current?.send(pkt);
+      }
+      pulseSync(roomId);
+    } catch (err) {
+      setComposerNotice(err instanceof Error ? err.message : 'Unable to update member role.');
+    }
+  }
+
+  async function handleReviewLabSubmission(msg: Message) {
+    const room = stateRef.current.rooms[msg.roomId];
+    const me = stateRef.current.identity;
+    if (!room || !me || msg.kind.type !== 'lab_submission') return;
+    if (!canManageLabAnnouncements(room, me.authorId)) {
+      setComposerNotice('Only room owners or teachers can review lab submissions.');
+      return;
+    }
+    try {
+      const pkt = await buildLabControlPacket({
+        room,
+        senderIdentity: me,
+        action: 'review_submission',
+        submissionMsgId: msg.id,
+        status: 'reviewed',
+      });
+      const applied = await verifyAndApplyLabControlPacket({ room, packet: pkt });
+      if (!applied.ok) {
+        setComposerNotice(applied.error);
+        return;
+      }
+      setRooms((prev) => ({ ...prev, [room.roomId]: applied.room }));
+      if (!allPeersOffline) {
+        await meshRef.current?.send(pkt);
+      }
+      pulseSync(room.roomId);
+    } catch (err) {
+      setComposerNotice(err instanceof Error ? err.message : 'Unable to mark submission reviewed.');
+    }
+  }
+
+  async function handleRequestLocalhostShare(
+    roomId: RoomId,
+    params: { targetId: AuthorId; port: number; durationMinutes: number; label: string },
+  ) {
+    const room = stateRef.current.rooms[roomId];
+    const me = stateRef.current.identity;
+    if (!room || !me) return;
+    const nativeCheck = await validateNativeLocalhostShare({
+      port: params.port,
+      durationMinutes: params.durationMinutes,
+      bindAllInterfaces: false,
+      approved: true,
+    });
+    if (!nativeCheck.ok) {
+      setComposerNotice(nativeCheck.error);
+      return;
+    }
+    try {
+      const reqPkt = await buildLocalhostShareRequest({
+        room,
+        senderIdentity: me,
+        targetId: params.targetId,
+        port: params.port,
+        durationMinutes: params.durationMinutes,
+        scope: 'selected_peer',
+        label: params.label,
+      });
+      const now = Date.now();
+      setActiveLocalhostShares((prev) => [
+        ...prev,
+        {
+          shareId: reqPkt.shareId,
+          roomId,
+          hostId: me.authorId,
+          peerId: params.targetId,
+          port: params.port,
+          durationMinutes: params.durationMinutes,
+          scope: 'selected_peer',
+          label: reqPkt.label,
+          bindAddress: '127.0.0.1',
+          status: 'pending_approval',
+          createdAtMs: now,
+          expiresAtMs: now + params.durationMinutes * 60_000,
+        },
+      ]);
+      if (!allPeersOffline) {
+        await meshRef.current?.send(reqPkt);
+      }
+      setComposerNotice(
+        `Sent scoped localhost share request (${reqPkt.label} · 127.0.0.1:${reqPkt.port}) awaiting peer approval.`,
+      );
+    } catch (err) {
+      setComposerNotice(err instanceof Error ? err.message : 'Invalid localhost share configuration.');
+    }
+  }
+
+  async function handleRespondLocalhostShare(session: LocalhostShareSession, approved: boolean) {
+    const room = stateRef.current.rooms[session.roomId];
+    const me = stateRef.current.identity;
+    setPendingLocalhostRequests((prev) => prev.filter((s) => s.shareId !== session.shareId));
+    if (!room || !me) return;
+
+    if (approved) {
+      const nativeCheck = await validateNativeLocalhostShare({
+        port: session.port,
+        durationMinutes: session.durationMinutes,
+        bindAllInterfaces: false,
+        approved: true,
+      });
+      if (!nativeCheck.ok) {
+        setComposerNotice(nativeCheck.error);
+        return;
+      }
+      const now = Date.now();
+      setActiveLocalhostShares((prev) => [
+        ...prev,
+        {
+          ...session,
+          status: 'active',
+          createdAtMs: now,
+          expiresAtMs: now + session.durationMinutes * 60_000,
+        },
+      ]);
+    }
+
+    try {
+      const resp = await buildLocalhostShareResponse({
+        room,
+        senderIdentity: me,
+        request: {
+          senderId: session.hostId,
+          shareId: session.shareId,
+          port: session.port,
+          durationMinutes: session.durationMinutes,
+          scope: session.scope,
+        },
+        approved,
+      });
+      if (!allPeersOffline) {
+        await meshRef.current?.send(resp);
+      }
+    } catch (err) {
+      setComposerNotice(err instanceof Error ? err.message : 'Unable to send localhost share response.');
+    }
+  }
+
+  async function handleRevokeLocalhostShare(session: LocalhostShareSession) {
+    const room = stateRef.current.rooms[session.roomId];
+    const me = stateRef.current.identity;
+    setActiveLocalhostShares((prev) => prev.filter((s) => s.shareId !== session.shareId));
+    if (!room || !me) return;
+    const targetId = session.hostId === me.authorId ? session.peerId : session.hostId;
+    try {
+      const revokePkt = await buildLocalhostShareRevoke({
+        room,
+        senderIdentity: me,
+        targetId,
+        shareId: session.shareId,
+        reason: 'Stopped by participant.',
+      });
+      if (!allPeersOffline) {
+        await meshRef.current?.send(revokePkt);
+      }
+      setComposerNotice(`Stopped localhost share "${session.label}" (127.0.0.1:${session.port}).`);
+    } catch (err) {
+      setComposerNotice(err instanceof Error ? err.message : 'Unable to notify peer of localhost revocation.');
+    }
+  }
+
+  function syncTransferView(fileId: string) {
+    const view = fileTransferManagerRef.current.getProgress(fileId);
+    setTransferViews((prev) => {
+      if (!view) {
+        if (!(fileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[fileId];
+        return next;
+      }
+      return { ...prev, [fileId]: view };
+    });
+  }
+
+  function updateFileOfferMessageState(
+    roomId: RoomId,
+    fileId: string,
+    nextState: 'offered' | 'fetching' | 'stored',
+  ) {
+    setRooms((prev) => {
+      const room = prev[roomId];
+      if (!room) return prev;
+      let updatedMessages: Record<string, Message> | null = null;
+      for (const [id, m] of Object.entries(room.messages)) {
+        if (m.kind.type === 'file_offer' && m.kind.fileId === fileId && m.kind.state !== nextState) {
+          if (!updatedMessages) updatedMessages = { ...room.messages };
+          updatedMessages[id] = {
+            ...m,
+            kind: { ...m.kind, state: nextState },
+          };
+        }
+      }
+      if (!updatedMessages) return prev;
+      return { ...prev, [roomId]: { ...room, messages: updatedMessages } };
+    });
+  }
+
+  async function requestMissingFileChunks(
+    roomId: RoomId,
+    senderId: AuthorId,
+    fileId: string,
+  ): Promise<void> {
+    const me = stateRef.current.identity;
+    const room = stateRef.current.rooms[roomId];
+    const mesh = meshRef.current;
+    if (!me || !room || !mesh || stateRef.current.allPeersOffline) return;
+
+    const missing = fileTransferManagerRef.current.getMissingChunkWindow(
+      fileId,
+      FILE_CHUNK_WINDOW,
+    );
+    if (missing.length === 0) return;
+
+    inFlightFileWindowsRef.current.set(fileId, {
+      roomId,
+      senderId,
+      requestedAtMs: Date.now(),
+      remaining: new Set(missing),
+    });
+
+    try {
+      const reqPkt = await buildFileChunkReqPacket({
+        roomId,
+        targetId: senderId,
+        fileId,
+        epoch: room.currentEpoch,
+        chunkIndices: missing,
+        senderIdentity: me,
+      });
+      await mesh.send(reqPkt);
+      syncTransferView(fileId);
+    } catch (err) {
+      inFlightFileWindowsRef.current.delete(fileId);
+      setComposerNotice(
+        `Unable to request file chunks: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
   async function handleFileOffer(file: File) {
-  // TEMPORARY SAFETY: browser blob URLs cannot be transferred to LAN peers.
-  void file;
-  setComposerNotice(
-    'File sharing is temporarily disabled until secure LAN file transfer is implemented.',
-  );
+    const room = activeRoom;
+    if (!room || !identity) {
+      setComposerNotice('Select a room before offering a file.');
+      return;
+    }
+    if (file.size <= 0 || file.size > MAX_FILE_BYTES) {
+      setComposerNotice(
+        `File size must be between 1 byte and ${(MAX_FILE_BYTES / (1024 * 1024)).toFixed(0)} MB.`,
+      );
+      return;
+    }
+
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const validated = await validateOutgoingFileCandidate({
+        rawName: file.name,
+        size: file.size,
+        mimeType: file.type,
+        bytes,
+      });
+      const patchSummary = inspectGitDiffOrPatch(validated.sanitizedName, bytes);
+      const fileTextSample = new TextDecoder('utf-8', { fatal: false }).decode(
+        bytes.subarray(0, Math.min(bytes.byteLength, 256 * 1024)),
+      );
+      const secretScan = scanForSensitiveSecrets({
+        filename: validated.sanitizedName,
+        fileTextSample,
+        prefs: secretScanPrefs,
+      });
+      setPendingOutgoingFile({
+        ...validated,
+        roomId: room.roomId,
+        patchSummary,
+        secretScan,
+      });
+      setComposerNotice(null);
+    } catch (err) {
+      setComposerNotice(
+        err instanceof Error ? err.message : 'Unable to prepare file offer.',
+      );
+    }
   }
 
-  function handleFetchFile(msg: Message) {
-  // TEMPORARY SAFETY: do not download placeholder data as an attachment.
-  void msg;
-  setComposerNotice(
-    'File downloads are temporarily disabled until secure LAN file transfer is implemented.',
-  );
+  async function handleConfirmSendFileOffer() {
+    const staged = pendingOutgoingFile;
+    if (!staged || !identity) return;
+    setPendingOutgoingFile(null);
+
+    try {
+      fileTransferManagerRef.current.registerOutgoingOffer(
+        staged.roomId,
+        identity.authorId,
+        staged,
+      );
+      syncTransferView(staged.fileId);
+
+      await appendLocalMessage(
+        staged.roomId,
+        {
+          type: 'file_offer',
+          fileId: staged.fileId,
+          hash: staged.hashHex,
+          name: staged.sanitizedName,
+          rawName: staged.rawName,
+          size: staged.size,
+          mimeType: staged.mimeType,
+          totalChunks: staged.totalChunks,
+          chunkSize: staged.chunkSize,
+          state: 'offered',
+          ...(staged.patchSummary?.isPatch ? { isPatch: true } : {}),
+        },
+        `Shared encrypted file ${staged.sanitizedName} (${formatBytes(staged.size)})`,
+      );
+    } catch (err) {
+      fileTransferManagerRef.current.cancelTransfer(staged.fileId);
+      syncTransferView(staged.fileId);
+      setComposerNotice(
+        err instanceof Error ? err.message : 'Unable to send file offer.',
+      );
+    }
+  }
+
+  async function handleFetchFile(msg: Message) {
+    if (!identity || msg.kind.type !== 'file_offer') return;
+    const room = stateRef.current.rooms[msg.roomId];
+    if (!room) return;
+
+    let offerMeta;
+    try {
+      offerMeta = validateIncomingFileOfferMetadata(msg.kind);
+    } catch (err) {
+      setComposerNotice(
+        err instanceof Error ? err.message : 'Blocked malformed file offer metadata.',
+      );
+      return;
+    }
+
+    const verified = fileTransferManagerRef.current.getVerifiedFile(offerMeta.fileId);
+    if (msg.kind.state === 'stored' && verified) {
+      try {
+        const res = await saveVerifiedFileWithPicker({
+          bytes: verified.bytes,
+          sanitizedFileName: verified.sanitizedName,
+          mimeType: verified.mimeType,
+        });
+        if (res.saved) {
+          setComposerNotice(`Saved "${res.fileName}" via destination picker (never auto-opened).`);
+        }
+      } catch (err) {
+        setComposerNotice(
+          `Failed to save file: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (msg.authorId === identity.authorId) {
+      setComposerNotice('You cannot download your own outgoing file offer.');
+      return;
+    }
+    if (stateRef.current.allPeersOffline || !meshRef.current) {
+      setComposerNotice('Go back online to accept and download this encrypted file.');
+      return;
+    }
+
+    try {
+      fileTransferManagerRef.current.startIncomingTransfer(room.roomId, msg.authorId, offerMeta);
+      updateFileOfferMessageState(room.roomId, offerMeta.fileId, 'fetching');
+      syncTransferView(offerMeta.fileId);
+
+      const acceptPkt = await buildFileAcceptPacket({
+        roomId: room.roomId,
+        targetId: msg.authorId,
+        fileId: offerMeta.fileId,
+        epoch: room.currentEpoch,
+        senderIdentity: identity,
+      });
+      await meshRef.current.send(acceptPkt);
+      await requestMissingFileChunks(room.roomId, msg.authorId, offerMeta.fileId);
+    } catch (err) {
+      updateFileOfferMessageState(room.roomId, offerMeta.fileId, 'offered');
+      syncTransferView(offerMeta.fileId);
+      setComposerNotice(
+        err instanceof Error ? err.message : 'Unable to start file transfer.',
+      );
+    }
+  }
+
+  async function handleCancelFileTransfer(msg: Message) {
+    if (!identity || msg.kind.type !== 'file_offer' || !msg.kind.fileId) return;
+    const room = stateRef.current.rooms[msg.roomId];
+    const fileId = msg.kind.fileId;
+    inFlightFileWindowsRef.current.delete(fileId);
+
+    const peerTarget =
+      msg.authorId !== identity.authorId ? msg.authorId : undefined;
+    fileTransferManagerRef.current.cancelTransfer(
+      fileId,
+      peerTarget,
+      'Cancelled by user',
+    );
+    syncTransferView(fileId);
+    if (msg.kind.state === 'fetching') {
+      updateFileOfferMessageState(msg.roomId, fileId, 'offered');
+    }
+
+    if (room && peerTarget && meshRef.current && !stateRef.current.allPeersOffline) {
+      try {
+        const cancelPkt = await buildFileCancelPacket({
+          roomId: room.roomId,
+          targetId: peerTarget,
+          fileId,
+          epoch: room.currentEpoch,
+          reason: 'Cancelled by recipient',
+          senderIdentity: identity,
+        });
+        await meshRef.current.send(cancelPkt);
+      } catch {
+        // Ignore network errors while cancelling.
+      }
+    }
+  }
+
+  async function handleResumeFileTransfer(msg: Message) {
+    if (!identity || msg.kind.type !== 'file_offer' || !msg.kind.fileId) return;
+    const fileId = msg.kind.fileId;
+    if (stateRef.current.allPeersOffline || !meshRef.current) {
+      setComposerNotice('Go back online to resume downloading this file.');
+      return;
+    }
+    const missing = fileTransferManagerRef.current.resumeInboundTransfer(fileId);
+    syncTransferView(fileId);
+    if (missing.length > 0) {
+      await requestMissingFileChunks(msg.roomId, msg.authorId, fileId);
+    } else {
+      await handleFetchFile(msg);
+    }
   }
 
   function handleToggleInvite(roomId: RoomId) {
@@ -1859,35 +3571,31 @@ export default function App() {
     }));
   }
 
-  async function handleRemoveMember(roomId: RoomId, targetId: AuthorId) {
-    const result = await executeMemberRemoval({
-      roomId,
-      targetId,
-      inFlightRooms: removingRoomsRef.current,
-      getIdentity: () => stateRef.current.identity,
-      getRoom: (id) => stateRef.current.rooms[id],
-      commitRoom: (id, validateAndBuild) => {
-        const current = stateRef.current.rooms[id];
-        if (!current) return false;
-        const nextRoom = validateAndBuild(current);
-        if (!nextRoom) return false;
+  function commitRoomMutation(
+    roomId: RoomId,
+    validateAndBuild: (latest: RoomData) => RoomData | null,
+  ): boolean {
+    const current = stateRef.current.rooms[roomId];
+    if (!current) return false;
+    const nextRoom = validateAndBuild(current);
+    if (!nextRoom) return false;
 
-        // Synchronously advance stateRef so back-to-back calls see the committed
-        // epoch and sequence immediately before React schedules the next render.
-        stateRef.current = {
-          ...stateRef.current,
-          rooms: { ...stateRef.current.rooms, [id]: nextRoom },
-        };
-        setRooms((prev) => {
-          const prevCurrent = prev[id];
-          if (!prevCurrent) return prev;
-          const built = validateAndBuild(prevCurrent);
-          return built ? { ...prev, [id]: built } : prev;
-        });
-        return true;
-      },
+    // Synchronously advance stateRef so back-to-back calls see the committed
+    // epoch and sequence immediately before React schedules the next render.
+    stateRef.current = {
+      ...stateRef.current,
+      rooms: { ...stateRef.current.rooms, [roomId]: nextRoom },
+    };
+    setRooms((prev) => {
+      const prevCurrent = prev[roomId];
+      if (!prevCurrent) return prev;
+      const built = validateAndBuild(prevCurrent);
+      return built ? { ...prev, [roomId]: built } : prev;
     });
+    return true;
+  }
 
+  function publishRotationOutcome(roomId: RoomId, result: MemberRemovalResult) {
     if (!result.ok || !result.rotationPacket || !result.systemMessage) {
       if (result.error) setComposerNotice(result.error);
       return;
@@ -1910,6 +3618,51 @@ export default function App() {
     meshRef.current?.send(result.rotationPacket);
     meshRef.current?.send(
       buildDataPacket(activeIdentity.authorId, roomId, result.systemMessage),
+    );
+  }
+
+  async function handleRemoveMember(roomId: RoomId, targetId: AuthorId) {
+    const result = await executeMemberRemoval({
+      roomId,
+      targetId,
+      inFlightRooms: removingRoomsRef.current,
+      getIdentity: () => stateRef.current.identity,
+      getRoom: (id) => stateRef.current.rooms[id],
+      commitRoom: commitRoomMutation,
+    });
+    publishRotationOutcome(roomId, result);
+  }
+
+  async function handleEmergencyRekey(roomId: RoomId) {
+    const result = await executeEmergencyRekey({
+      roomId,
+      inFlightRooms: removingRoomsRef.current,
+      getIdentity: () => stateRef.current.identity,
+      getRoom: (id) => stateRef.current.rooms[id],
+      commitRoom: commitRoomMutation,
+    });
+    publishRotationOutcome(roomId, result);
+    if (result.ok && result.rotationPacket) {
+      setComposerNotice(
+        `Emergency re-key complete: Epoch ${result.rotationPacket.newEpoch} active and join code reset.`,
+      );
+    }
+  }
+
+  function handleRequestEpochCatchUp(roomId: RoomId) {
+    const activeIdentity = stateRef.current.identity;
+    const room = stateRef.current.rooms[roomId];
+    if (!activeIdentity || !room) return;
+    meshRef.current?.send(
+      createSyncRequest({
+        senderId: activeIdentity.authorId,
+        targetId: room.ownerId,
+        roomId: room.roomId,
+        currentEpoch: room.currentEpoch,
+      }),
+    );
+    setComposerNotice(
+      `Requested ordered epoch catch-up from host starting after Epoch ${room.currentEpoch}.`,
     );
   }
 
@@ -2543,6 +4296,180 @@ export default function App() {
           }
         }}
       >
+        {persistenceError && (
+          <div
+            role="alert"
+            className="px-4 py-2 border-b flex items-center justify-between gap-3 text-xs shrink-0"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--danger)',
+              color: 'var(--danger)',
+            }}
+          >
+            <span className="font-medium">
+              Storage warning: {persistenceError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPersistenceError(null)}
+              className="px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer shrink-0"
+              style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {pendingLocalhostRequests.length > 0 && (
+          <div
+            role="region"
+            aria-label="Pending localhost share approvals"
+            className="px-4 py-2.5 border-b space-y-2 shrink-0"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--warning)',
+            }}
+          >
+            <div className="text-xs font-semibold" style={{ color: 'var(--warning)' }}>
+              Pending localhost share requests ({pendingLocalhostRequests.length})
+            </div>
+            <div className="space-y-1.5">
+              {pendingLocalhostRequests.map((req) => (
+                <div
+                  key={req.shareId}
+                  className="p-2.5 rounded-[4px] border flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                >
+                  <div className="min-w-0">
+                    <div>
+                      <span className="font-semibold">{req.label}</span>
+                      <span style={{ color: 'var(--muted)' }}>
+                        {' '}
+                        · {req.bindAddress}:{req.port} · {req.durationMinutes} min · scope {req.scope}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                      Requester {req.hostId} · never exposed to 0.0.0.0 without explicit opt-in
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleRespondLocalhostShare(req, true)}
+                      className="px-2.5 py-1 rounded-[4px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--accent-fill)',
+                        color: 'var(--accent-on-fill)',
+                      }}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRespondLocalhostShare(req, false)}
+                      className="px-2.5 py-1 rounded-[4px] border font-semibold cursor-pointer"
+                      style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                    >
+                      Decline
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {activeLocalhostShares.length > 0 && (
+          <div
+            role="region"
+            aria-label="Active localhost share sessions"
+            className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
+            style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--accent-fill)' }}
+          >
+            <div className="flex flex-wrap items-center gap-3">
+              {activeLocalhostShares.map((share) => (
+                <span key={share.shareId} className="inline-flex items-center gap-2">
+                  <span className="font-mono">
+                    {share.label} ({share.bindAddress}:{share.port} ·{' '}
+                    {share.status === 'pending_approval' ? 'awaiting approval' : `${share.durationMinutes}m scoped`})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRevokeLocalhostShare(share)}
+                    className="px-2 py-0.5 rounded-[4px] border font-semibold cursor-pointer"
+                    style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                  >
+                    Stop / Revoke
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {pendingJoinApprovals.length > 0 && (
+          <div
+            role="region"
+            aria-label="Pending room join approvals"
+            className="px-4 py-2.5 border-b space-y-2 shrink-0"
+            style={{
+              backgroundColor: 'var(--surface)',
+              borderColor: 'var(--warning)',
+            }}
+          >
+            <div className="text-xs font-semibold" style={{ color: 'var(--warning)' }}>
+              Pending room join approvals ({pendingJoinApprovals.length})
+            </div>
+            <div className="space-y-1.5">
+              {pendingJoinApprovals.map((item) => (
+                <div
+                  key={item.requestId}
+                  className="p-2.5 rounded-[4px] border flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                >
+                  <div className="min-w-0">
+                    <div>
+                      <span className="font-semibold">{item.request.displayName}</span>
+                      <span style={{ color: 'var(--muted)' }}>
+                        {' '}
+                        wants to join <strong style={{ color: 'var(--text)' }}>{item.roomName}</strong> · ID{' '}
+                      </span>
+                      <span className="font-mono">{item.request.senderId}</span>
+                    </div>
+                    <div
+                      className="font-mono text-[11px] break-all mt-0.5"
+                      style={{ color: 'var(--accent-text)' }}
+                    >
+                      Fingerprint: {formatPublicKeyFingerprint(item.joinerFingerprint)}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleRejectJoinRequest(item.requestId)}
+                      className="px-2.5 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                      style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                    >
+                      Decline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleApproveJoinRequest(item.requestId)}
+                      className="px-3 py-1 text-xs font-semibold rounded-[4px] cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--accent-fill)',
+                        color: 'var(--accent-on-fill)',
+                      }}
+                    >
+                      Approve join
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {screen === 'first-run' && (
           <div className="flex-1 overflow-y-auto px-4">
             <FirstRunScreen
@@ -2568,8 +4495,11 @@ export default function App() {
           <div className="flex-1 overflow-y-auto px-4">
             <JoinRoomModal
               existingRoomIds={Object.keys(rooms)}
+              pendingHostVerification={pendingHostVerification}
+              onConfirmHostVerification={(reqId) => void handleConfirmHostVerification(reqId)}
+              onRejectHostVerification={handleRejectHostVerification}
               onJoin={handleJoinRoom}
-              onCancel={() => setScreen('room')}
+              onCancel={handleCancelJoinModal}
             />
           </div>
         )}
@@ -2579,12 +4509,23 @@ export default function App() {
             <RoomSettingsScreen
               room={activeRoom}
               selfId={identity.authorId}
+              hostFingerprint={activeRoomHostFingerprint}
+              hostListenAddr={identity.listenAddr}
               onBack={() => setScreen('room')}
               onToggleInvite={() => handleToggleInvite(activeRoom.roomId)}
               onResetJoinCode={() => void handleResetJoinCode(activeRoom.roomId)}
+              onEmergencyRekey={() => void handleEmergencyRekey(activeRoom.roomId)}
+              onRequestEpochCatchUp={() => handleRequestEpochCatchUp(activeRoom.roomId)}
               onRemoveMember={(id) => void handleRemoveMember(activeRoom.roomId, id)}
               onToggleMute={() => handleToggleMute(activeRoom.roomId)}
               onLeaveRoom={(erase) => handleLeaveRoom(activeRoom.roomId, erase)}
+              onToggleLabMode={(enabled) => void handleToggleLabMode(activeRoom.roomId, enabled)}
+              onSetMemberRole={(memberId, role) =>
+                void handleSetLabMemberRole(activeRoom.roomId, memberId, role)
+              }
+              onRequestLocalhostShare={(params) =>
+                void handleRequestLocalhostShare(activeRoom.roomId, params)
+              }
             />
           </div>
         )}
@@ -2618,9 +4559,13 @@ export default function App() {
             <SettingsScreen
               identity={identity}
               theme={theme}
+              notificationPrefs={notificationPrefs}
+              secretScanPrefs={secretScanPrefs}
               onBack={() => setScreen('room')}
               onUpdateDisplayName={handleUpdateDisplayName}
               onChangeTheme={setTheme}
+              onChangeNotificationPrefs={setNotificationPrefs}
+              onChangeSecretScanPrefs={setSecretScanPrefs}
               onRestoreIdentity={(restored) => setIdentity(restored)}
               onOpenFirstRun={() => setScreen('first-run')}
               onResetWorkspace={() => void handleResetWorkspace()}
@@ -2947,8 +4892,18 @@ export default function App() {
                       totalActive={activeCount}
                       hasGapBefore={hasGapBefore}
                       highlightQuery={searchOpen ? searchQuery : undefined}
-                      onFetchFile={handleFetchFile}
+                      transferProgress={
+                        msg.kind.type === 'file_offer' && msg.kind.fileId
+                          ? transferViews[msg.kind.fileId] ?? null
+                          : null
+                      }
+                      onFetchFile={(m) => void handleFetchFile(m)}
+                      onCancelFile={(m) => void handleCancelFileTransfer(m)}
+                      onResumeFile={(m) => void handleResumeFileTransfer(m)}
                       onRetryMessage={(m) => void handleRetryMessage(activeRoom.roomId, m.id)}
+                      canReviewLab={canManageLabAnnouncements(activeRoom, identity.authorId)}
+                      labSubmissionStatus={activeRoom.labSubmissions?.[msg.id]?.status}
+                      onReviewLabSubmission={(m) => void handleReviewLabSubmission(m)}
             isPinnedMessage={(pinnedMessageIds[activeRoom.roomId] || []).includes(msg.id)}
             onTogglePinnedMessage={() => togglePinnedMessage(msg.id)}
                       isPinnedTask={pinnedTasks.some((task) => task.messageId === msg.id)}
@@ -2965,6 +4920,144 @@ export default function App() {
               className="px-4 py-3 border-t shrink-0 space-y-2"
               style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
             >
+              {pendingSecretMessage && pendingSecretMessage.roomId === activeRoom.roomId && (
+                <div
+                  role="region"
+                  aria-label="Possible secret detected"
+                  className="p-2.5 rounded-[4px] border space-y-2 text-xs"
+                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--danger)' }}
+                >
+                  <div className="font-semibold" style={{ color: 'var(--danger)' }}>
+                    Possible API key, secret, or credential detected before sending
+                  </div>
+                  <ul className="space-y-0.5 font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                    {pendingSecretMessage.scan.findings.map((finding, idx) => (
+                      <li key={idx}>
+                        • {finding.label}: {finding.sampleRedacted}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    {pendingSecretMessage.scan.disclaimer}
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPendingSecretMessage(null)}
+                      className="px-2.5 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                      style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleConfirmPendingSecretMessage()}
+                      className="px-3 py-1 text-xs font-semibold rounded-[4px] cursor-pointer"
+                      style={{ backgroundColor: 'var(--danger)', color: '#fff' }}
+                    >
+                      Send anyway
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pendingOutgoingFile && pendingOutgoingFile.roomId === activeRoom.roomId && (
+                <div
+                  role="region"
+                  aria-label="Confirm encrypted file offer"
+                  className="p-2.5 rounded-[4px] border space-y-2 text-xs"
+                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--accent-fill)' }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-mono font-semibold truncate">
+                        Offer file: {pendingOutgoingFile.sanitizedName} ({formatBytes(pendingOutgoingFile.size)})
+                      </div>
+                      <div style={{ color: 'var(--muted)' }}>
+                        {pendingOutgoingFile.mimeType} · {pendingOutgoingFile.totalChunks} encrypted chunks · SHA-256{' '}
+                        {pendingOutgoingFile.hashHex.slice(0, 16)}…
+                      </div>
+                      {pendingOutgoingFile.warning && (
+                        <div style={{ color: 'var(--warning)' }}>{pendingOutgoingFile.warning}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPendingOutgoingFile(null)}
+                        className="px-2.5 py-1 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                        style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleConfirmSendFileOffer()}
+                        className="px-3 py-1 text-xs font-semibold rounded-[4px] cursor-pointer"
+                        style={{
+                          backgroundColor: pendingOutgoingFile.secretScan?.hasWarnings
+                            ? 'var(--danger)'
+                            : 'var(--accent-fill)',
+                          color: pendingOutgoingFile.secretScan?.hasWarnings
+                            ? '#fff'
+                            : 'var(--accent-on-fill)',
+                        }}
+                      >
+                        {pendingOutgoingFile.secretScan?.hasWarnings
+                          ? 'Send file offer anyway'
+                          : 'Send file offer'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {pendingOutgoingFile.patchSummary?.isPatch && (
+                    <div
+                      className="p-2 rounded-[4px] border space-y-1 text-[11px]"
+                      style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="font-semibold">
+                        Git diff / patch preview (transferred verbatim · never auto-executed)
+                      </div>
+                      <div className="font-mono" style={{ color: 'var(--muted)' }}>
+                        {pendingOutgoingFile.patchSummary.changedFiles.length} file(s) · +
+                        {pendingOutgoingFile.patchSummary.additions} / -
+                        {pendingOutgoingFile.patchSummary.deletions} lines ·{' '}
+                        {pendingOutgoingFile.patchSummary.hunks} hunk(s)
+                      </div>
+                      {pendingOutgoingFile.patchSummary.destructiveWarnings.map((w, idx) => (
+                        <div key={idx} style={{ color: 'var(--danger)' }}>
+                          Warning: {w}
+                        </div>
+                      ))}
+                      {pendingOutgoingFile.patchSummary.previewText && (
+                        <pre className="p-2 rounded-[4px] overflow-x-auto max-h-32 font-mono text-[11px]">
+                          {pendingOutgoingFile.patchSummary.previewText}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {pendingOutgoingFile.secretScan?.hasWarnings && (
+                    <div
+                      className="p-2 rounded-[4px] border space-y-1 text-[11px]"
+                      style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--danger)' }}
+                    >
+                      <div className="font-semibold" style={{ color: 'var(--danger)' }}>
+                        Sensitive file or credential warning
+                      </div>
+                      {pendingOutgoingFile.secretScan.findings.map((finding, idx) => (
+                        <div key={idx} className="font-mono" style={{ color: 'var(--muted)' }}>
+                          • {finding.label}: {finding.sampleRedacted}
+                        </div>
+                      ))}
+                      <div style={{ color: 'var(--muted)' }}>
+                        {pendingOutgoingFile.secretScan.disclaimer}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {composerNotice && (
                 <div className="text-xs flex items-center justify-between gap-2" style={{ color: 'var(--warning)' }}>
                   <span>{composerNotice}</span>
@@ -3034,6 +5127,76 @@ export default function App() {
                     <FileUp className="w-3.5 h-3.5" />
                     <span>Attach file</span>
                   </button>
+
+                  {activeRoom.labModeEnabled && (
+                    <>
+                      <select
+                        aria-label="Lab message type"
+                        value={composerLabKind}
+                        onChange={(e) =>
+                          setComposerLabKind(
+                            e.target.value as 'normal' | 'lab_announcement' | 'lab_submission',
+                          )
+                        }
+                        className="h-7 px-2 rounded-[4px] border text-xs"
+                        style={{
+                          backgroundColor: 'var(--bg)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        <option value="normal">Normal message</option>
+                        {canManageLabAnnouncements(activeRoom, identity.authorId) && (
+                          <option value="lab_announcement">Lab announcement</option>
+                        )}
+                        <option value="lab_submission">Lab submission</option>
+                      </select>
+
+                      {composerLabKind === 'lab_announcement' && (
+                        <>
+                          <input
+                            type="text"
+                            value={labAnnouncementTitle}
+                            onChange={(e) => setLabAnnouncementTitle(e.target.value)}
+                            placeholder="Announcement title"
+                            className="h-7 px-2 rounded-[4px] border text-xs w-36"
+                            style={{
+                              backgroundColor: 'var(--bg)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--text)',
+                            }}
+                          />
+                          <input
+                            type="text"
+                            value={labAssignmentId}
+                            onChange={(e) => setLabAssignmentId(e.target.value)}
+                            placeholder="Assignment ID"
+                            className="h-7 px-2 rounded-[4px] border font-mono text-xs w-28"
+                            style={{
+                              backgroundColor: 'var(--bg)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--text)',
+                            }}
+                          />
+                        </>
+                      )}
+
+                      {composerLabKind === 'lab_submission' && (
+                        <input
+                          type="text"
+                          value={labAssignmentId}
+                          onChange={(e) => setLabAssignmentId(e.target.value)}
+                          placeholder="Assignment ID"
+                          className="h-7 px-2 rounded-[4px] border font-mono text-xs w-28"
+                          style={{
+                            backgroundColor: 'var(--bg)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--text)',
+                          }}
+                        />
+                      )}
+                    </>
+                  )}
                 </div>
 
                 <span className="font-mono text-[11px] hidden sm:inline" style={{ color: 'var(--muted)' }}>
@@ -3188,11 +5351,13 @@ export default function App() {
                         color:
                           effectivePresence === 'connected' || effectivePresence === 'you'
                             ? 'var(--success)'
-                            : effectivePresence === 'nearby'
-                              ? 'var(--info)'
-                              : effectivePresence === 'removed'
-                                ? 'var(--danger)'
-                                : 'var(--muted)',
+                            : effectivePresence === 'reconnecting'
+                              ? 'var(--warning)'
+                              : effectivePresence === 'nearby'
+                                ? 'var(--info)'
+                                : effectivePresence === 'removed'
+                                  ? 'var(--danger)'
+                                  : 'var(--muted)',
                       }}
                     >
                       {effectivePresence}
@@ -3225,6 +5390,23 @@ export default function App() {
                 <div className="text-xs font-mono tabular-nums" style={{ color: 'var(--success)' }}>
                   Open · {inviteMin}:{inviteSec} remaining
                 </div>
+                {activeRoomHostFingerprint && (() => {
+                  try {
+                    const qr = createRoomInviteUri({
+                      joinCode: activeRoom.joinCode,
+                      hostFingerprint: activeRoomHostFingerprint,
+                      roomName: activeRoom.name,
+                      hostAddr: identity.listenAddr,
+                    });
+                    return (
+                      <div className="pt-1 flex justify-center">
+                        <InviteQrCode value={qr.uri} sizePx={132} />
+                      </div>
+                    );
+                  } catch {
+                    return null;
+                  }
+                })()}
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"

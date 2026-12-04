@@ -5,14 +5,22 @@ import {
   importEncryptedIdentityBackup,
   type EncryptedIdentityBackup,
 } from '../engine/crypto';
-import type { LocalIdentity } from '../engine/types';
+import type {
+  LocalIdentity,
+  NotificationPreferences,
+  SecretScanPreferences,
+} from '../engine/types';
 
 interface SettingsScreenProps {
   identity: LocalIdentity;
   theme: 'dark' | 'light';
+  notificationPrefs: NotificationPreferences;
+  secretScanPrefs: SecretScanPreferences;
   onBack: () => void;
   onUpdateDisplayName: (name: string) => void;
   onChangeTheme: (theme: 'dark' | 'light') => void;
+  onChangeNotificationPrefs: (next: NotificationPreferences) => void;
+  onChangeSecretScanPrefs: (next: SecretScanPreferences) => void;
   onRestoreIdentity: (identity: LocalIdentity) => void;
   onOpenFirstRun: () => void;
   onResetWorkspace: () => void;
@@ -21,9 +29,13 @@ interface SettingsScreenProps {
 export function SettingsScreen({
   identity,
   theme,
+  notificationPrefs,
+  secretScanPrefs,
   onBack,
   onUpdateDisplayName,
   onChangeTheme,
+  onChangeNotificationPrefs,
+  onChangeSecretScanPrefs,
   onRestoreIdentity,
   onOpenFirstRun,
   onResetWorkspace,
@@ -46,10 +58,10 @@ export function SettingsScreen({
   }
 
   async function handleExportBackup() {
-    if (exportPassphrase.length < 6) {
+    if (exportPassphrase.length < 8) {
       setStatusMsg({
         kind: 'err',
-        text: 'Use a backup passphrase of at least 6 characters (PBKDF2-SHA256 + AES-256-GCM).',
+        text: 'Use a backup passphrase of at least 8 characters (PBKDF2-SHA256 600,000 iterations + AES-256-GCM).',
       });
       return;
     }
@@ -191,10 +203,89 @@ export function SettingsScreen({
           </div>
         </section>
 
+        {/* Notifications */}
+        <section className="pt-5 border-t space-y-2.5" style={{ borderColor: 'var(--border)' }}>
+          <div>
+            <h2 className="text-sm font-semibold m-0">Notifications</h2>
+            <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+              Desktop alerts respect per-room mute toggles and hide plaintext content by default.
+            </p>
+          </div>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={notificationPrefs.enabled}
+              onChange={(e) => {
+                const nextEnabled = e.target.checked;
+                onChangeNotificationPrefs({ ...notificationPrefs, enabled: nextEnabled });
+                if (
+                  nextEnabled &&
+                  typeof Notification !== 'undefined' &&
+                  Notification.permission === 'default'
+                ) {
+                  void Notification.requestPermission().catch(() => {});
+                }
+              }}
+            />
+            <span>Enable desktop notifications for incoming messages</span>
+          </label>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={notificationPrefs.showPreview}
+              disabled={!notificationPrefs.enabled}
+              onChange={(e) =>
+                onChangeNotificationPrefs({
+                  ...notificationPrefs,
+                  showPreview: e.target.checked,
+                })
+              }
+            />
+            <span style={{ color: notificationPrefs.enabled ? 'var(--text)' : 'var(--muted)' }}>
+              Include message text preview in notifications (off by default for privacy)
+            </span>
+          </label>
+        </section>
+
+        {/* Local Secret & .env Guard */}
+        <section className="pt-5 border-t space-y-2.5" style={{ borderColor: 'var(--border)' }}>
+          <div>
+            <h2 className="text-sm font-semibold m-0">On-device secret &amp; .env warning</h2>
+            <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+              Checks messages and file attachments strictly locally before sending for common keys, tokens, and .env files. Best-effort heuristics — review sensitive files yourself.
+            </p>
+          </div>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={secretScanPrefs.enabled}
+              onChange={(e) =>
+                onChangeSecretScanPrefs({ ...secretScanPrefs, enabled: e.target.checked })
+              }
+            />
+            <span>Warn locally before sending API keys, tokens, or private key blocks</span>
+          </label>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={secretScanPrefs.detectEnvFiles}
+              disabled={!secretScanPrefs.enabled}
+              onChange={(e) =>
+                onChangeSecretScanPrefs({ ...secretScanPrefs, detectEnvFiles: e.target.checked })
+              }
+            />
+            <span style={{ color: secretScanPrefs.enabled ? 'var(--text)' : 'var(--muted)' }}>
+              Warn on .env and private key filenames (.env, .pem, id_rsa)
+            </span>
+          </label>
+        </section>
+
         {/* Identity Backup & Restore */}
         <section className="pt-5 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
           <div>
-            <h2 className="text-sm font-semibold m-0">Identity backup (PBKDF2 + AES-256-GCM)</h2>
+            <h2 className="text-sm font-semibold m-0">
+              Identity backup (PBKDF2 600k + AES-256-GCM v2)
+            </h2>
             <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
               Exports your signing keypair and owner authority encrypted with your passphrase.
             </p>

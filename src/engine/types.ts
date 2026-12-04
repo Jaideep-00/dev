@@ -8,6 +8,9 @@ export const MAX_UDP_PACKET_BYTES = 65_000;
 export const MAX_TEXT_MESSAGE_BYTES = 28 * 1024;
 export const MAX_MEMBERS_PER_ROOM = 50;
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+export const FILE_CHUNK_RAW_BYTES = 24 * 1024;
+export const MAX_FILE_CHUNKS = Math.ceil(MAX_FILE_BYTES / FILE_CHUNK_RAW_BYTES);
+export const FILE_CHUNK_WINDOW = 8;
 
 export type AuthorId = string; // hex fingerprint of signing public key
 export type RoomId = string; // 32-char hex (128-bit)
@@ -27,15 +30,27 @@ export type MessageKind =
   | { type: 'system_code_reset'; epoch: Epoch }
   | {
       type: 'file_offer';
+      fileId?: string;
       hash: string;
       name: string;
       rawName: string;
       size: number;
+      mimeType?: string;
+      totalChunks?: number;
+      chunkSize?: number;
+      isPatch?: boolean;
       state: 'offered' | 'fetching' | 'stored';
       blobUrl?: string;
+    }
+  | { type: 'lab_announcement'; title: string; assignmentId: string }
+  | {
+      type: 'lab_submission';
+      assignmentId: string;
+      status: 'submitted' | 'reviewed';
+      attachmentFileId?: string;
     };
 
-export type MessageDeliveryStatus = 'pending' | 'sent' | 'failed';
+export type MessageDeliveryStatus = 'pending' | 'sending' | 'sent' | 'delivered' | 'failed';
 
 export interface Message {
   id: string; // `${authorId}:${sequence}`
@@ -53,11 +68,26 @@ export interface Message {
   deliveredTo: number;
   deliveryStatus?: MessageDeliveryStatus;
   deliveryError?: string;
+  ackedBy?: AuthorId[];
+  retryCount?: number;
+  nextRetryAtMs?: number;
+  lastAttemptAtMs?: number;
 }
 
-export type MemberRole = 'owner' | 'member';
-export type PeerPresence = 'connected' | 'nearby' | 'offline';
+export type MemberRole = 'owner' | 'teacher' | 'member';
+export type PeerPresence = 'connected' | 'nearby' | 'offline' | 'reconnecting';
 export type SyncDotState = 'connected' | 'syncing' | 'offline' | 'error';
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  /** Default false so sensitive plaintext message bodies are not exposed on lock screens/toasts. */
+  showPreview: boolean;
+}
+
+export interface SecretScanPreferences {
+  enabled: boolean;
+  detectEnvFiles: boolean;
+}
 
 export interface Member {
   id: AuthorId;
@@ -154,6 +184,11 @@ export interface RoomData {
   rotationHistory?: Record<Epoch, StoredKeyRotationPacket>;
   pendingRotationAcks?: Record<Epoch, AuthorId[]>;
   memberAnnouncements?: Record<AuthorId, StoredMemberJoinedPacket>;
+  labModeEnabled?: boolean;
+  labSubmissions?: Record<
+    string,
+    { status: 'submitted' | 'reviewed'; reviewerId?: AuthorId; reviewedAtMs?: number }
+  >;
 }
 
 export interface LocalIdentity {

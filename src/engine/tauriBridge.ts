@@ -182,3 +182,60 @@ export async function subscribeNativeLanPackets(
     return null;
   }
 }
+
+export interface CliFileOfferNotification {
+  requestId: string;
+  room: string;
+  sanitizedName: string;
+  size: number;
+}
+
+export interface CliStagedFilePayload {
+  requestId: string;
+  room: string;
+  sanitizedName: string;
+  size: number;
+  bytesBase64: string;
+}
+
+export async function subscribeCliFileOffers(
+  onOffer: (offer: CliFileOfferNotification) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<CliFileOfferNotification>('devchat://cli-file-offer', (event) => {
+      onOffer(event.payload);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function takeCliStagedFile(
+  requestId: string,
+): Promise<CliStagedFilePayload | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<CliStagedFilePayload>('take_cli_staged_file', { requestId });
+  } catch {
+    return null;
+  }
+}
+
+export async function validateNativeLocalhostShare(params: {
+  port: number;
+  durationMinutes: number;
+  bindAllInterfaces: boolean;
+  approved: boolean;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) return { ok: true };
+  try {
+    await invoke('validate_localhost_share', params);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

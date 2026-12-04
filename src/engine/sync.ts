@@ -7,6 +7,7 @@ import {
   type DiagnosticsCounters,
   type DropReason,
   type HaveSummary,
+  type Member,
   type Message,
   type RoomData,
   type Sequence,
@@ -287,6 +288,14 @@ export function ingestMessage(
     }
   }
 
+  // Enforce Lab Mode role permissions on incoming messages: only owner or teacher
+  // may post lab announcements; removed members and unauthorized participants drop.
+  if (msg.kind.type === 'lab_announcement') {
+    if (member.role !== 'owner' && member.role !== 'teacher') {
+      return drop('invalid_signature');
+    }
+  }
+
   // Reject messages with epoch older or newer than the current room epoch to prevent
   // rollback and unauthenticated future-epoch injection.
   if (!Number.isSafeInteger(msg.epoch) || msg.epoch <= 0 || msg.epoch !== room.currentEpoch) {
@@ -327,4 +336,296 @@ export function getConnectedPeerCount(room: RoomData, selfId: AuthorId): number 
   return Object.values(room.members).filter(
     (m) => m.id !== selfId && m.status === 'active' && m.presence === 'connected',
   ).length;
+}
+
+export const HEARTBEAT_INTERVAL_MS = 4_000;
+export const PEER_RECONNECTING_TIMEOUT_MS = 8_000;
+export const PEER_OFFLINE_TIMEOUT_MS = 15_000;
+export const SYNC_COOLDOWN_MS = 2_000;
+export const MAX_TRACKED_SYNC_KEYS = 512;
+
+/**
+ * Bounded runtime tracker for peer liveness (offline/reconnect transitions)
+ * and sync cooldowns to avoid infinite synchronization loops.
+ */
+export class PeerSyncCoordinator {
+  private readonly lastSeen = new Map<string, number>();
+  private readonly cooldowns = new Map<string, number>();
+
+  private setBounded(map: Map<string, number>, key: string, value: number): void {
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= MAX_TRACKED_SYNC_KEYS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
+  /**
+   * Records observed authenticated activity from `peerId` in `room`.
+   * Returns `reconnected: true` when an offline or reconnecting peer comes back online.
+   */
+  recordPeerActivity(
+    room: RoomData,
+    peerId: AuthorId,
+    nowMs: number = Date.now(),
+  ): { reconnected: boolean; room: RoomData } {
+    const member = room.members[peerId];
+    if (!member || member.status !== 'active') {
+      return { reconnected: false, room };
+    }
+    this.setBounded(this.lastSeen, `${room.roomId}:${peerId}`, nowMs);
+    if (member.presence === 'connected') {
+      return { reconnected: false, room };
+    }
+    const wasAway = member.presence === 'offline' || member.presence === 'reconnecting';
+    return {
+      reconnected: wasAway,
+      room: {
+        ...room,
+        members: {
+          ...room.members,
+          [peerId]: { ...member, presence: 'connected' },
+        },
+      },
+    };
+  }
+
+  private findPeersInElapsedWindow(
+    room: RoomData,
+    selfId: AuthorId,
+    nowMs: number,
+    minElapsedMs: number,
+    maxElapsedMs: number,
+    includeCurrentPresences: Set<Member['presence']>,
+  ): AuthorId[] {
+    const matched: AuthorId[] = [];
+    for (const member of Object.values(room.members)) {
+      if (member.id === selfId || member.status !== 'active') continue;
+      if (!includeCurrentPresences.has(member.presence)) continue;
+      const key = `${room.roomId}:${member.id}`;
+      const seen = this.lastSeen.get(key);
+      if (seen === undefined) {
+        this.setBounded(this.lastSeen, key, nowMs);
+        continue;
+      }
+      const elapsed = nowMs - seen;
+      if (elapsed > minElapsedMs && elapsed <= maxElapsedMs) {
+        matched.push(member.id);
+      }
+    }
+    return matched;
+  }
+
+  /** Returns active peers currently silent beyond `reconnectingMs` but not yet offline. */
+  findReconnectingPeers(
+    room: RoomData,
+    selfId: AuthorId,
+    nowMs: number = Date.now(),
+    reconnectingMs: number = PEER_RECONNECTING_TIMEOUT_MS,
+    offlineMs: number = PEER_OFFLINE_TIMEOUT_MS,
+  ): AuthorId[] {
+    return this.findPeersInElapsedWindow(
+      room,
+      selfId,
+      nowMs,
+      reconnectingMs,
+      offlineMs,
+      new Set(['connected', 'nearby']),
+    );
+  }
+
+  /**
+   * Returns active peers in `room` that have exceeded `timeoutMs`
+   * without authenticated LAN activity. First observation seeds the grace clock.
+   */
+  findTimedOutPeers(
+    room: RoomData,
+    selfId: AuthorId,
+    nowMs: number = Date.now(),
+    timeoutMs: number = PEER_OFFLINE_TIMEOUT_MS,
+  ): AuthorId[] {
+    return this.findPeersInElapsedWindow(
+      room,
+      selfId,
+      nowMs,
+      timeoutMs,
+      Number.POSITIVE_INFINITY,
+      new Set(['connected', 'nearby', 'reconnecting']),
+    );
+  }
+
+  /** Transitions a batch of active members in `room` to `presence` without redundant clones. */
+  applyPeersPresence(
+    room: RoomData,
+    peerIds: AuthorId[],
+    presence: Member['presence'],
+  ): RoomData {
+    if (peerIds.length === 0) return room;
+    let changed = false;
+    const nextMembers = { ...room.members };
+    for (const peerId of peerIds) {
+      const m = nextMembers[peerId];
+      if (m && m.status === 'active' && m.presence !== presence) {
+        nextMembers[peerId] = { ...m, presence };
+        changed = true;
+      }
+    }
+    return changed ? { ...room, members: nextMembers } : room;
+  }
+
+  /** Transitions a batch of active members in `room` to `offline` without redundant clones. */
+  applyPeersOffline(room: RoomData, peerIds: AuthorId[]): RoomData {
+    return this.applyPeersPresence(room, peerIds, 'offline');
+  }
+
+  /**
+   * Enforces a bounded cooldown per sync operation key to collapse overlapping
+   * synchronization bursts and avoid infinite have/want/sync_request loops.
+   */
+  shouldSendSync(syncKey: string, nowMs: number = Date.now(), cooldownMs: number = SYNC_COOLDOWN_MS): boolean {
+    const last = this.cooldowns.get(syncKey);
+    if (last !== undefined && nowMs - last < cooldownMs) {
+      return false;
+    }
+    this.setBounded(this.cooldowns, syncKey, nowMs);
+    return true;
+  }
+
+  clear(): void {
+    this.lastSeen.clear();
+    this.cooldowns.clear();
+  }
+}
+
+export interface RestartReconciliationSummary<T> {
+  workspace: T;
+  recoveredPendingCount: number;
+  preservedFailedCount: number;
+  warnings: string[];
+}
+
+/**
+ * Reconciles room logs, sequence counters, epoch key availability, and interrupted
+ * delivery states when restoring persisted workspace state after restart/crash.
+ */
+export function reconcileWorkspaceOnRestart<
+  T extends { rooms: Record<string, RoomData> },
+>(
+  workspace: T,
+  localAuthorId: AuthorId,
+  nowMs: number = Date.now(),
+): RestartReconciliationSummary<T> {
+  const warnings: string[] = [];
+  let recoveredPendingCount = 0;
+  let preservedFailedCount = 0;
+  const nextRooms: Record<string, RoomData> = {};
+
+  for (const [roomId, room] of Object.entries(workspace.rooms)) {
+    const epochValid = Number.isSafeInteger(room.currentEpoch) && room.currentEpoch > 0;
+    const safeEpoch = epochValid ? room.currentEpoch : 1;
+    if (!epochValid || !room.keys?.[safeEpoch]?.keyBase64) {
+      warnings.push(
+        `Room "${room.name || roomId}" is missing key material for Epoch ${safeEpoch}; requests/sync for that epoch are restricted until key catch-up.`,
+      );
+    }
+
+    const reconciledLogs: RoomData['logs'] = { ...room.logs };
+    const reconciledMessages: RoomData['messages'] = {};
+
+    for (const [msgId, msg] of Object.entries(room.messages ?? {})) {
+      if (Number.isSafeInteger(msg.sequence) && msg.sequence > 0 && msg.authorId) {
+        const prevLog = reconciledLogs[msg.authorId] ?? createEmptyLogState();
+        const rec = recordSequence(prevLog, msg.sequence);
+        reconciledLogs[msg.authorId] = rec.next;
+      }
+
+      if (msg.authorId === localAuthorId) {
+        if (msg.deliveryStatus === 'sending' || msg.deliveryStatus === 'pending') {
+          const ackedCount = Array.isArray(msg.ackedBy) ? msg.ackedBy.length : 0;
+          const recovered: Message = {
+            ...msg,
+            deliveryStatus: ackedCount > 0 ? 'delivered' : 'pending',
+            deliveredTo: ackedCount,
+            ...(ackedCount === 0 ? { nextRetryAtMs: nowMs } : {}),
+          };
+          if (ackedCount > 0) {
+            delete recovered.nextRetryAtMs;
+            delete recovered.deliveryError;
+          }
+          reconciledMessages[msgId] = recovered;
+          if (recovered.deliveryStatus === 'pending') recoveredPendingCount += 1;
+          continue;
+        }
+        if (msg.deliveryStatus === 'failed') {
+          preservedFailedCount += 1;
+        }
+      }
+
+      reconciledMessages[msgId] = msg;
+    }
+
+    const ownLog = reconciledLogs[localAuthorId] ?? createEmptyLogState();
+    const minNextSeq = highestSeen(ownLog) + 1;
+    const safeNextSeq =
+      Number.isSafeInteger(room.localNextSeq) && room.localNextSeq >= minNextSeq
+        ? room.localNextSeq
+        : minNextSeq;
+
+    // Reset remote peers from stale persisted 'connected'/'nearby' state after crash/restart
+    // so live heartbeats must confirm active online presence.
+    const reconciledMembers: RoomData['members'] = {};
+    for (const [mId, member] of Object.entries(room.members ?? {})) {
+      if (
+        mId !== localAuthorId &&
+        member.status === 'active' &&
+        (member.presence === 'connected' || member.presence === 'nearby')
+      ) {
+        reconciledMembers[mId] = { ...member, presence: 'reconnecting' };
+      } else {
+        reconciledMembers[mId] = member;
+      }
+    }
+
+    nextRooms[roomId] = {
+      ...room,
+      currentEpoch: safeEpoch,
+      localNextSeq: safeNextSeq,
+      members: reconciledMembers,
+      logs: reconciledLogs,
+      messages: reconciledMessages,
+    };
+  }
+
+  return {
+    workspace: { ...workspace, rooms: nextRooms },
+    recoveredPendingCount,
+    preservedFailedCount,
+    warnings,
+  };
+}
+
+/**
+ * Filters a single room's messages cleanly across message text, author,
+ * code language, and file attachment metadata (`name`, `rawName`, `mimeType`, `hash`).
+ */
+export function filterRoomMessagesByQuery(messages: Message[], rawQuery: string): Message[] {
+  const trimmed = rawQuery.trim().toLowerCase();
+  if (!trimmed) return messages;
+  const terms = trimmed.split(/\s+/).filter(Boolean);
+  return messages.filter((m) => {
+    const extraHaystack =
+      m.kind.type === 'file_offer'
+        ? `${m.kind.name} ${m.kind.rawName} ${m.kind.mimeType ?? ''} ${m.kind.hash}`
+        : m.kind.type === 'code'
+          ? m.kind.language
+          : m.kind.type === 'lab_announcement'
+            ? `${m.kind.title} ${m.kind.assignmentId}`
+            : m.kind.type === 'lab_submission'
+              ? `${m.kind.assignmentId} ${m.kind.status}`
+              : '';
+    const haystack = `${m.body}\n${m.authorName}\n${extraHaystack}`.toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  });
 }

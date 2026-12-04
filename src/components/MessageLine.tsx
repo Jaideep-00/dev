@@ -1,6 +1,18 @@
 import { useState } from 'react';
-import { Check, Copy, Download, FileCode2, ShieldCheck, Pin, RotateCw, AlertTriangle } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  ShieldCheck,
+  Pin,
+  RotateCw,
+  AlertTriangle,
+  X,
+} from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
+import { MAX_AUTO_RETRY_ATTEMPTS } from '../engine/delivery';
+import type { TransferProgressView } from '../engine/fileTransfer';
 import { formatBytes } from '../engine/safety';
 import type { Message } from '../engine/types';
 
@@ -11,8 +23,14 @@ interface MessageLineProps {
   totalActive: number;
   hasGapBefore: boolean;
   highlightQuery?: string;
+  transferProgress?: TransferProgressView | null;
+  canReviewLab?: boolean;
+  labSubmissionStatus?: 'submitted' | 'reviewed';
   onFetchFile: (msg: Message) => void;
+  onCancelFile?: (msg: Message) => void;
+  onResumeFile?: (msg: Message) => void;
   onRetryMessage?: (msg: Message) => void;
+  onReviewLabSubmission?: (msg: Message) => void;
   isPinnedTask: boolean;
   onTogglePinnedTask: () => void;
   isPinnedMessage: boolean;
@@ -45,8 +63,14 @@ export function MessageLine({
   totalActive,
   hasGapBefore,
   highlightQuery,
+  transferProgress = null,
+  canReviewLab = false,
+  labSubmissionStatus,
   onFetchFile,
+  onCancelFile,
+  onResumeFile,
   onRetryMessage,
+  onReviewLabSubmission,
   isPinnedTask,
   onTogglePinnedTask,
   isPinnedMessage,
@@ -161,6 +185,9 @@ export function MessageLine({
                 <span className="inline-flex items-center gap-1.5">
                   <FileCode2 className="w-3.5 h-3.5" />
                   <span>{msg.kind.language || 'plaintext'}</span>
+                  <span style={{ opacity: 0.7 }}>
+                    · {msg.body.split('\n').length} line{msg.body.split('\n').length === 1 ? '' : 's'}
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -198,36 +225,231 @@ export function MessageLine({
                 </p>
               )}
               <div
-                className="inline-flex flex-wrap items-center gap-3 px-3 py-2 rounded-[4px] border max-w-full"
+                className="flex flex-col gap-2 px-3 py-2.5 rounded-[4px] border max-w-md"
                 style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
               >
-                <div className="min-w-0">
-                  <div className="font-mono text-[13px] font-semibold truncate">
-                    {msg.kind.name}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-mono text-[13px] font-semibold truncate flex items-center gap-2">
+                      <span>{msg.kind.name}</span>
+                      {msg.kind.isPatch && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded border font-sans"
+                          style={{ borderColor: 'var(--warning)', color: 'var(--warning)' }}
+                        >
+                          Git patch · inspect only
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs tabular-nums" style={{ color: 'var(--muted)' }}>
+                      {formatBytes(msg.kind.size)}
+                      {msg.kind.mimeType ? ` · ${msg.kind.mimeType}` : ''} · SHA-256{' '}
+                      {msg.kind.hash.slice(0, 12)} ·{' '}
+                      {msg.kind.state === 'stored' || transferProgress?.status === 'completed'
+                        ? 'SHA-256 verified (never auto-opened)'
+                        : transferProgress?.status === 'transferring'
+                          ? `Receiving chunks (${transferProgress.chunksCompleted}/${transferProgress.totalChunks})…`
+                          : transferProgress?.status === 'paused'
+                            ? `Paused (${transferProgress.chunksCompleted}/${transferProgress.totalChunks} chunks)`
+                            : transferProgress?.status === 'verifying'
+                              ? 'Verifying SHA-256 digest…'
+                              : transferProgress?.status === 'cancelled'
+                                ? 'Transfer cancelled'
+                                : transferProgress?.status === 'failed'
+                                  ? `Failed: ${transferProgress.error ?? 'verification error'}`
+                                  : msg.kind.state === 'fetching'
+                                    ? 'Transferring encrypted chunks…'
+                                    : isSelf
+                                      ? `Offered (${msg.kind.totalChunks ?? 1} encrypted chunks)`
+                                      : 'Awaiting your acceptance (never auto-opened)'}
+                    </div>
                   </div>
-                  <div className="text-xs tabular-nums" style={{ color: 'var(--muted)' }}>
-                    {formatBytes(msg.kind.size)} · SHA-256 {msg.kind.hash.slice(0, 12)} ·{' '}
-                    {msg.kind.state === 'stored'
-                      ? 'Saved locally'
-                      : msg.kind.state === 'fetching'
-                        ? 'Fetching chunks…'
-                        : 'Offered (never auto-opened)'}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {(msg.kind.state === 'stored' ||
+                      transferProgress?.status === 'completed') && (
+                      <button
+                        type="button"
+                        onClick={() => onFetchFile(msg)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--accent-fill)',
+                          color: 'var(--accent-on-fill)',
+                        }}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Save file…</span>
+                      </button>
+                    )}
+
+                    {!isSelf &&
+                      msg.kind.state === 'offered' &&
+                      (!transferProgress ||
+                        transferProgress.status === 'failed' ||
+                        transferProgress.status === 'cancelled') && (
+                        <button
+                          type="button"
+                          onClick={() => onFetchFile(msg)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                          style={{
+                            borderColor: 'var(--accent-fill)',
+                            backgroundColor: 'var(--raised)',
+                            color: 'var(--accent-text)',
+                          }}
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Accept & download</span>
+                        </button>
+                      )}
+
+                    {!isSelf &&
+                      (transferProgress?.status === 'paused' ||
+                        (transferProgress?.status === 'failed' && msg.kind.state === 'fetching')) &&
+                      onResumeFile && (
+                        <button
+                          type="button"
+                          onClick={() => onResumeFile(msg)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                          style={{
+                            borderColor: 'var(--warning)',
+                            color: 'var(--warning)',
+                            backgroundColor: 'var(--bg)',
+                          }}
+                        >
+                          <RotateCw className="w-3 h-3" />
+                          <span>Resume</span>
+                        </button>
+                      )}
+
+                    {onCancelFile &&
+                      ((transferProgress &&
+                        (transferProgress.status === 'transferring' ||
+                          transferProgress.status === 'paused' ||
+                          transferProgress.status === 'offered')) ||
+                        msg.kind.state === 'fetching') && (
+                        <button
+                          type="button"
+                          onClick={() => onCancelFile(msg)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                          style={{
+                            borderColor: 'var(--danger)',
+                            color: 'var(--danger)',
+                            backgroundColor: 'var(--bg)',
+                          }}
+                        >
+                          <X className="w-3 h-3" />
+                          <span>Cancel</span>
+                        </button>
+                      )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onFetchFile(msg)}
-                  disabled={msg.kind.state === 'fetching'}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-[4px] border whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                  style={{
-                    borderColor: 'var(--border)',
-                    backgroundColor: 'var(--raised)',
-                    color: 'var(--text)',
-                  }}
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{msg.kind.state === 'stored' ? 'Save copy' : 'Fetch file'}</span>
-                </button>
+
+                {transferProgress &&
+                  transferProgress.totalChunks > 0 &&
+                  (transferProgress.status === 'transferring' ||
+                    transferProgress.status === 'paused' ||
+                    transferProgress.status === 'verifying') && (
+                    <div className="space-y-1">
+                      <div
+                        className="w-full h-1.5 rounded overflow-hidden"
+                        style={{ backgroundColor: 'var(--bg)' }}
+                      >
+                        <div
+                          className="h-full transition-all duration-150"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (transferProgress.chunksCompleted / transferProgress.totalChunks) *
+                                  100,
+                              ),
+                            )}%`,
+                            backgroundColor:
+                              transferProgress.status === 'paused'
+                                ? 'var(--warning)'
+                                : 'var(--accent-fill)',
+                          }}
+                        />
+                      </div>
+                      <div
+                        className="flex items-center justify-between text-[11px] font-mono tabular-nums"
+                        style={{ color: 'var(--muted)' }}
+                      >
+                        <span>
+                          {formatBytes(transferProgress.bytesTransferred)} /{' '}
+                          {formatBytes(transferProgress.size)}
+                        </span>
+                        <span>
+                          {Math.min(
+                            100,
+                            Math.round(
+                              (transferProgress.chunksCompleted / transferProgress.totalChunks) * 100,
+                            ),
+                          )}
+                          %
+                        </span>
+                      </div>
+                    </div>
+                  )}
+              </div>
+            </div>
+          ) : msg.kind.type === 'lab_announcement' ? (
+            <div
+              className="my-0.5 p-3 rounded-[4px] border space-y-1"
+              style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--accent-fill)' }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold" style={{ color: 'var(--accent-text)' }}>
+                  Lab announcement · {msg.kind.title}
+                </span>
+                <span className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                  ID {msg.kind.assignmentId}
+                </span>
+              </div>
+              <div className="whitespace-pre-wrap break-words">
+                {renderHighlightedText(msg.body, highlightQuery)}
+              </div>
+            </div>
+          ) : msg.kind.type === 'lab_submission' ? (
+            <div
+              className="my-0.5 p-3 rounded-[4px] border space-y-1.5"
+              style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold">
+                  Lab submission · Assignment {msg.kind.assignmentId}
+                </span>
+                <div className="flex items-center gap-2">
+                  <span
+                    className="font-mono text-[11px] px-1.5 py-0.5 rounded border"
+                    style={{
+                      borderColor:
+                        (labSubmissionStatus ?? msg.kind.status) === 'reviewed'
+                          ? 'var(--success)'
+                          : 'var(--info)',
+                      color:
+                        (labSubmissionStatus ?? msg.kind.status) === 'reviewed'
+                          ? 'var(--success)'
+                          : 'var(--info)',
+                    }}
+                  >
+                    {labSubmissionStatus ?? msg.kind.status}
+                  </span>
+                  {canReviewLab &&
+                    (labSubmissionStatus ?? msg.kind.status) !== 'reviewed' &&
+                    onReviewLabSubmission && (
+                      <button
+                        type="button"
+                        onClick={() => onReviewLabSubmission(msg)}
+                        className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border cursor-pointer"
+                        style={{ borderColor: 'var(--success)', color: 'var(--success)' }}
+                      >
+                        Mark reviewed
+                      </button>
+                    )}
+                </div>
+              </div>
+              <div className="whitespace-pre-wrap break-words">
+                {renderHighlightedText(msg.body, highlightQuery)}
               </div>
             </div>
           ) : (
@@ -266,17 +488,46 @@ export function MessageLine({
                 </button>
               )}
             </div>
-          ) : !isSystem && isSelf && msg.deliveryStatus === 'pending' ? (
-            <div className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--warning)' }}>
-              Pending transmission · queued locally for sync
+          ) : !isSystem && isSelf && (msg.deliveryStatus === 'pending' || msg.deliveryStatus === 'sending') ? (
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs tabular-nums" style={{ color: 'var(--warning)' }}>
+              <span>
+                {msg.deliveryStatus === 'sending'
+                  ? 'Sending over LAN…'
+                  : msg.retryCount && msg.retryCount > 0
+                    ? `Retrying (attempt ${msg.retryCount}/${MAX_AUTO_RETRY_ATTEMPTS})${msg.deliveryError ? ` · ${msg.deliveryError}` : ''}`
+                    : 'Pending transmission · queued locally'}
+              </span>
+              {msg.deliveryStatus === 'pending' && onRetryMessage && (
+                <button
+                  type="button"
+                  onClick={() => onRetryMessage(msg)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border cursor-pointer"
+                  style={{
+                    borderColor: 'var(--warning)',
+                    color: 'var(--warning)',
+                    backgroundColor: 'var(--surface)',
+                  }}
+                >
+                  <RotateCw className="w-3 h-3" />
+                  <span>Retry now</span>
+                </button>
+              )}
             </div>
           ) : (
             showDelivery &&
             !isSystem && (
-              <div className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--muted)' }}>
-                {msg.deliveryStatus === 'sent' && msg.deliveredTo === 0
-                  ? `sent to LAN broadcast · awaiting peers (0 of ${totalActive})`
-                  : `delivered to ${Math.min(msg.deliveredTo, totalActive)} of ${totalActive}`}
+              <div
+                className="mt-0.5 text-xs tabular-nums"
+                style={{
+                  color:
+                    msg.deliveryStatus === 'delivered' || msg.deliveredTo > 0
+                      ? 'var(--success)'
+                      : 'var(--muted)',
+                }}
+              >
+                {msg.deliveryStatus === 'delivered' || msg.deliveredTo > 0
+                  ? `Delivered · acknowledged by ${Math.min(msg.deliveredTo, totalActive)} of ${totalActive}`
+                  : `Sent to LAN · awaiting recipient ack (0 of ${totalActive})`}
               </div>
             )
           )}

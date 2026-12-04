@@ -861,8 +861,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "devchat-cli"
+version = "1.0.0"
+dependencies = [
+ "dirs 5.0.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "devchat-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rand",
  "serde",
@@ -870,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "devchat-crypto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -888,13 +899,17 @@ dependencies = [
 
 [[package]]
 name = "devchat-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "devchat-cli",
  "devchat-core",
  "devchat-crypto",
  "devchat-net",
  "devchat-store",
  "dirs 5.0.1",
+ "hex",
+ "rand",
  "serde",
  "serde_json",
  "tauri",
@@ -905,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "devchat-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "devchat-core",
  "if-addrs",
@@ -917,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "devchat-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "devchat-crypto",
  "rusqlite",

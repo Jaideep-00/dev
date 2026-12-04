@@ -1,12 +1,21 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { MAX_TEXT_MESSAGE_BYTES } from './types';
 import {
-  encryptRoomPayload,
+  IDENTITY_BACKUP_ITERATIONS,
+  IDENTITY_BACKUP_V1_FORMAT,
+  IDENTITY_BACKUP_V2_FORMAT,
+  computePublicKeyFingerprint,
   decryptRoomPayload,
+  encryptRoomPayload,
+  exportEncryptedIdentityBackup,
+  formatPublicKeyFingerprint,
+  generateIdentityKeypair,
   generateRoomKeyBase64,
+  importEncryptedIdentityBackup,
+  normalizePublicKeyFingerprint,
+  parsePublicKeyFingerprint,
   signPayload,
   verifyPayload,
-  generateIdentityKeypair,
 } from './crypto';
 
 describe('crypto - AES-GCM encryption/decryption', () => {
@@ -148,5 +157,134 @@ describe('crypto - ECDSA signing/verification', () => {
     const sig = await signPayload(identity.privateKeyJwk, payload);
     const valid = await verifyPayload(identity2.publicKeyJwk, payload, sig);
     expect(valid).toBe(false);
+  });
+});
+
+describe('crypto - Phase 8.1 versioned identity backup and public-key fingerprints', () => {
+  it('computes, normalizes, and formats full SHA-256 public-key fingerprints', async () => {
+    const identity = await generateIdentityKeypair('Alice');
+    const fp = await computePublicKeyFingerprint(identity.publicKeyJwk);
+    expect(fp).toMatch(/^[0-9a-f]{64}$/);
+    expect(fp.startsWith(identity.authorId)).toBe(true);
+    const formatted = formatPublicKeyFingerprint(fp);
+    expect(normalizePublicKeyFingerprint(formatted)).toBe(fp);
+    expect(parsePublicKeyFingerprint(formatted)).toBe(fp);
+    expect(parsePublicKeyFingerprint('too-short')).toBeNull();
+    expect(parsePublicKeyFingerprint('z'.repeat(64))).toBeNull();
+  });
+
+  it('exports v2 backup with 600k PBKDF2-SHA256 iterations, random salt/IV, and restores identically', async () => {
+    const identity = await generateIdentityKeypair('Backup Alice', '192.168.1.42:4000');
+    const passphrase = 'correct horse battery staple';
+
+    const backupA = await exportEncryptedIdentityBackup(identity, passphrase);
+    const backupB = await exportEncryptedIdentityBackup(identity, passphrase);
+
+    expect(backupA.format).toBe(IDENTITY_BACKUP_V2_FORMAT);
+    expect(backupA.version).toBe(2);
+    expect(backupA.kdf).toBe('PBKDF2-SHA256');
+    expect(backupA.hash).toBe('SHA-256');
+    expect(backupA.iterations).toBe(IDENTITY_BACKUP_ITERATIONS);
+    expect(backupA.iterations).toBe(600_000);
+    expect(backupA.cipher).toBe('AES-256-GCM');
+    expect(backupA.saltBase64).not.toBe(backupB.saltBase64);
+    expect(backupA.ivBase64).not.toBe(backupB.ivBase64);
+    expect(JSON.stringify(backupA)).not.toContain(identity.authorId);
+    expect(JSON.stringify(backupA)).not.toContain(String(identity.privateKeyJwk.d));
+
+    const restored = await importEncryptedIdentityBackup(backupA, passphrase);
+    expect(restored.authorId).toBe(identity.authorId);
+    expect(restored.displayName).toBe(identity.displayName);
+    expect(restored.privateKeyJwk.d).toBe(identity.privateKeyJwk.d);
+  });
+
+  it('preserves compatibility with legacy v1 backups (120k PBKDF2-SHA256)', async () => {
+    const identity = await generateIdentityKeypair('Legacy User');
+    const passphrase = 'legacy-passphrase-123';
+    const salt = new Uint8Array(16).fill(7);
+    const iv = new Uint8Array(12).fill(9);
+    const baseKey = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(passphrase),
+      'PBKDF2',
+      false,
+      ['deriveKey'],
+    );
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 120_000, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt'],
+    );
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        new TextEncoder().encode(JSON.stringify(identity)),
+      ),
+    );
+    const toB64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+    const legacyBackup = {
+      format: IDENTITY_BACKUP_V1_FORMAT,
+      saltBase64: toB64(salt),
+      ivBase64: toB64(iv),
+      ciphertextBase64: toB64(ct),
+      exportedAt: new Date().toISOString(),
+    };
+
+    const restored = await importEncryptedIdentityBackup(legacyBackup, passphrase);
+    expect(restored.authorId).toBe(identity.authorId);
+    expect(restored.displayName).toBe('Legacy User');
+  });
+
+  it('rejects wrong password, corrupted salt/IV/ciphertext, weak KDF parameters, unsupported versions, and mismatched identity binding', async () => {
+    const identity = await generateIdentityKeypair('Strict User');
+    const passphrase = 'strong-passphrase-99';
+    const backup = await exportEncryptedIdentityBackup(identity, passphrase);
+
+    await expect(importEncryptedIdentityBackup(backup, 'wrong-password')).rejects.toThrow(
+      /passphrase|corrupted/i,
+    );
+
+    await expect(
+      importEncryptedIdentityBackup({ ...backup, format: 'devchat-identity-backup-v99' }, passphrase),
+    ).rejects.toThrow(/unsupported/i);
+
+    await expect(
+      importEncryptedIdentityBackup({ ...backup, iterations: 50_000 }, passphrase),
+    ).rejects.toThrow(/KDF parameters/i);
+
+    await expect(
+      importEncryptedIdentityBackup({ ...backup, kdf: 'PBKDF2-SHA1' }, passphrase),
+    ).rejects.toThrow(/KDF/i);
+
+    await expect(
+      importEncryptedIdentityBackup(
+        { ...backup, saltBase64: Buffer.from(new Uint8Array(8)).toString('base64') },
+        passphrase,
+      ),
+    ).rejects.toThrow(/salt length/);
+
+    await expect(
+      importEncryptedIdentityBackup(
+        { ...backup, ivBase64: Buffer.from(new Uint8Array(8)).toString('base64') },
+        passphrase,
+      ),
+    ).rejects.toThrow(/IV length/);
+
+    await expect(
+      importEncryptedIdentityBackup(
+        { ...backup, ciphertextBase64: Buffer.from(new Uint8Array(8)).toString('base64') },
+        passphrase,
+      ),
+    ).rejects.toThrow(/ciphertext/);
+
+    // Encrypt a payload whose authorId does not match its publicKeyJwk.
+    const badIdentity = { ...identity, authorId: '0'.repeat(32) };
+    const forgedBackup = await exportEncryptedIdentityBackup(badIdentity, passphrase);
+    await expect(importEncryptedIdentityBackup(forgedBackup, passphrase)).rejects.toThrow(
+      /authorId does not match/i,
+    );
   });
 });

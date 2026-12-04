@@ -945,7 +945,7 @@ describe('Phase 6 failed-message delivery tracking and safe retry', () => {
     expect(senderRoom.localNextSeq).toBe(2);
     expect(Object.keys(senderRoom.messages)).toHaveLength(1);
 
-    // Successful retry transitions message to sent
+    // Successful local broadcast transitions message to sent (awaiting authenticated recipient ACK)
     senderRoom = applySendOutcomeToRoom(
       senderRoom,
       msgId,
@@ -959,7 +959,7 @@ describe('Phase 6 failed-message delivery tracking and safe retry', () => {
     );
     expect(senderRoom.messages[msgId].deliveryStatus).toBe('sent');
     expect(senderRoom.messages[msgId].deliveryError).toBeUndefined();
-    expect(senderRoom.messages[msgId].deliveredTo).toBe(2);
+    expect(senderRoom.messages[msgId].deliveredTo).toBe(0);
 
     // Duplicate delivery at receiver is safely rejected without duplicating history
     const receiverRoom = makeRoom({

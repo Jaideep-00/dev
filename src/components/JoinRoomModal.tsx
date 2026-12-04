@@ -1,12 +1,35 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { QrCode } from 'lucide-react';
+import {
+  formatPublicKeyFingerprint,
+  parsePublicKeyFingerprint,
+} from '../engine/crypto';
 import { parseJoinCode } from '../engine/joinCode';
+import { parseRoomInviteInput } from '../engine/qrInvite';
 import { DISCOVERABLE_LAN_ROOMS } from '../engine/seed';
+
+interface BarcodeDetectorLike {
+  detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>;
+}
+
+export interface PendingHostVerification {
+  requestId: string;
+  roomId: string;
+  roomName: string;
+  hostId: string;
+  hostDisplayName: string;
+  hostFingerprint: string;
+}
 
 interface JoinRoomModalProps {
   existingRoomIds: string[];
+  pendingHostVerification?: PendingHostVerification | null;
+  onConfirmHostVerification?: (requestId: string) => void;
+  onRejectHostVerification?: (requestId: string) => void;
   onJoin: (
     canonicalCode: string,
     manualAddr: string | null,
+    expectedHostFingerprint?: string | null,
   ) => Promise<
     | { ok: true; roomId: string }
     | { ok: false; kind: 'wrong-code' | 'not-found'; message: string; attemptsRemaining?: number }
@@ -14,13 +37,81 @@ interface JoinRoomModalProps {
   onCancel: () => void;
 }
 
-export function JoinRoomModal({ existingRoomIds, onJoin, onCancel }: JoinRoomModalProps) {
+export function JoinRoomModal({
+  existingRoomIds,
+  pendingHostVerification = null,
+  onConfirmHostVerification,
+  onRejectHostVerification,
+  onJoin,
+  onCancel,
+}: JoinRoomModalProps) {
   const [code, setCode] = useState('');
+  const [expectedFingerprint, setExpectedFingerprint] = useState('');
   const [showManual, setShowManual] = useState(false);
   const [manualAddr, setManualAddr] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnDetail, setWarnDetail] = useState<string | null>(null);
+  const [qrInput, setQrInput] = useState('');
+  const [qrStatus, setQrStatus] = useState<string | null>(null);
+  const qrFileRef = useRef<HTMLInputElement>(null);
+
+  const hasPlatformBarcodeScanner =
+    typeof window !== 'undefined' &&
+    'BarcodeDetector' in window;
+
+  function applyInviteInput(rawText: string) {
+    setError(null);
+    setQrStatus(null);
+    const parsed = parseRoomInviteInput(rawText);
+    if (!parsed.ok) {
+      setError(parsed.error);
+      return;
+    }
+    setCode(parsed.invite.groupedCode);
+    if (parsed.invite.hostFingerprint) {
+      setExpectedFingerprint(parsed.invite.hostFingerprint);
+    }
+    if (parsed.invite.hostAddr) {
+      setManualAddr(parsed.invite.hostAddr);
+      setShowManual(true);
+    }
+    setQrStatus(
+      `Loaded ${parsed.invite.fromQrUri ? 'QR invite' : 'join code'}${
+        parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''
+      }${parsed.invite.hostFingerprint ? ' (host fingerprint pinned)' : ''}.`,
+    );
+  }
+
+  async function handleQrImageSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !hasPlatformBarcodeScanner) return;
+    try {
+      const DetectorCtor = (
+        window as unknown as {
+          BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike;
+        }
+      ).BarcodeDetector;
+      if (!DetectorCtor) {
+        setError('QR scanning is not supported on this platform.');
+        return;
+      }
+      const bitmap = await createImageBitmap(file);
+      const detector = new DetectorCtor({ formats: ['qr_code'] });
+      const results = await detector.detect(bitmap);
+      bitmap.close?.();
+      const rawValue = results.find((r) => typeof r.rawValue === 'string' && r.rawValue.trim())?.rawValue;
+      if (!rawValue) {
+        setError('No readable QR code found in that image.');
+        return;
+      }
+      setQrInput(rawValue);
+      applyInviteInput(rawValue);
+    } catch {
+      setError('Could not scan QR image on this platform.');
+    }
+  }
 
   const availableHints = DISCOVERABLE_LAN_ROOMS.filter(
     (r) => !existingRoomIds.includes(r.roomId),
@@ -37,13 +128,28 @@ export function JoinRoomModal({ existingRoomIds, onJoin, onCancel }: JoinRoomMod
       return;
     }
 
+    let normalizedFp: string | null = null;
+    if (expectedFingerprint.trim()) {
+      normalizedFp = parsePublicKeyFingerprint(expectedFingerprint);
+      if (!normalizedFp) {
+        setError(
+          'Host public-key fingerprint must be 64 hex characters (SHA-256; colons/spaces allowed).',
+        );
+        return;
+      }
+    }
+
     if (showManual && manualAddr.trim() && !manualAddr.includes(':')) {
       setError('Enter host IP and port, e.g. 192.168.1.58:4000.');
       return;
     }
 
     setSearching(true);
-    const res = await onJoin(parsed.canonical, showManual && manualAddr.trim() ? manualAddr.trim() : null);
+    const res = await onJoin(
+      parsed.canonical,
+      showManual && manualAddr.trim() ? manualAddr.trim() : null,
+      normalizedFp,
+    );
     setSearching(false);
 
     if (!res.ok) {
@@ -64,8 +170,65 @@ export function JoinRoomModal({ existingRoomIds, onJoin, onCancel }: JoinRoomMod
         <div>
           <h1 className="text-[20px] font-semibold m-0 mb-1">Join room</h1>
           <p className="text-sm m-0" style={{ color: 'var(--muted)' }}>
-            Enter a 12-character code from a teammate with Invite Mode open, or open DevChat in a second browser tab to test live multi-tab PAKE joining.
+            Enter a 12-character code, paste an invite QR URI (`devchat://join?...`), or scan a QR image where supported. Host approval still applies.
           </p>
+        </div>
+
+        <div
+          className="p-3 rounded-[4px] border space-y-2 text-xs"
+          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
+              <span>Import or scan invite QR</span>
+            </span>
+            {hasPlatformBarcodeScanner && (
+              <>
+                <input
+                  ref={qrFileRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => void handleQrImageSelected(e)}
+                />
+                <button
+                  type="button"
+                  onClick={() => qrFileRef.current?.click()}
+                  className="px-2.5 py-1 rounded-[4px] border text-xs font-semibold cursor-pointer"
+                  style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+                >
+                  Scan QR image
+                </button>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={qrInput}
+              onChange={(e) => setQrInput(e.target.value)}
+              placeholder="Paste devchat://join?code=...&fp=..."
+              className="flex-1 h-8 px-2.5 rounded-[4px] border font-mono text-[11px]"
+              style={{
+                backgroundColor: 'var(--surface)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => applyInviteInput(qrInput)}
+              disabled={!qrInput.trim()}
+              className="px-3 h-8 rounded-[4px] border text-xs font-semibold cursor-pointer disabled:opacity-50"
+              style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+            >
+              Load URI
+            </button>
+          </div>
+          {qrStatus && (
+            <div style={{ color: 'var(--success)' }}>{qrStatus}</div>
+          )}
         </div>
 
         <label className="block space-y-1.5">
@@ -90,9 +253,81 @@ export function JoinRoomModal({ existingRoomIds, onJoin, onCancel }: JoinRoomMod
           )}
         </label>
 
-        {searching && (
+        <label className="block space-y-1.5">
+          <span className="block text-sm font-semibold">
+            Expected host public-key fingerprint (optional SHA-256)
+          </span>
+          <input
+            type="text"
+            value={expectedFingerprint}
+            onChange={(e) => setExpectedFingerprint(e.target.value)}
+            placeholder="Paste 64-hex host fingerprint to pin before joining"
+            className="w-full h-9 px-3 rounded-[4px] border font-mono text-xs"
+            style={{
+              backgroundColor: 'var(--bg)',
+              borderColor: 'var(--border)',
+              color: 'var(--text)',
+            }}
+          />
+          <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+            Leave blank to inspect and verify the host fingerprint interactively after host approval.
+          </span>
+        </label>
+
+        {pendingHostVerification && (
+          <div
+            role="region"
+            aria-label="Verify host public-key fingerprint"
+            className="p-3.5 rounded-[4px] border space-y-2 text-xs"
+            style={{
+              backgroundColor: 'var(--bg)',
+              borderColor: 'var(--warning)',
+              color: 'var(--text)',
+            }}
+          >
+            <div className="font-semibold" style={{ color: 'var(--warning)' }}>
+              Verify host identity before admitting room keys
+            </div>
+            <div>
+              <span className="font-semibold">{pendingHostVerification.roomName}</span>
+              <span style={{ color: 'var(--muted)' }}>
+                {' '}
+                · Host: {pendingHostVerification.hostDisplayName} ({pendingHostVerification.hostId})
+              </span>
+            </div>
+            <div
+              className="p-2 rounded-[4px] border font-mono text-[11px] break-all"
+              style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+            >
+              {formatPublicKeyFingerprint(pendingHostVerification.hostFingerprint)}
+            </div>
+            <p className="m-0 text-[11px]" style={{ color: 'var(--muted)' }}>
+              Compare this SHA-256 public-key fingerprint with your room owner. Display names alone are not trusted.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onRejectHostVerification?.(pendingHostVerification.requestId)}
+                className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+              >
+                Reject host
+              </button>
+              <button
+                type="button"
+                onClick={() => onConfirmHostVerification?.(pendingHostVerification.requestId)}
+                className="px-3 py-1.5 text-xs font-semibold rounded-[4px] cursor-pointer"
+                style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+              >
+                Trust fingerprint & join
+              </button>
+            </div>
+          </div>
+        )}
+
+        {searching && !pendingHostVerification && (
           <p role="status" className="text-xs m-0" style={{ color: 'var(--info)' }}>
-            Searching local WiFi via mDNS and BroadcastChannel for an open PAKE invite…
+            Sent PAKE join proof over LAN. Waiting for host approval on the owner’s device…
           </p>
         )}
 

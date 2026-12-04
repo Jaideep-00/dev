@@ -41,12 +41,22 @@ pub struct NativeIdentityKeypair {
     pub secret_key_hex: String,
 }
 
+pub const BACKUP_KDF_ITERATIONS: u32 = 600_000;
+const MIN_BACKUP_KDF_ITERATIONS: u32 = 120_000;
+const MAX_BACKUP_KDF_ITERATIONS: u32 = 5_000_000;
+
+fn default_backup_cipher() -> String {
+    "XChaCha20-Poly1305".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncryptedBackupEnvelope {
     pub version: u8,
     pub kdf: String,
     pub iterations: u32,
+    #[serde(default = "default_backup_cipher")]
+    pub cipher: String,
     pub salt_base64: String,
     pub nonce_base64: String,
     pub ciphertext_base64: String,
@@ -186,14 +196,21 @@ pub fn export_encrypted_backup(
     plaintext: &[u8],
     passphrase: &str,
 ) -> Result<EncryptedBackupEnvelope, CryptoError> {
-    const ITERATIONS: u32 = 150_000;
+    if passphrase.is_empty() {
+        return Err(CryptoError::InvalidBackup);
+    }
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut salt);
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
 
     let mut derived = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, ITERATIONS, &mut derived);
+    pbkdf2::pbkdf2_hmac::<Sha256>(
+        passphrase.as_bytes(),
+        &salt,
+        BACKUP_KDF_ITERATIONS,
+        &mut derived,
+    );
 
     let cipher =
         XChaCha20Poly1305::new_from_slice(&derived).map_err(|_| CryptoError::InvalidKey)?;
@@ -204,16 +221,17 @@ pub fn export_encrypted_backup(
             XNonce::from_slice(&nonce_bytes),
             Payload {
                 msg: plaintext,
-                aad: b"devchat-identity-backup-v1",
+                aad: b"devchat-identity-backup-v2",
             },
         )
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
     let b64 = base64::engine::general_purpose::STANDARD;
     Ok(EncryptedBackupEnvelope {
-        version: 1,
+        version: 2,
         kdf: "PBKDF2-HMAC-SHA256".to_string(),
-        iterations: ITERATIONS,
+        iterations: BACKUP_KDF_ITERATIONS,
+        cipher: "XChaCha20-Poly1305".to_string(),
         salt_base64: b64.encode(salt),
         nonce_base64: b64.encode(nonce_bytes),
         ciphertext_base64: b64.encode(ct),
@@ -224,9 +242,23 @@ pub fn restore_encrypted_backup(
     envelope: &EncryptedBackupEnvelope,
     passphrase: &str,
 ) -> Result<Vec<u8>, CryptoError> {
-    if envelope.version != 1 {
+    if passphrase.is_empty() {
         return Err(CryptoError::InvalidBackup);
     }
+    let aad: &[u8] = match envelope.version {
+        1 => b"devchat-identity-backup-v1",
+        2 => b"devchat-identity-backup-v2",
+        _ => return Err(CryptoError::InvalidBackup),
+    };
+    if envelope.kdf != "PBKDF2-HMAC-SHA256" || envelope.cipher != "XChaCha20-Poly1305" {
+        return Err(CryptoError::InvalidBackup);
+    }
+    if envelope.iterations < MIN_BACKUP_KDF_ITERATIONS
+        || envelope.iterations > MAX_BACKUP_KDF_ITERATIONS
+    {
+        return Err(CryptoError::InvalidBackup);
+    }
+
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64
         .decode(&envelope.salt_base64)
@@ -238,7 +270,7 @@ pub fn restore_encrypted_backup(
         .decode(&envelope.ciphertext_base64)
         .map_err(|_| CryptoError::InvalidBackup)?;
 
-    if nonce_bytes.len() != 24 {
+    if salt.len() != 16 || nonce_bytes.len() != 24 || ct.len() < 16 {
         return Err(CryptoError::InvalidBackup);
     }
 
@@ -257,10 +289,7 @@ pub fn restore_encrypted_backup(
     cipher
         .decrypt(
             XNonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: &ct,
-                aad: b"devchat-identity-backup-v1",
-            },
+            Payload { msg: &ct, aad },
         )
         .map_err(|_| CryptoError::DecryptionFailed)
 }
@@ -296,8 +325,41 @@ mod tests {
     #[test]
     fn backup_export_and_restore() {
         let env = export_encrypted_backup(b"secret-identity-json", "hunter2-strong").unwrap();
+        assert_eq!(env.version, 2);
+        assert_eq!(env.iterations, BACKUP_KDF_ITERATIONS);
+        assert_eq!(env.kdf, "PBKDF2-HMAC-SHA256");
+
         let restored = restore_encrypted_backup(&env, "hunter2-strong").unwrap();
         assert_eq!(restored, b"secret-identity-json");
         assert!(restore_encrypted_backup(&env, "wrong-passphrase").is_err());
+
+        // Unsupported versions, weak KDF iterations, and corrupted salt/nonce/ciphertext fail
+        let mut bad_ver = env.clone();
+        bad_ver.version = 99;
+        assert!(matches!(
+            restore_encrypted_backup(&bad_ver, "hunter2-strong"),
+            Err(CryptoError::InvalidBackup)
+        ));
+
+        let mut weak_iter = env.clone();
+        weak_iter.iterations = 1_000;
+        assert!(matches!(
+            restore_encrypted_backup(&weak_iter, "hunter2-strong"),
+            Err(CryptoError::InvalidBackup)
+        ));
+
+        let mut bad_salt = env.clone();
+        bad_salt.salt_base64 = "AAAA".to_string();
+        assert!(matches!(
+            restore_encrypted_backup(&bad_salt, "hunter2-strong"),
+            Err(CryptoError::InvalidBackup)
+        ));
+
+        let mut tampered_ct = env.clone();
+        tampered_ct.ciphertext_base64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 32]);
+        assert!(matches!(
+            restore_encrypted_backup(&tampered_ct, "hunter2-strong"),
+            Err(CryptoError::DecryptionFailed)
+        ));
     }
 }

@@ -29,6 +29,8 @@ export interface PacketGuardOptions {
   syncWindowMs?: number;
   controlMaxPerWindow?: number;
   controlWindowMs?: number;
+  fileMaxPerWindow?: number;
+  fileWindowMs?: number;
   maxReplayCacheEntries?: number;
   maxTrackedSenders?: number;
 }
@@ -44,6 +46,7 @@ interface SenderState {
   join: CounterWindow;
   sync: CounterWindow;
   control: CounterWindow;
+  file: CounterWindow;
 }
 
 interface ReplayEntry {
@@ -62,6 +65,8 @@ const DEFAULT_OPTIONS: Required<PacketGuardOptions> = {
   syncWindowMs: 10_000,
   controlMaxPerWindow: 12,
   controlWindowMs: 10_000,
+  fileMaxPerWindow: 160,
+  fileWindowMs: 5_000,
   maxReplayCacheEntries: 4096,
   maxTrackedSenders: 512,
 };
@@ -175,6 +180,7 @@ export class NetworkPacketGuard {
       join: { windowStartMs: nowMs, count: 0 },
       sync: { windowStartMs: nowMs, count: 0 },
       control: { windowStartMs: nowMs, count: 0 },
+      file: { windowStartMs: nowMs, count: 0 },
     };
     this.senders.set(senderId, fresh);
     return fresh;
@@ -210,6 +216,10 @@ export class NetworkPacketGuard {
       case 'member_joined':
       case 'join_accept':
       case 'join_reject':
+      case 'localhost_share_request':
+      case 'localhost_share_response':
+      case 'localhost_share_revoke':
+      case 'lab_control':
         return bumpWindow(
           state.control,
           nowMs,
@@ -217,7 +227,18 @@ export class NetworkPacketGuard {
           this.opts.controlMaxPerWindow,
         );
       case 'data':
+      case 'message_ack':
         return true;
+      case 'file_accept':
+      case 'file_chunk_req':
+      case 'file_chunk':
+      case 'file_cancel':
+        return bumpWindow(
+          state.file,
+          nowMs,
+          this.opts.fileWindowMs,
+          this.opts.fileMaxPerWindow,
+        );
     }
   }
 
@@ -268,6 +289,42 @@ export class NetworkPacketGuard {
         break;
       case 'hello':
         return true;
+      case 'message_ack':
+        key = `ma:${pkt.roomId}:${pkt.senderId}:${pkt.messageId}`;
+        ttlMs = 2_000;
+        break;
+      case 'file_accept':
+        key = `fa:${pkt.roomId}:${pkt.senderId}:${pkt.fileId}`;
+        ttlMs = 15_000;
+        break;
+      case 'file_cancel':
+        key = `fc:${pkt.roomId}:${pkt.senderId}:${pkt.fileId}`;
+        ttlMs = 10_000;
+        break;
+      case 'file_chunk_req':
+        key = `fcr:${pkt.roomId}:${pkt.senderId}:${pkt.fileId}:${pkt.chunkIndices.join(',')}`;
+        ttlMs = 1_500;
+        break;
+      case 'file_chunk':
+        key = `fch:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.fileId}:${pkt.chunkIndex}:${pkt.ivBase64}`;
+        ttlMs = 3_000;
+        break;
+      case 'localhost_share_request':
+        key = `lsr:${pkt.roomId}:${pkt.senderId}:${pkt.shareId}`;
+        ttlMs = 30_000;
+        break;
+      case 'localhost_share_response':
+        key = `lsp:${pkt.roomId}:${pkt.senderId}:${pkt.shareId}:${pkt.approved}`;
+        ttlMs = 15_000;
+        break;
+      case 'localhost_share_revoke':
+        key = `lsv:${pkt.roomId}:${pkt.senderId}:${pkt.shareId}`;
+        ttlMs = 15_000;
+        break;
+      case 'lab_control':
+        key = `lc:${pkt.roomId}:${pkt.senderId}:${pkt.action}:${pkt.signatureHex.slice(0, 16)}`;
+        ttlMs = 2_000;
+        break;
     }
 
     if (!key) return true;

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import {
+  computePublicKeyFingerprint,
   decryptRoomPayload,
   encryptRoomPayload,
   generateIdentityKeypair,
@@ -10,6 +11,7 @@ import {
   applyKeyRotation,
   buildJoinAcceptPacket,
   buildKeyRotationPacket,
+  createHostJoinApproval,
   createJoinRequest,
   createSyncRequest,
   matchJoinRequest,
@@ -166,10 +168,18 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
     expect(match.status).toBe('ok');
     if (match.status !== 'ok') throw new Error('expected an open room');
 
+    const approval = await createHostJoinApproval({
+      room: match.room,
+      hostIdentity: host,
+      request,
+      nowMs: NOW,
+    });
     const accept = await buildJoinAcceptPacket({
       room: match.room,
       senderIdentity: host,
       request,
+      approval,
+      nowMs: NOW,
     });
     expect(validateLanWirePacket(accept)).toBe(true);
 
@@ -177,6 +187,7 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
       identity: bob,
       packet: accept,
       localJoinCode: joinCode,
+      expectedHostFingerprint: await computePublicKeyFingerprint(host.publicKeyJwk),
       expectedRequestId: request.requestId,
       nowMs: NOW,
     });
@@ -534,10 +545,18 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
     });
     expect(match.status).toBe('ok');
     if (match.status !== 'ok') throw new Error('expected an open room');
+    const approval = await createHostJoinApproval({
+      room: match.room,
+      hostIdentity: host,
+      request,
+      nowMs: NOW,
+    });
     const accept = await buildJoinAcceptPacket({
       room: match.room,
       senderIdentity: host,
       request,
+      approval,
+      nowMs: NOW,
     });
     const acceptSerialized = JSON.stringify(accept);
     expect(acceptSerialized).not.toContain(roomKey);

@@ -2,6 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use devchat_cli::{
+    default_cli_bridge_path, validate_cli_file_path, CliBridgeDescriptor, CliSendRequest,
+    CliSendResponse, MAX_ROOM_SELECTOR_BYTES,
+};
+use devchat_core::safety::sanitize_windows_filename;
 use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_crypto::dpapi::is_dpapi_active;
 use devchat_net::{
@@ -9,8 +15,11 @@ use devchat_net::{
     DEVCHAT_LAN_UDP_PORT, MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
+use rand::RngCore;
 use serde::Serialize;
 use tauri::{Emitter, State};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -18,12 +27,73 @@ const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_AUTHOR_NAME_BYTES: usize = 128;
 const MAX_FTS_BODY_BYTES: usize = 64 * 1024;
 const MAX_SEARCH_QUERY_BYTES: usize = 256;
+const MAX_PENDING_CLI_FILES: usize = 8;
+
+#[derive(Debug, Clone)]
+struct StagedCliFile {
+    request_id: String,
+    room: String,
+    file_path: PathBuf,
+    sanitized_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliFileOfferEvent {
+    request_id: String,
+    room: String,
+    sanitized_name: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliStagedFilePayload {
+    request_id: String,
+    room: String,
+    sanitized_name: String,
+    size: u64,
+    bytes_base64: String,
+}
 
 struct AppState {
     store: Mutex<Result<LocalStore, String>>,
     db_path: PathBuf,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
+    pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn validate_localhost_share_config(
+    port: u16,
+    duration_minutes: u32,
+    bind_all_interfaces: bool,
+    approved: bool,
+) -> Result<(), String> {
+    if !approved {
+        return Err("Explicit host approval is required before sharing localhost.".to_string());
+    }
+    if bind_all_interfaces {
+        return Err("Binding all interfaces (0.0.0.0) is forbidden; only loopback/scoped LAN sharing is allowed.".to_string());
+    }
+    if port < 1024 {
+        return Err("Privileged ports (< 1024) cannot be shared.".to_string());
+    }
+    if duration_minutes == 0 || duration_minutes > 120 {
+        return Err("Share duration must be between 1 and 120 minutes.".to_string());
+    }
+    Ok(())
 }
 
 fn with_store<T>(
@@ -260,6 +330,202 @@ async fn broadcast_lan_packet(
     }
 }
 
+#[tauri::command]
+fn take_cli_staged_file(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<CliStagedFilePayload, String> {
+    validate_identifier(&request_id, "CLI Request ID")?;
+    let entry = {
+        let mut guard = state
+            .pending_cli_files
+            .lock()
+            .map_err(|_| "CLI queue lock error.".to_string())?;
+        let idx = guard
+            .iter()
+            .position(|item| item.request_id == request_id)
+            .ok_or_else(|| "CLI staged file request not found or expired.".to_string())?;
+        guard.remove(idx)
+    };
+    let canonical = validate_cli_file_path(&entry.file_path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&canonical).map_err(|e| format!("Unable to read CLI file: {e}"))?;
+    Ok(CliStagedFilePayload {
+        request_id: entry.request_id,
+        room: entry.room,
+        sanitized_name: entry.sanitized_name,
+        size: bytes.len() as u64,
+        bytes_base64: BASE64.encode(&bytes),
+    })
+}
+
+#[tauri::command]
+async fn validate_localhost_share(
+    port: u16,
+    duration_minutes: u32,
+    bind_all_interfaces: bool,
+    approved: bool,
+) -> Result<bool, String> {
+    validate_localhost_share_config(port, duration_minutes, bind_all_interfaces, approved)?;
+    let connect = tokio::time::timeout(
+        std::time::Duration::from_millis(600),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await;
+    match connect {
+        Ok(Ok(_stream)) => Ok(true),
+        _ => Err(format!(
+            "No local development server responded on 127.0.0.1:{port}."
+        )),
+    }
+}
+
+async fn run_authenticated_cli_bridge(
+    app_handle: tauri::AppHandle,
+    pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
+) {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        return;
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return;
+    };
+
+    let mut token_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut token_bytes);
+    let expected_token = hex::encode(token_bytes);
+
+    let bridge_path = default_cli_bridge_path();
+    if let Some(parent) = bridge_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let descriptor = CliBridgeDescriptor {
+        port: local_addr.port(),
+        token: expected_token.clone(),
+        pid: std::process::id(),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&descriptor) {
+        let _ = std::fs::write(&bridge_path, json);
+    }
+
+    loop {
+        let Ok((mut stream, _peer)) = listener.accept().await else {
+            break;
+        };
+        let expected = expected_token.clone();
+        let queue = Arc::clone(&pending_cli_files);
+        let emitter = app_handle.clone();
+
+        tokio::spawn(async move {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut stream).take(16 * 1024);
+            let resp = match reader.read_line(&mut line).await {
+                Ok(n) if n > 0 => match serde_json::from_str::<CliSendRequest>(line.trim()) {
+                    Ok(req) => {
+                        if !constant_time_eq(req.token.as_bytes(), expected.as_bytes()) {
+                            CliSendResponse {
+                                ok: false,
+                                message: "Unauthorized CLI token.".to_string(),
+                                request_id: None,
+                                sanitized_name: None,
+                            }
+                        } else if req.room.trim().is_empty()
+                            || req.room.len() > MAX_ROOM_SELECTOR_BYTES
+                            || req.room.chars().any(|c| c.is_control())
+                        {
+                            CliSendResponse {
+                                ok: false,
+                                message: "Invalid room selector.".to_string(),
+                                request_id: None,
+                                sanitized_name: None,
+                            }
+                        } else {
+                            match validate_cli_file_path(Path::new(&req.file_path)) {
+                                Ok(canonical) => {
+                                    let raw_name = canonical
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("cli-file");
+                                    let sanitized = sanitize_windows_filename(raw_name);
+                                    let size = std::fs::metadata(&canonical)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    let mut req_bytes = [0u8; 16];
+                                    rand::thread_rng().fill_bytes(&mut req_bytes);
+                                    let request_id = hex::encode(req_bytes);
+
+                                    let mut queued = false;
+                                    if let Ok(mut guard) = queue.lock() {
+                                        if guard.len() >= MAX_PENDING_CLI_FILES {
+                                            guard.remove(0);
+                                        }
+                                        guard.push(StagedCliFile {
+                                            request_id: request_id.clone(),
+                                            room: req.room.trim().to_string(),
+                                            file_path: canonical,
+                                            sanitized_name: sanitized.clone(),
+                                        });
+                                        queued = true;
+                                    }
+
+                                    if queued {
+                                        let _ = emitter.emit(
+                                            "devchat://cli-file-offer",
+                                            CliFileOfferEvent {
+                                                request_id: request_id.clone(),
+                                                room: req.room.trim().to_string(),
+                                                sanitized_name: sanitized.clone(),
+                                                size,
+                                            },
+                                        );
+                                        CliSendResponse {
+                                            ok: true,
+                                            message: "Queued for confirmation in DevChat desktop."
+                                                .to_string(),
+                                            request_id: Some(request_id),
+                                            sanitized_name: Some(sanitized),
+                                        }
+                                    } else {
+                                        CliSendResponse {
+                                            ok: false,
+                                            message: "Failed to stage CLI file.".to_string(),
+                                            request_id: None,
+                                            sanitized_name: None,
+                                        }
+                                    }
+                                }
+                                Err(err) => CliSendResponse {
+                                    ok: false,
+                                    message: err.to_string(),
+                                    request_id: None,
+                                    sanitized_name: None,
+                                },
+                            }
+                        }
+                    }
+                    Err(_) => CliSendResponse {
+                        ok: false,
+                        message: "Malformed CLI request JSON.".to_string(),
+                        request_id: None,
+                        sanitized_name: None,
+                    },
+                },
+                _ => CliSendResponse {
+                    ok: false,
+                    message: "Empty or oversized CLI request.".to_string(),
+                    request_id: None,
+                    sanitized_name: None,
+                },
+            };
+
+            if let Ok(mut out) = serde_json::to_vec(&resp) {
+                out.push(b'\n');
+                let _ = stream.write_all(&out).await;
+                let _ = stream.flush().await;
+            }
+        });
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path = default_db_path();
@@ -270,6 +536,8 @@ pub fn run() {
     let lan_mesh_setup = Arc::clone(&lan_mesh);
     let lan_mesh_error = Arc::new(RwLock::new(None));
     let lan_mesh_error_setup = Arc::clone(&lan_mesh_error);
+    let pending_cli_files = Arc::new(Mutex::new(Vec::new()));
+    let cli_queue_setup = Arc::clone(&pending_cli_files);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -278,9 +546,14 @@ pub fn run() {
             db_path,
             lan_mesh,
             lan_mesh_error,
+            pending_cli_files,
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            let cli_app_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                run_authenticated_cli_bridge(cli_app_handle, cli_queue_setup).await;
+            });
             tauri::async_runtime::spawn(async move {
                 let emitter = app_handle.clone();
                 match LanMeshHandle::start(move |packet_json, source_addr| {
@@ -315,7 +588,9 @@ pub fn run() {
             index_message_fts,
             search_room_fts,
             delete_room_fts,
-            broadcast_lan_packet
+            broadcast_lan_packet,
+            take_cli_staged_file,
+            validate_localhost_share
         ])
         .run(tauri::generate_context!())
         .expect("error while running DevChat Windows desktop application");
@@ -373,5 +648,19 @@ mod tests {
             "x".repeat(MAX_UDP_PACKET_BYTES)
         );
         assert!(validate_outbound_lan_json(&oversized).is_err());
+    }
+
+    #[test]
+    fn enforces_cli_constant_time_token_and_localhost_share_bounds() {
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        assert!(validate_localhost_share_config(3000, 15, false, true).is_ok());
+        assert!(validate_localhost_share_config(80, 15, false, true).is_err());
+        assert!(validate_localhost_share_config(3000, 0, false, true).is_err());
+        assert!(validate_localhost_share_config(3000, 180, false, true).is_err());
+        assert!(validate_localhost_share_config(3000, 15, true, true).is_err());
+        assert!(validate_localhost_share_config(3000, 15, false, false).is_err());
     }
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import {
+  computePublicKeyFingerprint,
   decryptRoomPayload,
   encryptRoomPayload,
   generateIdentityKeypair,
@@ -8,16 +9,19 @@ import {
 import { generateJoinCode, parseJoinCode } from './joinCode';
 import { validateLanWirePacket } from './lanChannel';
 import {
+  HOST_APPROVAL_TTL_MS,
   JOIN_REQUEST_MAX_SKEW_MS,
   applyKeyRotation,
   buildJoinAcceptPacket,
   buildJoinRejectPacket,
   buildKeyRotationPacket,
   buildMemberJoinedPacket,
+  createHostJoinApproval,
   createJoinRequest,
   createSyncRequest,
   matchJoinRequest,
   verifyAndUnwrapJoinAccept,
+  verifyHostJoinApproval,
   verifyJoinRejectPacket,
   verifyKeyRotation,
   verifyMemberJoined,
@@ -99,6 +103,7 @@ function flipBase64Byte(value: string): string {
 
 describe('keyExchangePackets - join flow integration', () => {
   let host: LocalIdentity;
+  let hostFingerprint: string;
   let bob: LocalIdentity;
   let carol: LocalIdentity;
   let mallory: LocalIdentity;
@@ -108,6 +113,7 @@ describe('keyExchangePackets - join flow integration', () => {
 
   beforeAll(async () => {
     host = await generateIdentityKeypair('Host');
+    hostFingerprint = await computePublicKeyFingerprint(host.publicKeyJwk);
     bob = await generateIdentityKeypair('Bob');
     carol = await generateIdentityKeypair('Carol');
     mallory = await generateIdentityKeypair('Mallory');
@@ -143,13 +149,21 @@ describe('keyExchangePackets - join flow integration', () => {
     expect(match.status).toBe('ok');
     if (match.status !== 'ok') throw new Error('expected an open room');
 
+    const approval = await createHostJoinApproval({
+      room: match.room,
+      hostIdentity: host,
+      request,
+      nowMs: NOW,
+    });
     const accept = await buildJoinAcceptPacket({
       room: match.room,
       senderIdentity: host,
       request,
+      approval,
+      nowMs: NOW,
     });
     expect(validateLanWirePacket(accept)).toBe(true);
-    return { request, accept };
+    return { request, approval, accept };
   }
 
   it('joins successfully and installs a working current-epoch key', async () => {
@@ -159,6 +173,7 @@ describe('keyExchangePackets - join flow integration', () => {
       identity: bob,
       packet: accept,
       localJoinCode: joinCode,
+      expectedHostFingerprint: hostFingerprint,
       expectedRequestId: request.requestId,
       nowMs: NOW,
     });
@@ -219,6 +234,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: carol,
         packet: accept,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -232,6 +248,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: accept,
         localJoinCode: generateJoinCode(),
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -241,6 +258,7 @@ describe('keyExchangePackets - join flow integration', () => {
   it('rejects a host that does not prove knowledge of the join code', async () => {
     const { request, accept } = await buildAccept('req-fake-host');
     const fakeHost = await generateIdentityKeypair('Fake Host');
+    const fakeHostFingerprint = await computePublicKeyFingerprint(fakeHost.publicKeyJwk);
     const fakeRoom = makeRoom({
       owner: fakeHost,
       members: [fakeHost, bob],
@@ -248,16 +266,25 @@ describe('keyExchangePackets - join flow integration', () => {
       roomKeyBase64: generateRoomKeyBase64(),
       roomId: room.roomId,
     });
+    const fakeApproval = await createHostJoinApproval({
+      room: fakeRoom,
+      hostIdentity: fakeHost,
+      request,
+      nowMs: NOW,
+    });
     const fakeAccept = await buildJoinAcceptPacket({
       room: fakeRoom,
       senderIdentity: fakeHost,
       request,
+      approval: fakeApproval,
+      nowMs: NOW,
     });
     await expect(
       verifyAndUnwrapJoinAccept({
         identity: bob,
         packet: fakeAccept,
         localJoinCode: joinCode,
+        expectedHostFingerprint: fakeHostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -268,6 +295,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: accept,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -289,6 +317,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: tamperedCiphertext,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -303,6 +332,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: tamperedMetadata,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -314,6 +344,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: tamperedSignature,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -325,6 +356,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: tamperedProof,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: request.requestId,
         nowMs: NOW,
       }),
@@ -338,6 +370,7 @@ describe('keyExchangePackets - join flow integration', () => {
         identity: bob,
         packet: accept,
         localJoinCode: joinCode,
+        expectedHostFingerprint: hostFingerprint,
         expectedRequestId: 'some-other-request',
         nowMs: NOW,
       }),
@@ -491,13 +524,21 @@ describe('keyExchangePackets - join flow integration', () => {
       requestId: 'req-binding',
       timestampMs: NOW,
     });
+    const approval = await createHostJoinApproval({
+      room,
+      hostIdentity: host,
+      request,
+      nowMs: NOW,
+    });
     await expect(
       buildJoinAcceptPacket({
         room,
         senderIdentity: host,
         request: { ...request, senderId: carol.authorId },
+        approval,
+        nowMs: NOW,
       }),
-    ).rejects.toThrow(/does not match/);
+    ).rejects.toThrow(/approval|does not match/i);
 
     await expect(
       createJoinRequest({
@@ -823,5 +864,165 @@ describe('keyExchangePackets - member announcements', () => {
         member: { ...member, id: 'wrong-id' },
       }),
     ).rejects.toThrow(/does not match/);
+  });
+});
+
+describe('keyExchangePackets - Phase 8.2 explicit host join approval and fingerprint binding', () => {
+  it('enforces approval presence, TTL expiry, single-use replay prevention, key/room/epoch binding, and host fingerprint verification', async () => {
+    const host = await generateIdentityKeypair('Host');
+    const hostFp = await computePublicKeyFingerprint(host.publicKeyJwk);
+    const impersonator = await generateIdentityKeypair('Host');
+    const bob = await generateIdentityKeypair('Bob');
+    const carol = await generateIdentityKeypair('Carol');
+    const code = generateJoinCode();
+    const key = generateRoomKeyBase64();
+    const room = makeRoom({ owner: host, members: [host], joinCode: code, roomKeyBase64: key });
+
+    const req = await createJoinRequest({
+      identity: bob,
+      canonicalCode: code,
+      requestId: 'req-phase8-1',
+      timestampMs: NOW,
+    });
+
+    const approval = await createHostJoinApproval({
+      room,
+      hostIdentity: host,
+      request: req,
+      nowMs: NOW,
+    });
+    await expect(
+      verifyHostJoinApproval({ room, request: req, approval, nowMs: NOW }),
+    ).resolves.toBeUndefined();
+
+    // Expired approval rejected.
+    await expect(
+      buildJoinAcceptPacket({
+        room,
+        senderIdentity: host,
+        request: req,
+        approval,
+        nowMs: NOW + HOST_APPROVAL_TTL_MS + 1,
+      }),
+    ).rejects.toThrow(/expired/);
+
+    // Forged signature or wrong key rejected.
+    await expect(
+      verifyHostJoinApproval({
+        room,
+        request: req,
+        approval: { ...approval, approvalSignatureHex: '0'.repeat(128) },
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/signature/);
+
+    const forgedApproval = await createHostJoinApproval({
+      room: { ...room, ownerId: impersonator.authorId, members: { [impersonator.authorId]: makeMember(impersonator, 'owner') } },
+      hostIdentity: impersonator,
+      request: req,
+      nowMs: NOW,
+    });
+    await expect(
+      buildJoinAcceptPacket({
+        room,
+        senderIdentity: host,
+        request: req,
+        approval: forgedApproval,
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/room owner/);
+
+    // Altered room, epoch, requesterId, or requester key rejected.
+    await expect(
+      verifyHostJoinApproval({
+        room: { ...room, roomId: 'other-room' },
+        request: req,
+        approval,
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/room/i);
+
+    await expect(
+      verifyHostJoinApproval({
+        room: { ...room, currentEpoch: 2 },
+        request: req,
+        approval,
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/epoch/i);
+
+    await expect(
+      verifyHostJoinApproval({
+        room,
+        request: { ...req, publicKeyJwk: carol.publicKeyJwk },
+        approval,
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/public key/i);
+
+    // Replay of consumed approval requestId rejected.
+    const consumed = new Set<string>();
+    const accept = await buildJoinAcceptPacket({
+      room,
+      senderIdentity: host,
+      request: req,
+      approval,
+      nowMs: NOW,
+      consumedRequestIds: consumed,
+    });
+    await expect(
+      buildJoinAcceptPacket({
+        room,
+        senderIdentity: host,
+        request: req,
+        approval,
+        nowMs: NOW,
+        consumedRequestIds: consumed,
+      }),
+    ).rejects.toThrow(/already been consumed/);
+
+    // Display-name impersonation with different keypair rejected by expectedHostFingerprint even with same code.
+    const spoofRoom = makeRoom({
+      owner: impersonator,
+      members: [impersonator],
+      joinCode: code,
+      roomKeyBase64: generateRoomKeyBase64(),
+      roomId: room.roomId,
+    });
+    const spoofApproval = await createHostJoinApproval({
+      room: spoofRoom,
+      hostIdentity: impersonator,
+      request: req,
+      nowMs: NOW,
+    });
+    const spoofAccept = await buildJoinAcceptPacket({
+      room: spoofRoom,
+      senderIdentity: impersonator,
+      request: req,
+      approval: spoofApproval,
+      nowMs: NOW,
+    });
+    await expect(
+      verifyAndUnwrapJoinAccept({
+        identity: bob,
+        packet: spoofAccept,
+        localJoinCode: code,
+        expectedHostFingerprint: hostFp,
+        expectedRequestId: req.requestId,
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/fingerprint does not match/);
+
+    // Missing/malformed expectedHostFingerprint rejected.
+    await expect(
+      verifyAndUnwrapJoinAccept({
+        identity: bob,
+        packet: accept,
+        localJoinCode: code,
+        expectedHostFingerprint: 'short-invalid',
+        expectedRequestId: req.requestId,
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/fingerprint is required/i);
   });
 });

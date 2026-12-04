@@ -490,6 +490,17 @@ export class BrowserLanMesh {
   }
 
   send(pkt: LanWirePacket): Promise<LanSendResult> {
+    if (this.closed) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        error: 'LAN mesh transport is closed.',
+        transports: {
+          broadcastChannel: false,
+          ...(isTauriRuntime() ? { nativeUdp: false } : {}),
+        },
+      });
+    }
     const serializedBytes = getPacketSerializedByteLength(pkt);
     if (serializedBytes === null) {
       return Promise.resolve({
@@ -514,20 +525,18 @@ export class BrowserLanMesh {
         error: 'Outgoing packet failed validation and was not transmitted.',
       });
     }
+    const tauriActive = isTauriRuntime();
     let broadcastChannelSent = false;
-    try {
-      this.channel?.postMessage(pkt);
-      broadcastChannelSent = true;
-    } catch (err) {
-      return Promise.resolve({
-        ok: false,
-        reason: 'transport_error',
-        serializedBytes,
-        transports: { broadcastChannel: false },
-        error: err instanceof Error ? err.message : String(err),
-      });
+    let broadcastChannelError: string | null = null;
+    if (this.channel) {
+      try {
+        this.channel.postMessage(pkt);
+        broadcastChannelSent = true;
+      } catch (err) {
+        broadcastChannelError = err instanceof Error ? err.message : String(err);
+      }
     }
-    if (isTauriRuntime()) {
+    if (tauriActive) {
       return broadcastNativeLanPacket(pkt).then((nativeRes) =>
         nativeRes.ok
           ? {
@@ -544,10 +553,21 @@ export class BrowserLanMesh {
             },
       );
     }
+    if (!broadcastChannelSent) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        serializedBytes,
+        transports: { broadcastChannel: false },
+        error:
+          broadcastChannelError ??
+          'No LAN transport accepted the packet (BroadcastChannel is unavailable).',
+      });
+    }
     return Promise.resolve({
       ok: true,
       serializedBytes,
-      transports: { broadcastChannel: broadcastChannelSent },
+      transports: { broadcastChannel: true },
     });
   }
 

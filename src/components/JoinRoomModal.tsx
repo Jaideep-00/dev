@@ -140,7 +140,7 @@ export function JoinRoomModal({
     }
 
     if (showManual && manualAddr.trim() && !manualAddr.includes(':')) {
-      setError('Enter host IP and port, e.g. 192.168.1.58:4000.');
+      setError('Enter host IP and port, e.g. 192.168.1.58:41739.');
       return;
     }
 
@@ -422,7 +422,7 @@ export function JoinRoomModal({
                 type="text"
                 value={manualAddr}
                 onChange={(e) => setManualAddr(e.target.value)}
-                placeholder="192.168.1.58:4000"
+                placeholder="192.168.1.58:41739"
                 className="w-full h-9 px-3 rounded-[8px] border font-mono text-sm"
                 style={{
                   backgroundColor: 'var(--bg)',

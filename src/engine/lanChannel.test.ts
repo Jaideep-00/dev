@@ -1,14 +1,18 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applySendOutcomeToRoom } from './delivery';
 import {
-  validateLanWirePacket,
-  messageToWireMessage,
-  wireMessageToMessage,
+  BrowserLanMesh,
+  MAX_LAN_PACKET_BYTES,
   buildDataPacket,
   isValidLanWireMessage,
+  messageToWireMessage,
+  validateLanWirePacket,
+  wireMessageToMessage,
   type LanWireMessage,
 } from './lanChannel';
+import * as tauriBridge from './tauriBridge';
 import type { WrappedSecret } from './keyExchange';
-import type { Message, MessageKind } from './types';
+import type { Message, MessageKind, RoomData } from './types';
 
 const sampleMessage: Message = {
   id: 'author1:1',
@@ -531,5 +535,231 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
     };
     expect(validateLanWirePacket(valid)).toBe(true);
     expect(validateLanWirePacket({ ...valid, targetId: '' } as any)).toBe(false);
+  });
+});
+
+describe('lanChannel - Bug 2 BrowserLanMesh transport accuracy', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const validPacket = {
+    type: 'hello' as const,
+    senderId: 'alice',
+    displayName: 'Alice',
+    roomIds: ['room1'],
+    publicKeyJwk: {
+      kty: 'EC',
+      crv: 'P-256',
+      x: 'LsmxAuRPxSubPtJo1gLybGQOKIVgJyC3jV0nt4Y7HHk',
+      y: 'nFXlQlj2IcJQIDzIHR2WIbfPI81iZwtp0k_jCw2h2a8',
+    },
+  };
+
+  it('reports broadcastChannel: true when BroadcastChannel succeeds in browser mode and keeps message unacked (sent, not delivered)', async () => {
+    const posted: unknown[] = [];
+    class MockBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage(msg: unknown) {
+        posted.push(msg);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(false);
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.send(validPacket);
+    mesh.close();
+
+    expect(posted).toHaveLength(1);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.transports).toEqual({ broadcastChannel: true });
+    }
+
+    const room: RoomData = {
+      roomId: 'room1',
+      name: 'room1',
+      ownerId: 'alice',
+      currentEpoch: 1,
+      joinCode: '2345-6789-ABCD',
+      inviteActive: false,
+      inviteExpiresAtMs: null,
+      muted: false,
+      createdAtMs: 1000,
+      joinedAtMs: 1000,
+      lastReadHlc: { physicalMs: 1000, logical: 0 },
+      unreadCount: 0,
+      keys: { 1: { epoch: 1, keyBase64: 'A'.repeat(44), createdAtMs: 1000 } },
+      members: {
+        alice: {
+          id: 'alice',
+          displayName: 'Alice',
+          role: 'owner',
+          status: 'active',
+          joinedEpoch: 1,
+          presence: 'connected',
+        },
+      },
+      logs: {},
+      messages: {
+        'alice:1': { ...sampleMessage, authorId: 'alice', id: 'alice:1', deliveryStatus: 'sending', deliveredTo: 0 },
+      },
+      clock: { physicalMs: 1000, logical: 0 },
+      localNextSeq: 2,
+    };
+
+    // Transport acceptance must transition to 'sent' (not 'delivered') until peer message_ack arrives
+    const updated = applySendOutcomeToRoom(room, 'alice:1', res, 'alice', false);
+    expect(updated.messages['alice:1'].deliveryStatus).toBe('sent');
+    expect(updated.messages['alice:1'].deliveredTo).toBe(0);
+  });
+
+  it('fails closed when both BroadcastChannel and native UDP are unavailable', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(false);
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.send(validPacket);
+    mesh.close();
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe('transport_error');
+      expect(res.transports).toEqual({ broadcastChannel: false });
+    }
+  });
+
+  it('reports transport_error when BroadcastChannel.postMessage throws', async () => {
+    class ThrowingBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage() {
+        throw new Error('Channel closed');
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', ThrowingBroadcastChannel);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(false);
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.send(validPacket);
+    mesh.close();
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe('transport_error');
+      expect(res.transports).toEqual({ broadcastChannel: false });
+      expect(res.error).toContain('Channel closed');
+    }
+  });
+
+  it('reports nativeUdp: true and broadcastChannel: false accurately when only native UDP is available', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(true);
+    vi.spyOn(tauriBridge, 'subscribeNativeLanPackets').mockResolvedValue(null);
+    const nativeSpy = vi
+      .spyOn(tauriBridge, 'broadcastNativeLanPacket')
+      .mockResolvedValue({ ok: true });
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.send(validPacket);
+    mesh.close();
+
+    expect(nativeSpy).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.transports).toEqual({ broadcastChannel: false, nativeUdp: true });
+    }
+  });
+
+  it('reports both transports accurately when both BroadcastChannel and native UDP succeed', async () => {
+    class MockBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(true);
+    vi.spyOn(tauriBridge, 'subscribeNativeLanPackets').mockResolvedValue(null);
+    vi.spyOn(tauriBridge, 'broadcastNativeLanPacket').mockResolvedValue({ ok: true });
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.send(validPacket);
+    mesh.close();
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.transports).toEqual({ broadcastChannel: true, nativeUdp: true });
+    }
+  });
+
+  it('fails closed when native UDP returns an error even if BroadcastChannel exists or does not exist', async () => {
+    class MockBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(true);
+    vi.spyOn(tauriBridge, 'subscribeNativeLanPackets').mockResolvedValue(null);
+    vi.spyOn(tauriBridge, 'broadcastNativeLanPacket').mockResolvedValue({
+      ok: false,
+      error: 'UDP socket unavailable',
+    });
+
+    const mesh = new BrowserLanMesh(() => {});
+    const resWithBc = await mesh.send(validPacket);
+    mesh.close();
+
+    expect(resWithBc.ok).toBe(false);
+    if (!resWithBc.ok) {
+      expect(resWithBc.reason).toBe('transport_error');
+      expect(resWithBc.transports).toEqual({ broadcastChannel: true, nativeUdp: false });
+      expect(resWithBc.error).toContain('UDP socket unavailable');
+    }
+
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const meshNoBc = new BrowserLanMesh(() => {});
+    const resNoBc = await meshNoBc.send(validPacket);
+    meshNoBc.close();
+
+    expect(resNoBc.ok).toBe(false);
+    if (!resNoBc.ok) {
+      expect(resNoBc.reason).toBe('transport_error');
+      expect(resNoBc.transports).toEqual({ broadcastChannel: false, nativeUdp: false });
+    }
+  });
+
+  it('rejects malformed, oversized, and post-close packets', async () => {
+    class MockBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(false);
+
+    const mesh = new BrowserLanMesh(() => {});
+
+    const malformed = await mesh.send({ ...validPacket, senderId: '' });
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) expect(malformed.reason).toBe('malformed');
+
+    const oversized = await mesh.send({
+      ...validPacket,
+      displayName: 'x'.repeat(MAX_LAN_PACKET_BYTES + 100),
+    });
+    expect(oversized.ok).toBe(false);
+    if (!oversized.ok) expect(oversized.reason).toBe('oversized');
+
+    mesh.close();
+    const afterClose = await mesh.send(validPacket);
+    expect(afterClose.ok).toBe(false);
+    if (!afterClose.ok) {
+      expect(afterClose.reason).toBe('transport_error');
+      expect(afterClose.transports).toEqual({ broadcastChannel: false });
+    }
   });
 });

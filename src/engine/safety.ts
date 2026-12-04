@@ -78,28 +78,54 @@ function isRfc1918(ip: string): boolean {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
+export function isUsableLanIpv4(ip: string): boolean {
+  if (typeof ip !== 'string') return false;
+  const raw = ip.trim();
+  const segments = raw.split('.');
+  if (segments.length !== 4) return false;
+  const nums = segments.map((s) => (/^\d{1,3}$/.test(s) ? Number(s) : NaN));
+  if (nums.some((n, i) => Number.isNaN(n) || n < 0 || n > 255 || String(n) !== segments[i])) {
+    return false;
+  }
+  const [a, b, , d] = nums;
+  if (a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224 || d === 255) {
+    return false;
+  }
+  return true;
+}
+
+export function scoreLanInterfaceCandidate(c: NetworkInterfaceCandidate): number {
+  const desc = c.description.toLowerCase();
+  const name = c.name.toLowerCase();
+  const wifiOrEth =
+    desc.includes('wi-fi') ||
+    desc.includes('wireless') ||
+    desc.includes('wlan') ||
+    desc.includes('ethernet') ||
+    desc.includes('intel') ||
+    desc.includes('realtek') ||
+    name.includes('wi-fi') ||
+    name.includes('ethernet') ||
+    name.startsWith('en') ||
+    name.startsWith('wl');
+  return (isRfc1918(c.ipv4) ? 2 : 0) + (wifiOrEth ? 1 : 0);
+}
+
 export function selectLanInterface(
   candidates: NetworkInterfaceCandidate[],
 ): NetworkInterfaceCandidate | null {
   const physical = candidates.filter(
-    (c) => c.isUp && !c.isLoopback && !isVirtualAdapter(c.name, c.description),
+    (c) =>
+      c.isUp &&
+      !c.isLoopback &&
+      !isVirtualAdapter(c.name, c.description) &&
+      isUsableLanIpv4(c.ipv4),
   );
   if (physical.length === 0) return null;
 
-  return physical.sort((a, b) => {
-    const score = (c: NetworkInterfaceCandidate) => {
-      const desc = c.description.toLowerCase();
-      const wifiOrEth =
-        desc.includes('wi-fi') ||
-        desc.includes('wireless') ||
-        desc.includes('wlan') ||
-        desc.includes('ethernet') ||
-        desc.includes('intel') ||
-        desc.includes('realtek');
-      return (isRfc1918(c.ipv4) ? 2 : 0) + (wifiOrEth ? 1 : 0);
-    };
-    return score(b) - score(a);
-  })[0];
+  return [...physical].sort(
+    (a, b) => scoreLanInterfaceCandidate(b) - scoreLanInterfaceCandidate(a),
+  )[0];
 }
 
 export function nextDiscoveryStage(

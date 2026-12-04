@@ -12,7 +12,7 @@ use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_crypto::dpapi::is_dpapi_active;
 use devchat_net::{
     enumerate_lan_interfaces, selected_lan_interface, validate_inbound_udp_frame, LanMeshHandle,
-    DEVCHAT_LAN_UDP_PORT, MAX_UDP_PACKET_BYTES,
+    MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
 use rand::RngCore;
@@ -195,6 +195,8 @@ struct RuntimeInfo {
     db_path: String,
     lan_ip: Option<String>,
     udp_port: u16,
+    lan_listening: bool,
+    lan_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,12 +221,14 @@ fn unix_now_ms() -> i64 {
 #[tauri::command]
 async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, String> {
     let chosen = selected_lan_interface();
-    let port = {
+    let (lan_listening, port, lan_error) = {
         let guard = state.lan_mesh.read().await;
-        guard
-            .as_ref()
-            .map(|h| h.local_addr.port())
-            .unwrap_or(DEVCHAT_LAN_UDP_PORT)
+        if let Some(handle) = guard.as_ref() {
+            (true, handle.local_addr.port(), None)
+        } else {
+            let err_guard = state.lan_mesh_error.read().await;
+            (false, 0, err_guard.clone())
+        }
     };
 
     Ok(RuntimeInfo {
@@ -234,6 +238,8 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         db_path: redacted_db_filename(&state.db_path),
         lan_ip: chosen.map(|c| c.ipv4),
         udp_port: port,
+        lan_listening,
+        lan_error,
     })
 }
 

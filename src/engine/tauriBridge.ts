@@ -9,6 +9,8 @@ export interface NativeRuntimeInfo {
   dbPath: string;
   lanIp: string | null;
   udpPort: number;
+  lanListening?: boolean;
+  lanError?: string | null;
 }
 
 interface IncomingLanEvent {

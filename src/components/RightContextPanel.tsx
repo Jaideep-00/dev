@@ -45,6 +45,7 @@ interface RightContextPanelProps {
   room: RoomData;
   selfId: AuthorId;
   selfListenAddr: string;
+  selfListenStatus?: string;
   hostFingerprint: string | null;
   allPeersOffline: boolean;
   inviteSecondsRemaining: number;
@@ -78,6 +79,7 @@ export function RightContextPanel({
   room,
   selfId,
   selfListenAddr,
+  selfListenStatus,
   hostFingerprint,
   allPeersOffline,
   inviteSecondsRemaining,
@@ -564,7 +566,7 @@ export function RightContextPanel({
                     </span>
                   </div>
                   <div className="text-[11px] font-mono" style={{ color: 'var(--muted)' }}>
-                    {selfListenAddr}
+                    {selfListenAddr || selfListenStatus || 'No active LAN IPv4 address'}
                   </div>
                   {hostFingerprint && (() => {
                     try {

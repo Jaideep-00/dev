@@ -32,7 +32,8 @@ export const INITIAL_DIAGNOSTICS: DiagnosticsCounters = {
 };
 
 export async function createInitialWorkspace(
-  displayName: string
+  displayName: string,
+  listenAddr: string = '',
 ): Promise<{
   identity: LocalIdentity;
   rooms: Record<string, RoomData>;
@@ -48,7 +49,7 @@ export async function createInitialWorkspace(
   // No demo rooms, users, or messages are created.
   const identity = await generateIdentityKeypair(
     cleanName,
-    '0.0.0.0:4000'
+    listenAddr
   );
 
   return {

@@ -72,12 +72,29 @@ fn is_rfc1918(ip: &str) -> bool {
         || (parts[0] == 192 && parts[1] == 168)
 }
 
+pub fn is_usable_lan_ipv4(ip: &str) -> bool {
+    let parts: Vec<u8> = ip.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
+    if parts.len() != 4 || parts.iter().zip(ip.split('.')).any(|(&n, s)| n.to_string() != s) {
+        return false;
+    }
+    let [a, b, _, d] = [parts[0], parts[1], parts[2], parts[3]];
+    if a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224 || d == 255 {
+        return false;
+    }
+    true
+}
+
 pub fn select_lan_interface(
     candidates: &[NetworkInterfaceCandidate],
 ) -> Option<NetworkInterfaceCandidate> {
     let mut physical: Vec<&NetworkInterfaceCandidate> = candidates
         .iter()
-        .filter(|c| c.is_up && !c.is_loopback && !is_virtual_adapter(&c.name, &c.description))
+        .filter(|c| {
+            c.is_up
+                && !c.is_loopback
+                && !is_virtual_adapter(&c.name, &c.description)
+                && is_usable_lan_ipv4(&c.ipv4)
+        })
         .collect();
 
     if physical.is_empty() {
@@ -163,5 +180,23 @@ mod tests {
 
         let chosen = select_lan_interface(&adapters).expect("should select physical Wi-Fi");
         assert_eq!(chosen.name, "Wi-Fi");
+
+        let non_routable = vec![
+            NetworkInterfaceCandidate {
+                name: "Any".into(),
+                description: "Unspecified".into(),
+                ipv4: "0.0.0.0".into(),
+                is_up: true,
+                is_loopback: false,
+            },
+            NetworkInterfaceCandidate {
+                name: "Ethernet".into(),
+                description: "APIPA".into(),
+                ipv4: "169.254.10.20".into(),
+                is_up: true,
+                is_loopback: false,
+            },
+        ];
+        assert!(select_lan_interface(&non_routable).is_none());
     }
 }

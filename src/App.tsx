@@ -115,6 +115,10 @@ import {
 } from './engine/fileTransfer';
 import { formatBytes, nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
 import {
+  resolveReachableLanAddresses,
+  sanitizePersistedListenAddr,
+} from './engine/lanAddress';
+import {
   DEFAULT_NOTIFICATION_PREFS,
   buildDesktopNotificationPayload,
 } from './engine/notifications';
@@ -127,13 +131,16 @@ import {
 import {
   clearNativeWorkspace,
   deleteNativeRoomFts,
+  getNativeRuntimeInfo,
   indexNativeMessageFts,
   isTauriRuntime,
+  listNativeWindowsAdapters,
   loadNativeWorkspaceResult,
   saveNativeWorkspaceResult,
   subscribeCliFileOffers,
   takeCliStagedFile,
   validateNativeLocalhostShare,
+  type NativeRuntimeInfo,
 } from './engine/tauriBridge';
 import {
   DEFAULT_SECRET_SCAN_PREFS,
@@ -188,6 +195,7 @@ import {
   type Member,
   type Message,
   type MessageKind,
+  type NetworkInterfaceCandidate,
   type NotificationPreferences,
   type RoomData,
   type RoomId,
@@ -440,6 +448,8 @@ export default function App() {
   const [labAnnouncementTitle, setLabAnnouncementTitle] = useState('');
   const [labAssignmentId, setLabAssignmentId] = useState('lab-1');
   const [transferViews, setTransferViews] = useState<Record<string, TransferProgressView>>({});
+  const [nativeRuntimeInfo, setNativeRuntimeInfo] = useState<NativeRuntimeInfo | null>(null);
+  const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
@@ -556,7 +566,10 @@ export default function App() {
           setSecretScanPrefs(
             reconciled.workspace.secretScanPrefs ?? DEFAULT_SECRET_SCAN_PREFS,
           );
-          setIdentity(reconciled.workspace.identity);
+          setIdentity({
+            ...reconciled.workspace.identity,
+            listenAddr: sanitizePersistedListenAddr(reconciled.workspace.identity.listenAddr),
+          });
           setRooms(reconciled.workspace.rooms);
           setActiveRoomId(
             reconciled.workspace.activeRoomId ??
@@ -628,6 +641,64 @@ export default function App() {
       cancelled = true;
     };
   }, [runWorkspaceBoot]);
+
+  // Live native LAN interface + UDP port polling (tracks Wi-Fi switches and IP changes without hardcoding)
+  const refreshLanReachability = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const [info, adapters] = await Promise.all([
+      getNativeRuntimeInfo(),
+      listNativeWindowsAdapters(),
+    ]);
+    if (info) setNativeRuntimeInfo(info);
+    if (adapters) setNativeAdapters(adapters);
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refreshLanReachability();
+    const bootFollowup = window.setTimeout(() => void refreshLanReachability(), 600);
+    const interval = window.setInterval(() => void refreshLanReachability(), 15_000);
+    const onNetworkChange = () => void refreshLanReachability();
+    window.addEventListener('focus', onNetworkChange);
+    window.addEventListener('online', onNetworkChange);
+    window.addEventListener('offline', onNetworkChange);
+    return () => {
+      window.clearTimeout(bootFollowup);
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onNetworkChange);
+      window.removeEventListener('online', onNetworkChange);
+      window.removeEventListener('offline', onNetworkChange);
+    };
+  }, [refreshLanReachability]);
+
+  useEffect(() => {
+    if (
+      isTauriRuntime() &&
+      (screen === 'create' || screen === 'room-settings' || screen === 'diagnostics')
+    ) {
+      void refreshLanReachability();
+    }
+  }, [screen, refreshLanReachability]);
+
+  const lanReachability = useMemo(
+    () =>
+      resolveReachableLanAddresses({
+        isTauri: isTauriRuntime(),
+        runtimeInfo: nativeRuntimeInfo,
+        adapters: nativeAdapters,
+      }),
+    [nativeRuntimeInfo, nativeAdapters],
+  );
+
+  // Keep identity.listenAddr synchronized with the real bound LAN interface and port
+  useEffect(() => {
+    if (!ready || !identity) return;
+    const resolvedAddr = lanReachability.primaryAddr ?? '';
+    const currentSanitized = sanitizePersistedListenAddr(identity.listenAddr);
+    if (currentSanitized !== identity.listenAddr || currentSanitized !== resolvedAddr) {
+      setIdentity((prev) => (prev ? { ...prev, listenAddr: resolvedAddr } : prev));
+    }
+  }, [ready, identity, lanReachability.primaryAddr]);
 
   // Persist workspace to Rust SQLite + DPAPI (Tauri) or sealed browser storage (never duplicate plaintext in localStorage)
   useEffect(() => {
@@ -3902,7 +3973,7 @@ export default function App() {
         'Cannot create a new workspace while existing local storage is awaiting recovery or reset.',
       );
     }
-    const fresh = await createInitialWorkspace(newName);
+    const fresh = await createInitialWorkspace(newName, lanReachability.primaryAddr ?? '');
     const initialPayload: PersistedWorkspace = {
       theme,
       identity: fresh.identity,
@@ -3955,7 +4026,7 @@ export default function App() {
     }
     heldGapMessagesRef.current = {};
     failedJoinAttemptsRef.current = 0;
-    const seeded = await createInitialWorkspace('Jaideep');
+    const seeded = await createInitialWorkspace('Jaideep', lanReachability.primaryAddr ?? '');
     setIdentity(seeded.identity);
     setRooms(seeded.rooms);
     setActiveRoomId(seeded.activeRoomId);
@@ -4367,7 +4438,9 @@ export default function App() {
         {screen === 'create' && (
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
             <CreateRoomModal
-              listenAddr={identity.listenAddr}
+              listenAddr={lanReachability.primaryAddr ?? ''}
+              alternateAddrs={lanReachability.allAddrs.slice(1)}
+              listenAddrStatus={lanReachability.statusMessage}
               onCreate={handleCreateRoom}
               onCancel={() => setScreen('room')}
               onEnterRoom={(roomId) => selectRoom(roomId)}
@@ -4394,7 +4467,9 @@ export default function App() {
               room={activeRoom}
               selfId={identity.authorId}
               hostFingerprint={activeRoomHostFingerprint}
-              hostListenAddr={identity.listenAddr}
+              hostListenAddr={lanReachability.primaryAddr ?? ''}
+              hostAlternateAddrs={lanReachability.allAddrs.slice(1)}
+              hostListenStatus={lanReachability.statusMessage}
               isPinned={pinnedRoomIds.includes(activeRoom.roomId)}
               inviteSecondsRemaining={inviteSecondsRemaining}
               pendingApprovals={pendingJoinApprovals}
@@ -5442,7 +5517,8 @@ export default function App() {
           tab={rightPanelTab}
           room={activeRoom}
           selfId={identity.authorId}
-          selfListenAddr={identity.listenAddr}
+          selfListenAddr={lanReachability.primaryAddr ?? ''}
+          selfListenStatus={lanReachability.statusMessage}
           hostFingerprint={activeRoomHostFingerprint}
           allPeersOffline={allPeersOffline}
           inviteSecondsRemaining={inviteSecondsRemaining}

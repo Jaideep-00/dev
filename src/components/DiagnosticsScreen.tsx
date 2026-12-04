@@ -649,8 +649,20 @@ export function DiagnosticsScreen({
                   </div>
                   <div className="flex items-center justify-between gap-3">
                     <dt style={{ color: 'var(--muted)' }}>Firewall</dt>
-                    <dd className="m-0 font-mono text-right" style={{ color: 'var(--success)' }}>
-                      UDP {nativeInfo ? nativeInfo.udpPort : 41739} ready
+                    <dd
+                      className="m-0 font-mono text-right"
+                      style={{
+                        color:
+                          nativeInfo && (nativeInfo.lanListening === false || nativeInfo.udpPort === 0)
+                            ? 'var(--warning)'
+                            : 'var(--success)',
+                      }}
+                    >
+                      {nativeInfo
+                        ? nativeInfo.lanListening === false || nativeInfo.udpPort === 0
+                          ? nativeInfo.lanError || 'LAN UDP listener unavailable'
+                          : `UDP ${nativeInfo.udpPort} ready`
+                        : 'Browser preview (no UDP socket)'}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between gap-3">

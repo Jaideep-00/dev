@@ -37,6 +37,8 @@ interface RoomSettingsScreenProps {
   selfId: AuthorId;
   hostFingerprint: string;
   hostListenAddr?: string;
+  hostAlternateAddrs?: string[];
+  hostListenStatus?: string;
   isPinned?: boolean;
   inviteSecondsRemaining?: number;
   pendingApprovals?: PendingRoomApprovalItem[];
@@ -67,6 +69,8 @@ export function RoomSettingsScreen({
   selfId,
   hostFingerprint,
   hostListenAddr,
+  hostAlternateAddrs = [],
+  hostListenStatus,
   isPinned = false,
   inviteSecondsRemaining = 0,
   pendingApprovals = [],
@@ -819,11 +823,20 @@ export function RoomSettingsScreen({
                     >
                       {room.joinCode}
                     </div>
-                    {hostListenAddr && (
-                      <div className="font-mono text-xs" style={{ color: 'var(--muted)' }}>
-                        {hostListenAddr}
+                    {hostListenAddr ? (
+                      <div className="font-mono text-xs space-y-0.5" style={{ color: 'var(--muted)' }}>
+                        <div>{hostListenAddr}</div>
+                        {hostAlternateAddrs.length > 0 && (
+                          <div className="text-[11px]">
+                            Alt: {hostAlternateAddrs.join(', ')}
+                          </div>
+                        )}
                       </div>
-                    )}
+                    ) : hostListenStatus ? (
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        {hostListenStatus}
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">

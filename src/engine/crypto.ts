@@ -205,7 +205,7 @@ export async function deriveAuthorId(publicKeyJwk: JsonWebKey): Promise<AuthorId
 /** Generate an ECDSA P-256 identity keypair using real Web Crypto API. */
 export async function generateIdentityKeypair(
   displayName: string,
-  listenAddr: string = '192.168.1.42:4000',
+  listenAddr: string = '',
 ): Promise<LocalIdentity> {
   const keyPair = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },

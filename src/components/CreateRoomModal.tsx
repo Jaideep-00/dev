@@ -4,6 +4,8 @@ import { isValidGitHubRepoUrl } from '../engine/lanChannel';
 
 interface CreateRoomModalProps {
   listenAddr: string;
+  alternateAddrs?: string[];
+  listenAddrStatus?: string;
   onCreate: (name: string, githubRepoUrl: string) => Promise<{ roomId: string; joinCode: string }>;
   onCancel: () => void;
   onEnterRoom: (roomId: string) => void;
@@ -11,6 +13,8 @@ interface CreateRoomModalProps {
 
 export function CreateRoomModal({
   listenAddr,
+  alternateAddrs = [],
+  listenAddrStatus,
   onCreate,
   onCancel,
   onEnterRoom,
@@ -180,8 +184,22 @@ export function CreateRoomModal({
                   <span>{copied ? 'Copied' : 'Copy code'}</span>
                 </button>
               </div>
-              <div className="text-xs font-mono" style={{ color: 'var(--muted)' }}>
-                Manual fallback address: {listenAddr}
+              <div className="text-xs font-mono space-y-1" style={{ color: 'var(--muted)' }}>
+                {listenAddr ? (
+                  <>
+                    <div>Manual fallback address: {listenAddr}</div>
+                    {alternateAddrs.length > 0 && (
+                      <div className="text-[11px]">
+                        Other LAN interfaces: {alternateAddrs.join(', ')}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div>
+                    Manual fallback address:{' '}
+                    {listenAddrStatus || 'Unavailable (no active LAN IPv4 address)'}
+                  </div>
+                )}
               </div>
             </div>
 

@@ -32,7 +32,7 @@ export function NavRail({
   return (
     <nav
       aria-label="Primary sections"
-      className="w-[64px] shrink-0 flex flex-col items-center py-3 border-r select-none"
+      className="w-[64px] shrink-0 h-full min-h-0 flex flex-col items-center py-3 border-r select-none overflow-y-auto overscroll-contain"
       style={{ backgroundColor: 'var(--rail-bg)', borderColor: 'var(--border)' }}
     >
       <button

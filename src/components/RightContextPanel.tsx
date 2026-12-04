@@ -425,7 +425,7 @@ export function RightContextPanel({
   return (
     <aside
       aria-label="Room details panel"
-      className="w-[316px] shrink-0 border-l flex flex-col overflow-hidden"
+      className="w-[316px] shrink-0 min-h-0 border-l flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
     >
       {/* Tab Header */}
@@ -464,7 +464,8 @@ export function RightContextPanel({
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-6">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+        <div className="p-4 space-y-6">
         {tab === 'info' && (
           <>
             <div className="flex flex-col items-center text-center pt-1 space-y-2">
@@ -856,6 +857,7 @@ export function RightContextPanel({
               )}
             </section>
           ))}
+        </div>
       </div>
     </aside>
   );

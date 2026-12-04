@@ -208,7 +208,7 @@ export function RoomSettingsScreen({
   };
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
+    <div className="flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* Top Bar matching Room Management design */}
       <header
         className="h-[58px] px-6 border-b flex items-center justify-between gap-4 shrink-0"
@@ -266,8 +266,9 @@ export function RoomSettingsScreen({
       </header>
 
       {/* Main Content Scroll */}
-      <div className="flex-1 overflow-y-auto px-6 py-5">
-        <div className="max-w-[1120px] mx-auto space-y-5">
+      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+        <div className="px-6 py-5">
+          <div className="max-w-[1120px] mx-auto space-y-5">
           {/* Room-specific Pending Join Approvals Banner */}
           {roomApprovals.length > 0 && (
             <div className="space-y-2">
@@ -931,6 +932,7 @@ export function RoomSettingsScreen({
                 </div>
               )}
             </aside>
+          </div>
           </div>
         </div>
       </div>

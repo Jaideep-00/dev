@@ -269,13 +269,14 @@ export function LabModeScreen({
   }
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* Column A: Lab Rooms & Assignments Sidebar */}
       <aside
         aria-label="Lab rooms and assignments"
-        className="w-[264px] shrink-0 border-r flex flex-col p-3 gap-4 overflow-y-auto"
+        className="w-[264px] shrink-0 border-r flex flex-col min-h-0 overflow-y-auto overscroll-contain"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
+        <div className="p-3 flex flex-col gap-4">
         <div>
           <h2 className="text-[18px] font-semibold m-0 px-1">Lab</h2>
           <p className="text-xs m-0 mt-0.5 px-1" style={{ color: 'var(--muted)' }}>
@@ -380,10 +381,11 @@ export function LabModeScreen({
             </div>
           )}
         </section>
+        </div>
       </aside>
 
       {/* Column B: Main Lab Workspace */}
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
         {/* Room Header */}
         <header
           className="h-[58px] px-5 border-b flex items-center justify-between gap-3 shrink-0"
@@ -449,7 +451,8 @@ export function LabModeScreen({
         </header>
 
         {/* Scrollable Lab Assignments + Submissions + Discussion */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+        <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+          <div className="px-5 py-4 space-y-4">
           {/* Announcement Card */}
           <section
             className="p-4 rounded-[12px] border space-y-2"
@@ -688,6 +691,7 @@ export function LabModeScreen({
               />
             ))}
           </div>
+          </div>
         </div>
 
         {/* Lab Mode Composer Dock */}
@@ -793,9 +797,10 @@ export function LabModeScreen({
       {rightOpen && (
         <aside
           aria-label="Lab mode controls"
-          className="w-[308px] shrink-0 border-l p-4 flex flex-col gap-5 overflow-y-auto"
+          className="w-[308px] shrink-0 border-l flex flex-col min-h-0 overflow-y-auto overscroll-contain"
           style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
         >
+          <div className="p-4 flex flex-col gap-5">
           <section className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
@@ -960,6 +965,7 @@ export function LabModeScreen({
               </button>
             </div>
           </section>
+          </div>
         </aside>
       )}
     </div>

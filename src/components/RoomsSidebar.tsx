@@ -43,11 +43,11 @@ export function RoomsSidebar({
   return (
     <aside
       aria-label="Rooms and conversations"
-      className="w-[264px] shrink-0 flex flex-col border-r"
+      className="w-[264px] shrink-0 h-full min-h-0 flex flex-col border-r overflow-hidden"
       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
     >
       {/* Header */}
-      <div className="px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2">
+      <div className="px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2 shrink-0">
         <h2 className="text-[18px] font-semibold tracking-tight m-0" style={{ color: 'var(--text)' }}>
           Rooms
         </h2>
@@ -83,7 +83,7 @@ export function RoomsSidebar({
       </div>
 
       {/* Search / Command trigger */}
-      <div className="px-3 pb-2.5">
+      <div className="px-3 pb-2.5 shrink-0">
         <button
           type="button"
           onClick={onOpenCommandPalette}
@@ -106,7 +106,7 @@ export function RoomsSidebar({
       <ul
         role="listbox"
         aria-label="Joined rooms"
-        className="m-0 px-2 pb-3 list-none space-y-0.5 overflow-y-auto flex-1"
+        className="m-0 px-2 pb-3 list-none space-y-0.5 overflow-y-auto overscroll-contain flex-1 min-h-0"
       >
         {rooms.map((room, index) => {
           const selected = isRoomScreen && room.roomId === activeRoomId;

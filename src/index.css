@@ -64,6 +64,8 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
     background-color: var(--bg);
     color: var(--text);
     font-family: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;

@@ -294,44 +294,47 @@ export function DiagnosticsScreen({
   };
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* Left Inner Sub-Sidebar matching Image 4 */}
       <aside
         aria-label="Security sections"
-        className="w-[248px] shrink-0 border-r flex flex-col p-3 overflow-y-auto"
+        className="w-[248px] shrink-0 border-r flex flex-col min-h-0 overflow-y-auto overscroll-contain"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <div className="px-2 pt-1 pb-4">
-          <h2 className="text-[18px] font-semibold m-0 leading-tight">Security</h2>
-          <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
-            Identity, keys and network
-          </p>
-        </div>
-
-        <div className="space-y-4">
-          <div className="space-y-1">
-            <div className="px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
-              You
-            </div>
-            {navBtn('identity', 'Identity', <Fingerprint className="w-4 h-4" />)}
-            {navBtn('backup', 'Backup & recovery', <HardDrive className="w-4 h-4" />)}
+        <div className="p-3 flex flex-col">
+          <div className="px-2 pt-1 pb-4">
+            <h2 className="text-[18px] font-semibold m-0 leading-tight">Security</h2>
+            <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+              Identity, keys and network
+            </p>
           </div>
 
-          <div className="space-y-1">
-            <div className="px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
-              Network
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <div className="px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
+                You
+              </div>
+              {navBtn('identity', 'Identity', <Fingerprint className="w-4 h-4" />)}
+              {navBtn('backup', 'Backup & recovery', <HardDrive className="w-4 h-4" />)}
             </div>
-            {navBtn('peers', 'Peers', <Users className="w-4 h-4" />, peerRows.length)}
-            {navBtn('diagnostics', 'Diagnostics', <Radio className="w-4 h-4" />)}
-            {navBtn('events', 'Security events', <AlertTriangle className="w-4 h-4" />, securityAlertCount, true)}
-            {navBtn('harness', 'Test harness', <FlaskConical className="w-4 h-4" />)}
+
+            <div className="space-y-1">
+              <div className="px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
+                Network
+              </div>
+              {navBtn('peers', 'Peers', <Users className="w-4 h-4" />, peerRows.length)}
+              {navBtn('diagnostics', 'Diagnostics', <Radio className="w-4 h-4" />)}
+              {navBtn('events', 'Security events', <AlertTriangle className="w-4 h-4" />, securityAlertCount, true)}
+              {navBtn('harness', 'Test harness', <FlaskConical className="w-4 h-4" />)}
+            </div>
           </div>
         </div>
       </aside>
 
       {/* Main Security & Diagnostics Canvas */}
-      <div className="flex-1 overflow-y-auto px-7 py-6">
-        <div className="max-w-[1120px] mx-auto space-y-5">
+      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+        <div className="px-7 py-6">
+          <div className="max-w-[1120px] mx-auto space-y-5">
           {/* Header Row */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -989,6 +992,7 @@ export function DiagnosticsScreen({
               </div>
             </div>
           </section>
+          </div>
         </div>
       </div>
     </div>

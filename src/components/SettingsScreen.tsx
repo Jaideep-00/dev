@@ -205,65 +205,68 @@ export function SettingsScreen({
   ];
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* Settings Inner Sidebar matching Image 6 */}
       <aside
         aria-label="Settings sections"
-        className="w-[248px] shrink-0 border-r flex flex-col p-3"
+        className="w-[248px] shrink-0 border-r flex flex-col min-h-0 overflow-y-auto overscroll-contain"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <div className="px-2 pt-1 pb-3">
-          <h2 className="text-[18px] font-semibold m-0 leading-tight">Settings</h2>
-          <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
-            Stored on this device
-          </p>
-        </div>
+        <div className="p-3 flex flex-col flex-1">
+          <div className="px-2 pt-1 pb-3">
+            <h2 className="text-[18px] font-semibold m-0 leading-tight">Settings</h2>
+            <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+              Stored on this device
+            </p>
+          </div>
 
-        <ul className="m-0 p-0 list-none space-y-1 flex-1">
-          {navItems.map((item) => {
-            const active = activeNav === item.id;
-            return (
-              <li key={item.id}>
+          <ul className="m-0 p-0 list-none space-y-1 flex-1">
+            {navItems.map((item) => {
+              const active = activeNav === item.id;
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    onClick={() => scrollToSection(item.id)}
+                    className="w-full h-9 px-3 rounded-[8px] flex items-center gap-2.5 text-xs font-medium cursor-pointer transition-colors text-left border-0"
+                    style={{
+                      backgroundColor: active ? 'var(--raised)' : 'transparent',
+                      color: active ? 'var(--text)' : 'var(--muted)',
+                    }}
+                  >
+                    <span style={{ color: active ? 'var(--accent-text)' : 'var(--muted)' }}>
+                      {item.icon}
+                    </span>
+                    <span>{item.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+
+            {onOpenShortcuts && (
+              <li className="pt-2 mt-2 border-t" style={{ borderColor: 'var(--border)' }}>
                 <button
                   type="button"
-                  onClick={() => scrollToSection(item.id)}
-                  className="w-full h-9 px-3 rounded-[8px] flex items-center gap-2.5 text-xs font-medium cursor-pointer transition-colors text-left border-0"
-                  style={{
-                    backgroundColor: active ? 'var(--raised)' : 'transparent',
-                    color: active ? 'var(--text)' : 'var(--muted)',
-                  }}
+                  onClick={onOpenShortcuts}
+                  className="w-full h-9 px-3 rounded-[8px] flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--hover)] text-left border-0"
+                  style={{ backgroundColor: 'transparent', color: 'var(--muted)' }}
                 >
-                  <span style={{ color: active ? 'var(--accent-text)' : 'var(--muted)' }}>
-                    {item.icon}
+                  <span className="inline-flex items-center gap-2.5">
+                    <Keyboard className="w-4 h-4" />
+                    <span>Keyboard shortcuts</span>
                   </span>
-                  <span>{item.label}</span>
+                  <span className="font-mono text-[10px]">Ctrl /</span>
                 </button>
               </li>
-            );
-          })}
-
-          {onOpenShortcuts && (
-            <li className="pt-2 mt-2 border-t" style={{ borderColor: 'var(--border)' }}>
-              <button
-                type="button"
-                onClick={onOpenShortcuts}
-                className="w-full h-9 px-3 rounded-[8px] flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--hover)] text-left border-0"
-                style={{ backgroundColor: 'transparent', color: 'var(--muted)' }}
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <Keyboard className="w-4 h-4" />
-                  <span>Keyboard shortcuts</span>
-                </span>
-                <span className="font-mono text-[10px]">Ctrl /</span>
-              </button>
-            </li>
-          )}
-        </ul>
+            )}
+          </ul>
+        </div>
       </aside>
 
       {/* Main Bento Settings Content */}
-      <div className="flex-1 overflow-y-auto px-7 py-6">
-        <div className="max-w-[1060px] mx-auto space-y-5">
+      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+        <div className="px-7 py-6">
+          <div className="max-w-[1060px] mx-auto space-y-5">
           <div>
             <h1 className="text-[18px] font-semibold m-0">Settings</h1>
             <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
@@ -672,6 +675,7 @@ export function SettingsScreen({
                 </div>
               </section>
             </div>
+          </div>
           </div>
         </div>
       </div>

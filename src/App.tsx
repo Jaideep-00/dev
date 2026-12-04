@@ -3966,7 +3966,7 @@ export default function App() {
 
   if (ready && storageRecovery) {
     return (
-      <div className="h-full overflow-y-auto px-4 py-8 flex items-start justify-center" style={{ backgroundColor: 'var(--bg)' }}>
+      <div className="h-dvh overflow-y-auto overscroll-contain px-4 py-8 flex items-start justify-center" style={{ backgroundColor: 'var(--bg)' }}>
         <div
           role="alert"
           className="max-w-[560px] w-full p-6 rounded-[6px] border space-y-5"
@@ -4031,12 +4031,16 @@ export default function App() {
   }
 
   if (ready && !identity && screen === 'first-run') {
-    return <FirstRunScreen onComplete={handleFirstRunComplete} />;
+    return (
+      <div className="h-dvh w-full overflow-y-auto overscroll-contain">
+        <FirstRunScreen onComplete={handleFirstRunComplete} />
+      </div>
+    );
   }
 
   if (!ready || !identity) {
     return (
-      <div className="h-full flex items-center justify-center text-sm" style={{ color: 'var(--muted)' }}>
+      <div className="h-dvh flex items-center justify-center text-sm" style={{ color: 'var(--muted)' }}>
         Initializing local cryptographic workspace…
       </div>
     );
@@ -4089,7 +4093,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-full w-full overflow-hidden" style={{ backgroundColor: 'var(--bg)' }}>
+    <div className="flex h-dvh w-full overflow-hidden" style={{ backgroundColor: 'var(--bg)' }}>
       {/* Column 1: Compact Left Navigation Rail */}
       <NavRail
         activeSection={activeNavSection}
@@ -4122,7 +4126,7 @@ export default function App() {
 
       {/* Main Content Pane */}
       <main
-        className="flex-1 min-w-0 flex flex-col overflow-hidden"
+        className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
         style={{ backgroundColor: 'var(--bg)' }}
         onDragOver={(e) => {
           if (screen === 'room' && activeRoom) {
@@ -4351,7 +4355,7 @@ export default function App() {
         )}
 
         {screen === 'first-run' && (
-          <div className="flex-1 overflow-y-auto px-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
             <FirstRunScreen
               initialName={identity?.displayName ?? ''}
               onComplete={handleFirstRunComplete}
@@ -4361,7 +4365,7 @@ export default function App() {
         )}
 
         {screen === 'create' && (
-          <div className="flex-1 overflow-y-auto px-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
             <CreateRoomModal
               listenAddr={identity.listenAddr}
               onCreate={handleCreateRoom}
@@ -4372,7 +4376,7 @@ export default function App() {
         )}
 
         {screen === 'join' && (
-          <div className="flex-1 overflow-y-auto px-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
             <JoinRoomModal
               existingRoomIds={Object.keys(rooms)}
               pendingHostVerification={pendingHostVerification}
@@ -4936,7 +4940,7 @@ export default function App() {
             <section
               aria-label="Message history"
               aria-live="polite"
-              className="flex-1 overflow-y-auto py-2 relative"
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-2 relative"
             >
               {dragActive && (
                 <div

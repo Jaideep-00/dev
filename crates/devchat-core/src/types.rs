@@ -23,6 +23,8 @@ pub struct NetworkInterfaceCandidate {
     pub name: String,
     pub description: String,
     pub ipv4: String,
+    #[serde(default)]
+    pub ipv6: Option<String>,
     pub is_up: bool,
     pub is_loopback: bool,
 }

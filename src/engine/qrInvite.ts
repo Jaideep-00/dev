@@ -8,6 +8,8 @@ export interface RoomInvitePayload {
   hostFingerprint: string;
   roomName?: string;
   hostAddr?: string;
+  hostEndpointId?: string;
+  hostRelayUrl?: string;
 }
 
 export interface ParsedRoomInvite {
@@ -16,6 +18,8 @@ export interface ParsedRoomInvite {
   hostFingerprint: string | null;
   roomName?: string;
   hostAddr?: string;
+  hostEndpointId?: string;
+  hostRelayUrl?: string;
   fromQrUri: boolean;
 }
 
@@ -31,15 +35,37 @@ function cleanSafeText(raw: string | null, maxLen: number): string | undefined {
 function validateSafeHostAddr(raw: string | null): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (!/^[a-zA-Z0-9._:-]{3,128}$/.test(trimmed) || !trimmed.includes(':')) {
+  if (!/^[a-zA-Z0-9._:[\]-]{3,128}$/.test(trimmed) || !trimmed.includes(':')) {
     return undefined;
   }
   return trimmed;
 }
 
+export function validateSafeEndpointId(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const clean = raw.trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(clean) ? clean : undefined;
+}
+
+export function validateSafeRelayUrl(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length > 256 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+      return undefined;
+    }
+    if (parsed.search !== '' || parsed.hash !== '') return undefined;
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Builds a `devchat://join?...` invitation URI containing ONLY the short-lived
- * PAKE join code, host SHA-256 public-key fingerprint, and optional room label/address.
+ * join code, host SHA-256 public-key fingerprint, and optional room label/LAN/P2P hints.
  * Never includes plaintext room encryption keys or private identity material.
  */
 export function createRoomInviteUri(params: {
@@ -47,6 +73,8 @@ export function createRoomInviteUri(params: {
   hostFingerprint: string;
   roomName?: string;
   hostAddr?: string;
+  hostEndpointId?: string;
+  hostRelayUrl?: string;
 }): RoomInvitePayload {
   const parsedCode = parseJoinCode(params.joinCode);
   if (!parsedCode.ok) {
@@ -69,6 +97,14 @@ export function createRoomInviteUri(params: {
   if (safeAddr) {
     query.set('addr', safeAddr);
   }
+  const safeEid = validateSafeEndpointId(params.hostEndpointId);
+  if (safeEid) {
+    query.set('eid', safeEid);
+  }
+  const safeRelay = validateSafeRelayUrl(params.hostRelayUrl);
+  if (safeRelay) {
+    query.set('relay', safeRelay);
+  }
 
   return {
     uri: `devchat://join?${query.toString()}`,
@@ -77,6 +113,8 @@ export function createRoomInviteUri(params: {
     hostFingerprint: fp,
     ...(safeName ? { roomName: safeName } : {}),
     ...(safeAddr ? { hostAddr: safeAddr } : {}),
+    ...(safeEid ? { hostEndpointId: safeEid } : {}),
+    ...(safeRelay ? { hostRelayUrl: safeRelay } : {}),
   };
 }
 
@@ -141,6 +179,8 @@ export function parseRoomInviteInput(rawInput: string):
         hostFingerprint: fp,
         roomName: cleanSafeText(url.searchParams.get('name'), 48),
         hostAddr: validateSafeHostAddr(url.searchParams.get('addr')),
+        hostEndpointId: validateSafeEndpointId(url.searchParams.get('eid')),
+        hostRelayUrl: validateSafeRelayUrl(url.searchParams.get('relay')),
         fromQrUri: true,
       },
     };
@@ -189,6 +229,10 @@ const QR_M_SPECS: QrVersionSpec[] = [
   { version: 8, maxBytes: 152, ecPerBlock: 22, blocks: [[2, 38], [2, 39]], alignment: [6, 24, 42] },
   { version: 9, maxBytes: 180, ecPerBlock: 22, blocks: [[3, 36], [2, 37]], alignment: [6, 26, 46] },
   { version: 10, maxBytes: 213, ecPerBlock: 26, blocks: [[4, 43], [1, 44]], alignment: [6, 28, 50] },
+  { version: 11, maxBytes: 251, ecPerBlock: 30, blocks: [[1, 50], [4, 51]], alignment: [6, 30, 54] },
+  { version: 12, maxBytes: 287, ecPerBlock: 22, blocks: [[6, 36], [2, 37]], alignment: [6, 32, 58] },
+  { version: 13, maxBytes: 331, ecPerBlock: 22, blocks: [[8, 37], [1, 38]], alignment: [6, 34, 62] },
+  { version: 14, maxBytes: 362, ecPerBlock: 24, blocks: [[4, 40], [5, 41]], alignment: [6, 26, 46, 66] },
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -275,7 +319,7 @@ export function encodeQrMatrix(text: string): QrMatrixResult {
   const bytes = new TextEncoder().encode(text);
   const spec = QR_M_SPECS.find((s) => bytes.length <= s.maxBytes);
   if (!spec) {
-    throw new Error(`QR payload (${bytes.length} bytes) exceeds supported Version 10 EC-M limit.`);
+    throw new Error(`QR payload (${bytes.length} bytes) exceeds supported Version 14 EC-M limit.`);
   }
 
   const totalDataCodewords = spec.blocks.reduce((sum, [cnt, dcw]) => sum + cnt * dcw, 0);

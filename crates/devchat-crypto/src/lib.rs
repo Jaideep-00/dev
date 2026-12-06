@@ -1,4 +1,5 @@
 pub mod dpapi;
+pub mod vault;
 
 use base64::Engine as _;
 use chacha20poly1305::{
@@ -298,6 +299,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+pub fn sign_ed25519_bytes(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let signing = SigningKey::from_bytes(secret_key);
+    signing.sign(message).to_bytes()
+}
+
+pub fn verify_ed25519_bytes(
+    public_key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> bool {
+    let Ok(verifying) = VerifyingKey::from_bytes(public_key) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(signature);
+    verifying.verify(message, &sig).is_ok()
 }
 
 #[cfg(test)]

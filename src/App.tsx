@@ -156,18 +156,29 @@ import {
 } from './engine/seed';
 import {
   clearNativeWorkspace,
+  configureNativeP2pRelay,
   deleteNativeRoomFts,
+  disconnectNativeP2pPeer,
+  getNativePeerConnections,
   getNativeRuntimeInfo,
   indexNativeMessageFts,
   isTauriRuntime,
   listNativeWindowsAdapters,
   loadNativeWorkspaceResult,
   saveNativeWorkspaceResult,
+  setNativeResourceProfile,
   subscribeCliFileOffers,
+  syncNativePeerRelayMembers,
   takeCliStagedFile,
   validateNativeLocalhostShare,
   type NativeRuntimeInfo,
+  type RelayConfig,
 } from './engine/tauriBridge';
+import {
+  budgetForResourceProfile,
+  type PeerTransportSnapshot,
+  type ResourceProfile,
+} from './engine/transport';
 import {
   DEFAULT_SECRET_SCAN_PREFS,
   buildLabControlPacket,
@@ -563,6 +574,13 @@ export default function App() {
   const [nativeRuntimeInfo, setNativeRuntimeInfo] = useState<NativeRuntimeInfo | null>(null);
   const nativeBulkTcpPortRef = useRef<number | null>(null);
   nativeBulkTcpPortRef.current = nativeRuntimeInfo?.bulkTcpPort ?? null;
+  const nativeEndpointIdRef = useRef<string | null>(null);
+  nativeEndpointIdRef.current = nativeRuntimeInfo?.endpointId ?? null;
+  const nativeRelayUrlRef = useRef<string | null>(null);
+  nativeRelayUrlRef.current = nativeRuntimeInfo?.relayUrls?.[0] ?? null;
+  const peerP2pEndpointsRef = useRef<Record<AuthorId, { endpointId: string; relayUrl?: string }>>({});
+  const [resourceProfile, setResourceProfile] = useState<ResourceProfile>('good_network');
+  const [peerTransportSnapshots, setPeerTransportSnapshots] = useState<PeerTransportSnapshot[]>([]);
   const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
@@ -846,11 +864,20 @@ export default function App() {
     if (adapters) setNativeAdapters(adapters);
   }, []);
 
+  const refreshLanAndPeerSnapshots = useCallback(async () => {
+    await refreshLanReachability();
+    if (isTauriRuntime()) {
+      const snaps = await getNativePeerConnections();
+      setPeerTransportSnapshots(snaps);
+    }
+  }, [refreshLanReachability]);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    void refreshLanReachability();
-    const bootFollowup = window.setTimeout(() => void refreshLanReachability(), 600);
-    const interval = window.setInterval(() => void refreshLanReachability(), 15_000);
+    void refreshLanAndPeerSnapshots();
+    const bootFollowup = window.setTimeout(() => void refreshLanAndPeerSnapshots(), 600);
+    const pollIntervalMs = resourceProfile === 'good_network' ? 15_000 : 35_000;
+    const interval = window.setInterval(() => void refreshLanAndPeerSnapshots(), pollIntervalMs);
     const onNetworkChange = () => void refreshLanReachability();
     window.addEventListener('focus', onNetworkChange);
     window.addEventListener('online', onNetworkChange);
@@ -1040,6 +1067,12 @@ export default function App() {
                 ? `[${sourceIp}]:${pkt.bulkTcpPort}`
                 : `${sourceIp}:${pkt.bulkTcpPort}`;
             }
+          }
+          if (verifiedMember && pkt.endpointId) {
+            peerP2pEndpointsRef.current[pkt.senderId] = {
+              endpointId: pkt.endpointId,
+              ...(pkt.relayUrl ? { relayUrl: pkt.relayUrl } : {}),
+            };
           }
         })();
         return;
@@ -2167,6 +2200,8 @@ export default function App() {
           roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
           publicKeyJwk: me.publicKeyJwk,
           ...(nativeBulkTcpPortRef.current ? { bulkTcpPort: nativeBulkTcpPortRef.current } : {}),
+          ...(nativeEndpointIdRef.current ? { endpointId: nativeEndpointIdRef.current } : {}),
+          ...(nativeRelayUrlRef.current ? { relayUrl: nativeRelayUrlRef.current } : {}),
         });
       }
 
@@ -2231,14 +2266,16 @@ export default function App() {
       if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
 
       const now = Date.now();
+      const budget = budgetForResourceProfile(resourceProfile);
+      const activeHeartbeatMs = Math.max(HEARTBEAT_INTERVAL_MS, budget.heartbeatIntervalMs);
       const activeRooms = Object.values(stateRef.current.rooms).filter(
         (r) => r.members[me.authorId]?.status === 'active',
       );
 
-      // Periodic authenticated hello heartbeat so peers detect disconnection/reconnection.
+      // Adaptive authenticated hello heartbeat so peers detect disconnection/reconnection without burning mobile battery.
       if (
         activeRooms.length > 0 &&
-        syncCoordinatorRef.current.shouldSendSync('hello:heartbeat', now, HEARTBEAT_INTERVAL_MS)
+        syncCoordinatorRef.current.shouldSendSync('hello:heartbeat', now, activeHeartbeatMs)
       ) {
         void currentMesh.send({
           type: 'hello',
@@ -2247,6 +2284,8 @@ export default function App() {
           roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
           publicKeyJwk: me.publicKeyJwk,
           ...(nativeBulkTcpPortRef.current ? { bulkTcpPort: nativeBulkTcpPortRef.current } : {}),
+          ...(nativeEndpointIdRef.current ? { endpointId: nativeEndpointIdRef.current } : {}),
+          ...(nativeRelayUrlRef.current ? { relayUrl: nativeRelayUrlRef.current } : {}),
         });
       }
 
@@ -2886,6 +2925,7 @@ export default function App() {
     canonicalCode: string,
     manualAddr: string | null,
     expectedHostFingerprint: string | null = null,
+    p2pHint: { endpointId?: string; relayUrl?: string } | null = null,
   ): Promise<
     | { ok: true; roomId: string }
     | { ok: false; kind: 'wrong-code' | 'not-found'; message: string; attemptsRemaining?: number }
@@ -2973,6 +3013,18 @@ export default function App() {
 
         // Only a proof of the join code is sent; the code itself never leaves
         // this device in a LAN packet.
+        if (manualAddr && isTauriRuntime()) {
+          void meshRef.current?.sendUnicast(manualAddr, request);
+        }
+        if (p2pHint?.endpointId && isTauriRuntime()) {
+          void meshRef.current?.sendP2p({
+            authorId: 'join-host',
+            endpointId: p2pHint.endpointId,
+            relayUrl: p2pHint.relayUrl ?? null,
+            lane: 'control',
+            packet: request,
+          });
+        }
         meshRef.current?.send(request);
       });
 
@@ -3226,9 +3278,25 @@ export default function App() {
       return { acceptedLocal: true, transmitted: false };
     }
 
-    // Broadcast to live browser tabs or native LAN UDP peers and schedule retry on failure.
+    // Deliver over local LAN mesh AND encrypted cross-network P2P links for verified remote endpoints.
     const nowMs = Date.now();
     const sendRes = await meshRef.current.send(prep.packet);
+    if (isTauriRuntime()) {
+      for (const m of Object.values(room.members)) {
+        if (m.id !== identity.authorId && m.status === 'active') {
+          const p2pTarget = peerP2pEndpointsRef.current[m.id];
+          if (p2pTarget) {
+            void meshRef.current.sendP2p({
+              authorId: m.id,
+              endpointId: p2pTarget.endpointId,
+              relayUrl: p2pTarget.relayUrl ?? null,
+              lane: 'control',
+              packet: prep.packet,
+            });
+          }
+        }
+      }
+    }
     setRooms((prev) => {
       const target = prev[roomId];
       if (!target) return prev;
@@ -3310,6 +3378,22 @@ export default function App() {
       });
 
       const sendRes = await mesh.send(prep.packet);
+      if (isTauriRuntime()) {
+        for (const m of Object.values(room.members)) {
+          if (m.id !== me.authorId && m.status === 'active') {
+            const p2pTarget = peerP2pEndpointsRef.current[m.id];
+            if (p2pTarget) {
+              void mesh.sendP2p({
+                authorId: m.id,
+                endpointId: p2pTarget.endpointId,
+                relayUrl: p2pTarget.relayUrl ?? null,
+                lane: 'control',
+                packet: prep.packet,
+              });
+            }
+          }
+        }
+      }
       const completedAtMs = Date.now();
       setRooms((prev) => {
         const target = prev[roomId];
@@ -3770,9 +3854,23 @@ export default function App() {
         fileTransferManagerRef.current.setTransportMode(fileId, 'tcp');
         return tcpRes;
       }
-      // Clear unreachable TCP endpoint so remaining chunks immediately fail over to UDP mesh
+      // Clear unreachable TCP endpoint so remaining chunks fall over cleanly
       // until the peer's next verified hello refreshes its TCP endpoint.
       delete peerBulkTcpAddrsRef.current[targetPeerId];
+    }
+    const p2pTarget = isTauriRuntime() ? peerP2pEndpointsRef.current[targetPeerId] : undefined;
+    if (p2pTarget) {
+      const p2pRes = await mesh.sendP2p({
+        authorId: targetPeerId,
+        endpointId: p2pTarget.endpointId,
+        relayUrl: p2pTarget.relayUrl ?? null,
+        lane: 'bulk',
+        packet,
+      });
+      if (p2pRes.ok) {
+        fileTransferManagerRef.current.setTransportMode(fileId, 'tcp');
+        return p2pRes;
+      }
     }
     fileTransferManagerRef.current.setTransportMode(fileId, 'lan_mesh');
     return mesh.send(packet);
@@ -4171,6 +4269,21 @@ export default function App() {
       getRoom: (id) => stateRef.current.rooms[id],
       commitRoom: commitRoomMutation,
     });
+    if (result.ok && isTauriRuntime()) {
+      const hint = peerP2pEndpointsRef.current[targetId];
+      if (hint?.endpointId) {
+        void disconnectNativeP2pPeer(hint.endpointId, targetId);
+      }
+      delete peerP2pEndpointsRef.current[targetId];
+      delete peerBulkTcpAddrsRef.current[targetId];
+      const latestRoom = stateRef.current.rooms[roomId];
+      if (latestRoom) {
+        const activeIds = Object.values(latestRoom.members)
+          .filter((m) => m.status === 'active')
+          .map((m) => m.id);
+        void syncNativePeerRelayMembers(roomId, activeIds);
+      }
+    }
     publishRotationOutcome(roomId, result);
   }
 
@@ -4960,6 +5073,19 @@ export default function App() {
               discoveryStage={discoveryStage}
               simNet={simNet}
               allPeersOffline={allPeersOffline}
+              resourceProfile={resourceProfile}
+              peerSnapshots={peerTransportSnapshots}
+              onChangeResourceProfile={(nextProfile) => {
+                setResourceProfile(nextProfile);
+                if (isTauriRuntime()) {
+                  void setNativeResourceProfile(nextProfile);
+                }
+              }}
+              onConfigureRelay={async (cfg: RelayConfig) => {
+                const eid = await configureNativeP2pRelay(cfg);
+                await refreshLanAndPeerSnapshots();
+                return eid;
+              }}
               onBack={() => setScreen('room')}
               onRestoreIdentity={(restored) => setIdentity(restored)}
               onCycleDiscoveryStage={() =>
@@ -5965,6 +6091,8 @@ export default function App() {
           selfId={identity.authorId}
           selfListenAddr={lanReachability.primaryAddr ?? ''}
           selfListenStatus={lanReachability.statusMessage}
+          selfEndpointId={nativeRuntimeInfo?.endpointId ?? null}
+          selfRelayUrl={nativeRuntimeInfo?.relayUrls?.[0] ?? null}
           hostFingerprint={activeRoomHostFingerprint}
           allPeersOffline={allPeersOffline}
           inviteSecondsRemaining={inviteSecondsRemaining}

@@ -104,6 +104,8 @@ export interface Member {
   removedEpoch?: Epoch;
   presence: PeerPresence;
   lanIp?: string;
+  endpointId?: string;
+  relayUrl?: string;
   publicKeyJwk?: JsonWebKey;
 }
 
@@ -268,6 +270,7 @@ export interface NetworkInterfaceCandidate {
   name: string;
   description: string;
   ipv4: string;
+  ipv6?: string | null;
   isUp: boolean;
   isLoopback: boolean;
 }

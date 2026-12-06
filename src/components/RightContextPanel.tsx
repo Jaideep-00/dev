@@ -46,6 +46,8 @@ interface RightContextPanelProps {
   selfId: AuthorId;
   selfListenAddr: string;
   selfListenStatus?: string;
+  selfEndpointId?: string | null;
+  selfRelayUrl?: string | null;
   hostFingerprint: string | null;
   allPeersOffline: boolean;
   inviteSecondsRemaining: number;
@@ -80,6 +82,8 @@ export function RightContextPanel({
   selfId,
   selfListenAddr,
   selfListenStatus,
+  selfEndpointId,
+  selfRelayUrl,
   hostFingerprint,
   allPeersOffline,
   inviteSecondsRemaining,
@@ -583,6 +587,8 @@ export function RightContextPanel({
                         hostFingerprint,
                         roomName: room.name,
                         hostAddr: selfListenAddr,
+                        hostEndpointId: selfEndpointId ?? undefined,
+                        hostRelayUrl: selfRelayUrl ?? undefined,
                       });
                       return (
                         <div className="flex justify-center pt-1">

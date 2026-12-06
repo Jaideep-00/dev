@@ -22,6 +22,27 @@ const VIRTUAL_KEYWORDS: &[&str] = &[
     "loopback",
 ];
 
+/// Cross-platform safe filename sanitizer removing path traversal, control characters, and reserved names.
+pub fn sanitize_filename(raw: &str) -> String {
+    sanitize_windows_filename(raw)
+}
+
+/// Returns true when `ip` is a usable global unicast (or ULA) IPv6 address (excludes loopback, unspecified, multicast, link-local).
+pub fn is_usable_global_ipv6(ip: &str) -> bool {
+    let Ok(v6) = ip.trim().parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return false;
+    }
+    let seg0 = v6.segments()[0];
+    // Reject link-local fe80::/10 and IPv4-mapped/compatible ::ffff:0:0/96
+    if (seg0 & 0xffc0) == 0xfe80 || v6.to_ipv4_mapped().is_some() {
+        return false;
+    }
+    true
+}
+
 /// Neutralize Windows path traversal, drive letters, reserved device names, and illegal NTFS characters.
 pub fn sanitize_windows_filename(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
@@ -159,6 +180,7 @@ mod tests {
                 name: "vEthernet (WSL)".into(),
                 description: "Hyper-V Virtual Ethernet Adapter".into(),
                 ipv4: "172.28.16.1".into(),
+                ipv6: None,
                 is_up: true,
                 is_loopback: false,
             },
@@ -166,6 +188,7 @@ mod tests {
                 name: "Tailscale".into(),
                 description: "Tailscale WireGuard Tunnel".into(),
                 ipv4: "100.64.14.9".into(),
+                ipv6: None,
                 is_up: true,
                 is_loopback: false,
             },
@@ -173,10 +196,15 @@ mod tests {
                 name: "Wi-Fi".into(),
                 description: "Intel(R) Wi-Fi 6E AX211".into(),
                 ipv4: "192.168.1.42".into(),
+                ipv6: Some("2001:db8::42".into()),
                 is_up: true,
                 is_loopback: false,
             },
         ];
+
+        assert!(is_usable_global_ipv6("2001:db8::42"));
+        assert!(!is_usable_global_ipv6("fe80::1"));
+        assert!(!is_usable_global_ipv6("::1"));
 
         let chosen = select_lan_interface(&adapters).expect("should select physical Wi-Fi");
         assert_eq!(chosen.name, "Wi-Fi");
@@ -186,6 +214,7 @@ mod tests {
                 name: "Any".into(),
                 description: "Unspecified".into(),
                 ipv4: "0.0.0.0".into(),
+                ipv6: None,
                 is_up: true,
                 is_loopback: false,
             },
@@ -193,6 +222,7 @@ mod tests {
                 name: "Ethernet".into(),
                 description: "APIPA".into(),
                 ipv4: "169.254.10.20".into(),
+                ipv6: None,
                 is_up: true,
                 is_loopback: false,
             },

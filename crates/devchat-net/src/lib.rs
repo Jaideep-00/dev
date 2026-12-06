@@ -1,6 +1,20 @@
+pub mod interface;
+pub mod p2p;
+pub mod peer_relay;
+pub mod signaling;
+pub mod transport;
+
 use devchat_core::safety::select_lan_interface;
 pub use devchat_core::types::MAX_UDP_PACKET_BYTES;
 use devchat_core::types::NetworkInterfaceCandidate;
+pub use interface::enumerate_lan_interfaces;
+pub use p2p::{build_endpoint_addr, IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig, RelayConfigMode};
+pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
+pub use signaling::{
+    RendezvousClient, RendezvousDirectory, RendezvousServerHandle, SignalingError,
+    SignedPeerAnnouncement,
+};
+pub use transport::{ConnectionRegistry, TransportEnvelopeMeta};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -339,42 +353,18 @@ impl InboundRateLimiter {
     }
 }
 
-/// Enumerates real host IPv4 interfaces (Windows Wi-Fi, Ethernet, WSL, Hyper-V, VPN adapters).
-pub fn enumerate_lan_interfaces() -> Vec<NetworkInterfaceCandidate> {
-    let Ok(ifaces) = if_addrs::get_if_addrs() else {
-        return Vec::new();
-    };
-
-    ifaces
-        .into_iter()
-        .filter_map(|iface| {
-            let iface_is_loopback = iface.is_loopback();
-
-            match iface.addr {
-                if_addrs::IfAddr::V4(v4) => {
-                    let ip = v4.ip.to_string();
-                    let is_loopback = iface_is_loopback || v4.ip.is_loopback();
-
-                    Some(NetworkInterfaceCandidate {
-                        description: format!("IPv4 Interface ({})", iface.name),
-                        name: iface.name,
-                        ipv4: ip,
-                        is_up: true,
-                        is_loopback,
-                    })
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
-
 pub fn selected_lan_interface() -> Option<NetworkInterfaceCandidate> {
     let all = enumerate_lan_interfaces();
     select_lan_interface(&all)
 }
 
-type OutboundPacket = (Vec<u8>, oneshot::Sender<Result<(), NetError>>);
+#[derive(Debug, Clone, Copy)]
+enum OutboundUdpTarget {
+    Broadcast,
+    Unicast(SocketAddr),
+}
+
+type OutboundPacket = (Vec<u8>, OutboundUdpTarget, oneshot::Sender<Result<(), NetError>>);
 
 #[derive(Clone)]
 pub struct LanMeshHandle {
@@ -399,33 +389,63 @@ impl LanMeshHandle {
 
         let (tx, mut rx) = mpsc::channel::<OutboundPacket>(128);
 
-        // Outbound LAN broadcaster task
+        // Outbound LAN broadcaster & unicast sender task
         let send_sock = Arc::clone(&socket);
         tokio::spawn(async move {
             let broadcast_target = format!("255.255.255.255:{DEVCHAT_LAN_UDP_PORT}");
             let loopback_target = format!("127.0.0.1:{DEVCHAT_LAN_UDP_PORT}");
-            while let Some((payload, reply_tx)) = rx.recv().await {
+            let mut v6_send_sock: Option<UdpSocket> = None;
+            while let Some((payload, dest, reply_tx)) = rx.recv().await {
                 if payload.len() > MAX_UDP_PACKET_BYTES {
                     let _ = reply_tx.send(Err(NetError::PacketTooLarge(payload.len())));
                     continue;
                 }
-                let bcast_res = send_sock.send_to(&payload, &broadcast_target).await;
-                let loop_ok = if bcast_res.as_ref().err().is_some_and(is_message_too_large_error) {
-                    false
-                } else {
-                    send_sock.send_to(&payload, &loopback_target).await.is_ok()
-                };
-                let outcome = match bcast_res {
-                    Ok(_) => Ok(()),
-                    Err(err) => {
-                        if is_message_too_large_error(&err) || !loop_ok {
-                            Err(NetError::Io(err))
-                        } else {
-                            // Broadcast failed while loopback succeeded; surface LAN send failure
-                            // so the caller does not mark peers as having received the packet.
-                            Err(NetError::Io(err))
+                let outcome = match dest {
+                    OutboundUdpTarget::Broadcast => {
+                        let bcast_res = send_sock.send_to(&payload, &broadcast_target).await;
+                        let loop_ok =
+                            if bcast_res.as_ref().err().is_some_and(is_message_too_large_error) {
+                                false
+                            } else {
+                                send_sock.send_to(&payload, &loopback_target).await.is_ok()
+                            };
+                        match bcast_res {
+                            Ok(_) => Ok(()),
+                            Err(err) => {
+                                if is_message_too_large_error(&err) || !loop_ok {
+                                    Err(NetError::Io(err))
+                                } else {
+                                    // Broadcast failed while loopback succeeded; surface LAN send failure
+                                    // so the caller does not mark peers as having received the packet.
+                                    Err(NetError::Io(err))
+                                }
+                            }
                         }
                     }
+                    OutboundUdpTarget::Unicast(addr) => match addr {
+                        SocketAddr::V4(_) => send_sock
+                            .send_to(&payload, addr)
+                            .await
+                            .map(|_| ())
+                            .map_err(NetError::Io),
+                        SocketAddr::V6(_) => {
+                            if v6_send_sock.is_none() {
+                                v6_send_sock = UdpSocket::bind("[::]:0").await.ok();
+                            }
+                            if let Some(ref sock6) = v6_send_sock {
+                                sock6
+                                    .send_to(&payload, addr)
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(NetError::Io)
+                            } else {
+                                Err(NetError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::AddrNotAvailable,
+                                    "IPv6 UDP socket unavailable",
+                                )))
+                            }
+                        }
+                    },
                 };
                 let _ = reply_tx.send(outcome);
             }
@@ -462,7 +482,25 @@ impl LanMeshHandle {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send((bytes, reply_tx))
+            .send((bytes, OutboundUdpTarget::Broadcast, reply_tx))
+            .await
+            .map_err(|_| NetError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| NetError::ChannelClosed)?
+    }
+
+    /// Sends a unicast UDP datagram directly to `target` (supports both IPv4 and IPv6).
+    pub async fn send_unicast_json(
+        &self,
+        target: SocketAddr,
+        packet_json: String,
+    ) -> Result<(), NetError> {
+        let bytes = packet_json.into_bytes();
+        if bytes.len() > MAX_UDP_PACKET_BYTES {
+            return Err(NetError::PacketTooLarge(bytes.len()));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send((bytes, OutboundUdpTarget::Unicast(target), reply_tx))
             .await
             .map_err(|_| NetError::ChannelClosed)?;
         reply_rx.await.map_err(|_| NetError::ChannelClosed)?

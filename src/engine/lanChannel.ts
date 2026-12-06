@@ -19,13 +19,18 @@ import {
 } from './types';
 import { isHexString, isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
 import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } from './keyExchange';
+import type { TrafficLane, TransportPathKind } from './transport';
 import {
   broadcastNativeLanPacket,
   isTauriRuntime,
   sendNativeBulkTcpPacket,
+  sendNativeP2pPacket,
+  sendNativeUnicastLanPacket,
   subscribeNativeBulkPackets,
   subscribeNativeLanPackets,
+  subscribeNativeP2pPackets,
 } from './tauriBridge';
+import { validateSafeEndpointId, validateSafeRelayUrl } from './qrInvite';
 
 export const MAX_LAN_PACKET_BYTES = MAX_UDP_PACKET_BYTES;
 export const MAX_BULK_TCP_PACKET_BYTES = 512 * 1024;
@@ -283,6 +288,8 @@ export type LanWirePacket =
       roomIds: RoomId[];
       publicKeyJwk: JsonWebKey;
       bulkTcpPort?: number;
+      endpointId?: string;
+      relayUrl?: string;
     }
   | {
       type: 'join_request';
@@ -495,7 +502,9 @@ const CHANNEL_NAME = 'devchat-lan-v1';
 
 export interface IncomingPacketMeta {
   sourceAddr?: string;
-  transport?: 'udp' | 'tcp' | 'broadcast_channel';
+  transport?: 'udp' | 'tcp' | 'broadcast_channel' | 'p2p_direct' | 'p2p_relay';
+  endpointId?: string;
+  pathKind?: TransportPathKind;
 }
 
 export interface BrowserLanPacketGuard {
@@ -515,6 +524,7 @@ export interface LanTransportOutcome {
   broadcastChannel: boolean;
   nativeUdp?: boolean;
   nativeTcp?: boolean;
+  nativeP2p?: TransportPathKind;
 }
 
 export type LanSendResult =
@@ -541,6 +551,7 @@ export class BrowserLanMesh {
   private channel: BroadcastChannel | null = null;
   private nativeUnlisten: (() => void) | null = null;
   private bulkTcpUnlisten: (() => void) | null = null;
+  private p2pUnlisten: (() => void) | null = null;
   private closed = false;
   private guard: BrowserLanPacketGuard | undefined;
   private onRejected: ((reason: string, meta?: IncomingPacketMeta) => void) | undefined;
@@ -604,6 +615,26 @@ export class BrowserLanMesh {
           }
         } else {
           this.bulkTcpUnlisten = unlisten;
+        }
+      });
+
+      void subscribeNativeP2pPackets((parsed, p2pMeta) => {
+        if (this.closed) return;
+        handleIncoming(parsed, {
+          sourceAddr: p2pMeta.sourceAddr,
+          transport: p2pMeta.pathKind === 'external_relay' || p2pMeta.pathKind === 'peer_relay' ? 'p2p_relay' : 'p2p_direct',
+          endpointId: p2pMeta.senderEndpointId,
+          pathKind: p2pMeta.pathKind,
+        });
+      }).then((unlisten) => {
+        if (this.closed) {
+          try {
+            void Promise.resolve(unlisten?.()).catch(() => {});
+          } catch {
+            // ignore cleanup errors
+          }
+        } else {
+          this.p2pUnlisten = unlisten;
         }
       });
     }
@@ -745,6 +776,79 @@ export class BrowserLanMesh {
     );
   }
 
+  /** Sends a unicast UDP packet directly to a known peer IP:port while keeping validation bounds. */
+  sendUnicast(targetAddr: string, pkt: LanWirePacket): Promise<LanSendResult> {
+    if (this.closed) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        error: 'LAN mesh transport is closed.',
+      });
+    }
+    const serializedBytes = getPacketSerializedByteLength(pkt);
+    if (serializedBytes === null) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        error: 'Packet could not be serialized.',
+      });
+    }
+    if (serializedBytes > MAX_LAN_PACKET_BYTES) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'oversized',
+        serializedBytes,
+        error: `Packet size (${serializedBytes.toLocaleString()} bytes) exceeds limit.`,
+      });
+    }
+    if (!validateLanWirePacket(pkt)) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        serializedBytes,
+        error: 'Outgoing unicast packet failed validation.',
+      });
+    }
+    let broadcastChannelSent = false;
+    if (this.channel) {
+      try {
+        this.channel.postMessage(pkt);
+        broadcastChannelSent = true;
+      } catch {
+        broadcastChannelSent = false;
+      }
+    }
+    if (isTauriRuntime()) {
+      return sendNativeUnicastLanPacket(targetAddr, pkt).then((res) =>
+        res.ok
+          ? {
+              ok: true,
+              serializedBytes,
+              transports: { broadcastChannel: broadcastChannelSent, nativeUdp: true },
+            }
+          : {
+              ok: false,
+              reason: 'transport_error',
+              serializedBytes,
+              transports: { broadcastChannel: broadcastChannelSent, nativeUdp: false },
+              error: res.error,
+            },
+      );
+    }
+    if (!broadcastChannelSent) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        error: 'No unicast transport available.',
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      serializedBytes,
+      transports: { broadcastChannel: true },
+    });
+  }
+
   close(): void {
     this.closed = true;
     this.channel?.close();
@@ -753,6 +857,66 @@ export class BrowserLanMesh {
     this.nativeUnlisten = null;
     this.bulkTcpUnlisten?.();
     this.bulkTcpUnlisten = null;
+    this.p2pUnlisten?.();
+    this.p2pUnlisten = null;
+  }
+
+  /** Sends an authenticated DevChat packet across an encrypted `iroh` QUIC peer link or relay. */
+  sendP2p(params: {
+    authorId: string;
+    endpointId: string;
+    directAddrs?: string[];
+    relayUrl?: string | null;
+    lane: TrafficLane;
+    packet: LanWirePacket;
+  }): Promise<LanSendResult> {
+    if (this.closed || !isTauriRuntime()) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        error: 'Native P2P transport is unavailable.',
+      });
+    }
+    const serializedBytes = getPacketSerializedByteLength(params.packet);
+    if (serializedBytes === null) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        error: 'P2P packet could not be serialized.',
+      });
+    }
+    const allowBulk = params.lane === 'bulk';
+    const maxAllowed = allowBulk ? MAX_BULK_TCP_PACKET_BYTES : MAX_LAN_PACKET_BYTES;
+    if (serializedBytes > maxAllowed) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'oversized',
+        serializedBytes,
+        error: `P2P packet (${serializedBytes.toLocaleString()} bytes) exceeds limit.`,
+      });
+    }
+    if (!validateLanWirePacket(params.packet, { allowBulkTcp: allowBulk })) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        serializedBytes,
+        error: 'Outgoing P2P packet failed validation.',
+      });
+    }
+    return sendNativeP2pPacket(params).then((res) =>
+      res.ok
+        ? {
+            ok: true,
+            serializedBytes,
+            transports: { broadcastChannel: false, nativeP2p: res.pathKind },
+          }
+        : {
+            ok: false,
+            reason: 'transport_error',
+            serializedBytes,
+            error: res.error,
+          },
+    );
   }
 }
 
@@ -793,7 +957,9 @@ export function validateLanWirePacket(
         (pkt.bulkTcpPort === undefined ||
           (Number.isSafeInteger(pkt.bulkTcpPort) &&
             pkt.bulkTcpPort > 0 &&
-            pkt.bulkTcpPort <= 65_535))
+            pkt.bulkTcpPort <= 65_535)) &&
+        (pkt.endpointId === undefined || validateSafeEndpointId(pkt.endpointId) !== undefined) &&
+        (pkt.relayUrl === undefined || validateSafeRelayUrl(pkt.relayUrl) !== undefined)
       );
     case 'join_request':
       return (

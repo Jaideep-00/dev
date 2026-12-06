@@ -200,7 +200,9 @@ export class NetworkPacketGuard {
     }
 
     const isBulkTcpPacket =
-      meta?.transport === 'tcp' &&
+      (meta?.transport === 'tcp' ||
+        meta?.transport === 'p2p_direct' ||
+        meta?.transport === 'p2p_relay') &&
       (raw.type === 'file_chunk' ||
         raw.type === 'file_chunk_req' ||
         raw.type === 'file_accept' ||

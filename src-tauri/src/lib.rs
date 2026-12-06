@@ -9,12 +9,17 @@ use devchat_cli::{
     CliSendResponse, MAX_ROOM_SELECTOR_BYTES,
 };
 use devchat_core::safety::sanitize_windows_filename;
+use devchat_core::transport::{
+    AdaptiveNetworkBudget, PeerTransportSnapshot, ResourceProfile, TrafficLane, TransportPathKind,
+};
 use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_crypto::dpapi::is_dpapi_active;
+use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
-    enumerate_lan_interfaces, selected_lan_interface, validate_bulk_tcp_frame_with_type,
-    validate_inbound_udp_frame, BulkTcpHandle, LanMeshHandle, MAX_BULK_TCP_PACKET_BYTES,
-    MAX_UDP_PACKET_BYTES,
+    build_endpoint_addr, enumerate_lan_interfaces, selected_lan_interface,
+    validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame, BulkTcpHandle,
+    ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService, RelayConfig,
+    RelayConfigMode, MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
 use rand::RngCore;
@@ -64,6 +69,11 @@ struct AppState {
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
     bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
+    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_secret_key: [u8; 32],
+    p2p_relay_config: Arc<RwLock<RelayConfig>>,
+    peer_relay: Arc<PeerRelayService>,
+    connection_registry: Arc<ConnectionRegistry>,
     pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
 }
 
@@ -200,6 +210,17 @@ fn validate_bulk_tcp_target(target_addr: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+fn validate_lan_udp_target(target_addr: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = target_addr
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid peer UDP endpoint address (expected IP:port or [IPv6]:port).".to_string())?;
+    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return Err("Refusing unspecified, multicast, or zero-port UDP target.".to_string());
+    }
+    Ok(addr)
+}
+
 fn validate_outbound_bulk_tcp_json(packet_json: &str) -> Result<String, String> {
     let bytes = packet_json.as_bytes();
     if bytes.len() > MAX_BULK_TCP_PACKET_BYTES {
@@ -225,6 +246,9 @@ struct RuntimeInfo {
     lan_ip: Option<String>,
     udp_port: u16,
     bulk_tcp_port: Option<u16>,
+    endpoint_id: Option<String>,
+    relay_mode: RelayConfigMode,
+    relay_urls: Vec<String>,
     lan_listening: bool,
     lan_error: Option<String>,
 }
@@ -234,6 +258,51 @@ struct RuntimeInfo {
 struct IncomingLanEvent {
     packet_json: String,
     source_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingP2pEvent {
+    packet_json: String,
+    sender_endpoint_id: String,
+    lane: TrafficLane,
+    path_kind: TransportPathKind,
+    source_addr: String,
+}
+
+fn load_or_create_p2p_secret_key(db_path: &Path) -> [u8; 32] {
+    let key_path = db_path.with_file_name("devchat_p2p.key");
+    let vault = platform_default_vault();
+    if let Ok(sealed) = std::fs::read(&key_path) {
+        if let Ok(raw) = vault.unprotect(&sealed) {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                return arr;
+            }
+        }
+    }
+    let mut fresh = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut fresh);
+    if vault.is_os_backed() {
+        if let Ok(sealed) = vault.protect(&fresh) {
+            if let Some(parent) = key_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&key_path, sealed);
+        }
+    }
+    fresh
+}
+
+fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
+    if cfg.custom_relay_urls.len() > 8 {
+        return Err("Too many custom relay URLs (max 8).".to_string());
+    }
+    for url in &cfg.custom_relay_urls {
+        if !devchat_net::signaling::validate_https_relay_url(url.trim()) {
+            return Err(format!("Invalid HTTPS relay URL: {url}"));
+        }
+    }
+    Ok(())
 }
 
 fn default_db_path() -> PathBuf {
@@ -264,6 +333,11 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         let guard = state.bulk_tcp.read().await;
         guard.as_ref().map(|h| h.local_addr.port())
     };
+    let endpoint_id = {
+        let guard = state.p2p_mesh.read().await;
+        guard.as_ref().map(|h| h.endpoint_id_string())
+    };
+    let relay_cfg = state.p2p_relay_config.read().await.clone();
 
     Ok(RuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -273,6 +347,9 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         lan_ip: chosen.map(|c| c.ipv4),
         udp_port: port,
         bulk_tcp_port,
+        endpoint_id,
+        relay_mode: relay_cfg.mode,
+        relay_urls: relay_cfg.custom_relay_urls,
         lan_listening,
         lan_error,
     })
@@ -372,6 +449,142 @@ async fn broadcast_lan_packet(
 }
 
 #[tauri::command]
+async fn send_unicast_lan_packet(
+    state: State<'_, AppState>,
+    target_addr: String,
+    packet_json: String,
+) -> Result<(), String> {
+    let addr = validate_lan_udp_target(&target_addr)?;
+    let validated = validate_outbound_lan_json(&packet_json)?;
+    let guard = state.lan_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        handle
+            .send_unicast_json(addr, validated)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        let err_guard = state.lan_mesh_error.read().await.clone();
+        Err(err_guard.unwrap_or_else(|| "LAN UDP transport is not ready.".to_string()))
+    }
+}
+
+#[tauri::command]
+fn get_peer_connections(state: State<'_, AppState>) -> Vec<PeerTransportSnapshot> {
+    state.connection_registry.snapshots()
+}
+
+#[tauri::command]
+fn set_resource_profile(
+    state: State<'_, AppState>,
+    profile: ResourceProfile,
+) -> AdaptiveNetworkBudget {
+    state.connection_registry.set_resource_profile(profile)
+}
+
+#[tauri::command]
+async fn connect_and_send_p2p_packet(
+    state: State<'_, AppState>,
+    author_id: String,
+    endpoint_id: String,
+    direct_addrs: Vec<String>,
+    relay_url: Option<String>,
+    lane: TrafficLane,
+    packet_json: String,
+) -> Result<TransportPathKind, String> {
+    validate_identifier(&author_id, "Author ID")?;
+    let validated = match lane {
+        TrafficLane::Control => validate_outbound_lan_json(&packet_json)?,
+        TrafficLane::Bulk => validate_outbound_bulk_tcp_json(&packet_json)?,
+    };
+    let mut parsed_addrs = Vec::new();
+    for raw in direct_addrs.iter().take(8) {
+        if let Ok(sa) = raw.trim().parse::<SocketAddr>() {
+            if sa.port() > 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast() {
+                parsed_addrs.push(sa);
+            }
+        }
+    }
+    let addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
+        .map_err(|e| e.to_string())?;
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        handle
+            .connect_and_send_json(&author_id, addr, lane, &validated)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Err("Cross-network P2P transport is initializing or unavailable.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn disconnect_p2p_peer(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    author_id: String,
+) -> Result<(), String> {
+    validate_identifier(&author_id, "Author ID")?;
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        handle.disconnect_peer(&endpoint_id, &author_id).await;
+    } else {
+        state.connection_registry.remove_peer(&author_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn configure_p2p_relay(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    relay_config: RelayConfig,
+) -> Result<Option<String>, String> {
+    validate_relay_config(&relay_config)?;
+    {
+        let mut cfg_guard = state.p2p_relay_config.write().await;
+        *cfg_guard = relay_config.clone();
+    }
+    if let Some(old) = state.p2p_mesh.write().await.take() {
+        old.close().await;
+    }
+    let reg = Arc::clone(&state.connection_registry);
+    let emitter = app.clone();
+    let new_handle = IrohMeshHandle::start(
+        Some(state.p2p_secret_key),
+        relay_config,
+        reg,
+        move |pkt| {
+            let _ = emitter.emit(
+                "devchat://p2p-packet",
+                IncomingP2pEvent {
+                    packet_json: pkt.packet_json,
+                    sender_endpoint_id: pkt.sender_endpoint_id,
+                    lane: pkt.lane,
+                    path_kind: pkt.path_kind,
+                    source_addr: pkt.source_addr,
+                },
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let eid = Some(new_handle.endpoint_id_string());
+    *state.p2p_mesh.write().await = Some(new_handle);
+    Ok(eid)
+}
+
+#[tauri::command]
+fn sync_peer_relay_room_members(
+    state: State<'_, AppState>,
+    room_id: String,
+    active_member_ids: Vec<String>,
+) -> Result<(), String> {
+    validate_identifier(&room_id, "Room ID")?;
+    state.peer_relay.set_room_members(&room_id, &active_member_ids);
+    Ok(())
+}
+
+#[tauri::command]
 async fn send_bulk_tcp_packet(
     state: State<'_, AppState>,
     target_addr: String,
@@ -439,6 +652,7 @@ async fn validate_localhost_share(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn run_authenticated_cli_bridge(
     app_handle: tauri::AppHandle,
     pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
@@ -589,6 +803,7 @@ async fn run_authenticated_cli_bridge(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path = default_db_path();
+    let p2p_secret_key = load_or_create_p2p_secret_key(&db_path);
     let store = LocalStore::open(&db_path)
         .map_err(|e| format!("Failed to open protected local database: {e}"));
 
@@ -598,6 +813,12 @@ pub fn run() {
     let lan_mesh_error_setup = Arc::clone(&lan_mesh_error);
     let bulk_tcp = Arc::new(RwLock::new(None));
     let bulk_tcp_setup = Arc::clone(&bulk_tcp);
+    let p2p_mesh = Arc::new(RwLock::new(None));
+    let p2p_mesh_setup = Arc::clone(&p2p_mesh);
+    let p2p_relay_config = Arc::new(RwLock::new(RelayConfig::default()));
+    let peer_relay = Arc::new(PeerRelayService::new(false, cfg!(target_os = "android")));
+    let connection_registry = Arc::new(ConnectionRegistry::default());
+    let reg_setup = Arc::clone(&connection_registry);
     let pending_cli_files = Arc::new(Mutex::new(Vec::new()));
     let cli_queue_setup = Arc::clone(&pending_cli_files);
 
@@ -609,15 +830,50 @@ pub fn run() {
             lan_mesh,
             lan_mesh_error,
             bulk_tcp,
+            p2p_mesh,
+            p2p_secret_key,
+            p2p_relay_config,
+            peer_relay,
+            connection_registry,
             pending_cli_files,
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
-            let cli_app_handle = app_handle.clone();
-            let tcp_app_handle = app_handle.clone();
+            let p2p_app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                run_authenticated_cli_bridge(cli_app_handle, cli_queue_setup).await;
+                if let Ok(handle) = IrohMeshHandle::start(
+                    Some(p2p_secret_key),
+                    RelayConfig::default(),
+                    reg_setup,
+                    move |pkt| {
+                        let _ = p2p_app_handle.emit(
+                            "devchat://p2p-packet",
+                            IncomingP2pEvent {
+                                packet_json: pkt.packet_json,
+                                sender_endpoint_id: pkt.sender_endpoint_id,
+                                lane: pkt.lane,
+                                path_kind: pkt.path_kind,
+                                source_addr: pkt.source_addr,
+                            },
+                        );
+                    },
+                )
+                .await
+                {
+                    let mut guard = p2p_mesh_setup.write().await;
+                    *guard = Some(handle);
+                }
             });
+            #[cfg(not(target_os = "android"))]
+            {
+                let cli_app_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    run_authenticated_cli_bridge(cli_app_handle, cli_queue_setup).await;
+                });
+            }
+            #[cfg(target_os = "android")]
+            let _ = cli_queue_setup;
+            let tcp_app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let emitter = tcp_app_handle;
                 if let Ok(handle) = BulkTcpHandle::start(move |packet_json, source_addr| {
@@ -670,7 +926,14 @@ pub fn run() {
             search_room_fts,
             delete_room_fts,
             broadcast_lan_packet,
+            send_unicast_lan_packet,
             send_bulk_tcp_packet,
+            get_peer_connections,
+            set_resource_profile,
+            connect_and_send_p2p_packet,
+            disconnect_p2p_peer,
+            configure_p2p_relay,
+            sync_peer_relay_room_members,
             take_cli_staged_file,
             validate_localhost_share
         ])
@@ -753,6 +1016,10 @@ mod tests {
         assert!(validate_bulk_tcp_target("0.0.0.0:41740").is_err());
         assert!(validate_bulk_tcp_target("224.0.0.1:41740").is_err());
         assert!(validate_bulk_tcp_target("192.168.1.42:0").is_err());
+        assert!(validate_lan_udp_target("192.168.1.42:41739").is_ok());
+        assert!(validate_lan_udp_target("[2001:db8::1]:41739").is_ok());
+        assert!(validate_lan_udp_target("0.0.0.0:41739").is_err());
+        assert!(validate_lan_udp_target("192.168.1.42:0").is_err());
         assert!(validate_outbound_bulk_tcp_json(r#"{"type":"file_chunk","chunkIndex":1}"#).is_ok());
         assert!(validate_outbound_bulk_tcp_json(r#"{"type":"data","body":"hi"}"#).is_err());
     }

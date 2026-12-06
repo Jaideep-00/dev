@@ -1,6 +1,21 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type {
+  AdaptiveNetworkBudget,
+  PeerTransportSnapshot,
+  ResourceProfile,
+  TrafficLane,
+  TransportPathKind,
+} from './transport';
 import type { NetworkInterfaceCandidate } from './types';
+
+export type RelayConfigMode = 'disabled' | 'custom' | 'default_public';
+
+export interface RelayConfig {
+  mode: RelayConfigMode;
+  customRelayUrls: string[];
+  insecureSkipRelayCertVerify?: boolean;
+}
 
 export interface NativeRuntimeInfo {
   platform: string;
@@ -10,6 +25,9 @@ export interface NativeRuntimeInfo {
   lanIp: string | null;
   udpPort: number;
   bulkTcpPort?: number | null;
+  endpointId?: string | null;
+  relayMode?: RelayConfigMode;
+  relayUrls?: string[];
   lanListening?: boolean;
   lanError?: string | null;
 }
@@ -285,5 +303,156 @@ export async function validateNativeLocalhostShare(params: {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+export async function sendNativeUnicastLanPacket(
+  targetAddr: string,
+  packet: unknown,
+): Promise<NativeBroadcastResult> {
+  if (!isTauriRuntime()) {
+    return { ok: true };
+  }
+  let packetJson: string;
+  try {
+    packetJson = JSON.stringify(packet);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to serialize unicast LAN packet.',
+    };
+  }
+  try {
+    await invoke('send_unicast_lan_packet', { targetAddr, packetJson });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function getNativePeerConnections(): Promise<PeerTransportSnapshot[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<PeerTransportSnapshot[]>('get_peer_connections');
+  } catch {
+    return [];
+  }
+}
+
+export async function setNativeResourceProfile(
+  profile: ResourceProfile,
+): Promise<AdaptiveNetworkBudget | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<AdaptiveNetworkBudget>('set_resource_profile', { profile });
+  } catch {
+    return null;
+  }
+}
+
+export interface IncomingP2pEvent {
+  packetJson: string;
+  senderEndpointId: string;
+  lane: TrafficLane;
+  pathKind: TransportPathKind;
+  sourceAddr: string;
+}
+
+export async function sendNativeP2pPacket(params: {
+  authorId: string;
+  endpointId: string;
+  directAddrs?: string[];
+  relayUrl?: string | null;
+  lane: TrafficLane;
+  packet: unknown;
+}): Promise<{ ok: true; pathKind: TransportPathKind } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Tauri native P2P transport is unavailable' };
+  }
+  let packetJson: string;
+  try {
+    packetJson = JSON.stringify(params.packet);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to serialize P2P packet.',
+    };
+  }
+  try {
+    const pathKind = await invoke<TransportPathKind>('connect_and_send_p2p_packet', {
+      authorId: params.authorId,
+      endpointId: params.endpointId,
+      directAddrs: params.directAddrs ?? [],
+      relayUrl: params.relayUrl ?? null,
+      lane: params.lane,
+      packetJson,
+    });
+    return { ok: true, pathKind };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function disconnectNativeP2pPeer(
+  endpointId: string,
+  authorId: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('disconnect_p2p_peer', { endpointId, authorId });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+export async function configureNativeP2pRelay(
+  relayConfig: RelayConfig,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>('configure_p2p_relay', { relayConfig });
+  } catch {
+    return null;
+  }
+}
+
+export async function syncNativePeerRelayMembers(
+  roomId: string,
+  activeMemberIds: string[],
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('sync_peer_relay_room_members', { roomId, activeMemberIds });
+  } catch {
+    // ignore sync failures
+  }
+}
+
+export async function subscribeNativeP2pPackets(
+  onPacket: (parsedPacket: unknown, meta: Omit<IncomingP2pEvent, 'packetJson'>) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<IncomingP2pEvent>('devchat://p2p-packet', (event) => {
+      try {
+        const parsed = JSON.parse(event.payload.packetJson) as unknown;
+        onPacket(parsed, {
+          senderEndpointId: event.payload.senderEndpointId,
+          lane: event.payload.lane,
+          pathKind: event.payload.pathKind,
+          sourceAddr: event.payload.sourceAddr,
+        });
+      } catch {
+        // drop malformed frames
+      }
+    });
+  } catch {
+    return null;
   }
 }

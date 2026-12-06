@@ -1,7 +1,8 @@
-use devchat_crypto::dpapi::{protect_secret, unprotect_secret};
+use devchat_crypto::vault::{platform_default_vault, SecretVault};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 use thiserror::Error;
 
 pub const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -74,22 +75,32 @@ fn decode_protected_payload(raw: &[u8]) -> Result<(String, String), StoreError> 
 /// Local persistence store.
 ///
 /// On disk (`conn`), both workspace state and indexed message payloads are
-/// encrypted at rest with Windows DPAPI (`CryptProtectData`). Full-text search
-/// (`fts_conn`) lives strictly in memory and is hydrated from the DPAPI-protected
-/// index on startup so no plaintext message bodies or FTS shadow tables touch disk.
+/// encrypted at rest via the configured [`SecretVault`] (Windows DPAPI on desktop,
+/// or Android Keystore on mobile). Full-text search (`fts_conn`) lives strictly
+/// in memory and is hydrated from the protected index on startup so plaintext
+/// message bodies and FTS shadow tables never touch disk.
 pub struct LocalStore {
     conn: Connection,
     fts_conn: Connection,
+    vault: Arc<dyn SecretVault>,
 }
 
 impl LocalStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_vault(path, platform_default_vault())
+    }
+
+    pub fn open_with_vault(path: &Path, vault: Arc<dyn SecretVault>) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
         let fts_conn = Connection::open_in_memory()?;
-        let mut store = Self { conn, fts_conn };
+        let mut store = Self {
+            conn,
+            fts_conn,
+            vault,
+        };
         store.init_schema()?;
         store.migrate_legacy_plaintext_index()?;
         store.hydrate_memory_fts()?;
@@ -97,9 +108,17 @@ impl LocalStore {
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::open_in_memory_with_vault(platform_default_vault())
+    }
+
+    pub fn open_in_memory_with_vault(vault: Arc<dyn SecretVault>) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         let fts_conn = Connection::open_in_memory()?;
-        let mut store = Self { conn, fts_conn };
+        let mut store = Self {
+            conn,
+            fts_conn,
+            vault,
+        };
         store.init_schema()?;
         store.migrate_legacy_plaintext_index()?;
         store.hydrate_memory_fts()?;
@@ -188,7 +207,7 @@ impl LocalStore {
 
             for (message_id, room_id, author_name, body) in migrated {
                 let payload_bytes = encode_protected_payload(&author_name, &body)?;
-                let protected = protect_secret(&payload_bytes)?;
+                let protected = self.vault.protect(&payload_bytes)?;
                 tx.execute(
                     r#"
                     INSERT OR IGNORE INTO protected_message_index (message_id, room_id, protected_payload)
@@ -230,7 +249,7 @@ impl LocalStore {
 
         for row in rows {
             let (message_id, room_id, blob) = row?;
-            let raw = match unprotect_secret(&blob) {
+            let raw = match self.vault.unprotect(&blob) {
                 Ok(bytes) => bytes,
                 Err(err @ devchat_crypto::CryptoError::UnsupportedPlatform) => {
                     return Err(StoreError::Crypto(err));
@@ -248,13 +267,13 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Saves the full workspace JSON encrypted via Windows DPAPI on Windows hosts
+    /// Saves the full workspace JSON encrypted via the active [`SecretVault`]
     /// inside an ACID SQLite transaction so interrupted writes roll back safely.
     pub fn save_workspace_json(&self, workspace_json: &str, now_ms: i64) -> Result<(), StoreError> {
         if workspace_json.is_empty() || workspace_json.len() > MAX_WORKSPACE_JSON_BYTES {
             return Err(StoreError::InvalidInput("workspace JSON length out of bounds"));
         }
-        let protected = protect_secret(workspace_json.as_bytes())?;
+        let protected = self.vault.protect(workspace_json.as_bytes())?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             r#"
@@ -283,7 +302,7 @@ impl LocalStore {
 
         match blob {
             Some(bytes) => {
-                let raw = unprotect_secret(&bytes)?;
+                let raw = self.vault.unprotect(&bytes)?;
                 Ok(Some(String::from_utf8(raw)?))
             }
             None => Ok(None),
@@ -311,7 +330,7 @@ impl LocalStore {
             return Err(StoreError::InvalidInput("message body exceeds index ceiling"));
         }
         let payload_bytes = encode_protected_payload(author_name, body)?;
-        let protected = protect_secret(&payload_bytes)?;
+        let protected = self.vault.protect(&payload_bytes)?;
         self.conn.execute(
             r#"
             INSERT OR REPLACE INTO protected_message_index (message_id, room_id, protected_payload)
@@ -667,7 +686,7 @@ mod tests {
             // Simulate an interrupted write transaction that drops before commit.
             {
                 let tx = store.conn.unchecked_transaction().unwrap();
-                let partial_blob = protect_secret(br#"{"corrupt":true}"#).unwrap();
+                let partial_blob = store.vault.protect(br#"{"corrupt":true}"#).unwrap();
                 tx.execute(
                     "UPDATE workspace_state SET protected_blob = ?1, updated_at_ms = 2000 WHERE id = 1",
                     params![partial_blob],
@@ -740,5 +759,39 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    struct XorTestVault;
+    impl SecretVault for XorTestVault {
+        fn backend_name(&self) -> &'static str {
+            "xor-test-vault"
+        }
+        fn is_os_backed(&self) -> bool {
+            false
+        }
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            Ok(plaintext.iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            Ok(ciphertext.iter().map(|b| b ^ 0x5A).collect())
+        }
+    }
+
+    #[test]
+    fn supports_pluggable_cross_platform_vault() {
+        let vault = Arc::new(XorTestVault);
+        let store = LocalStore::open_in_memory_with_vault(vault).unwrap();
+        store
+            .save_workspace_json(r#"{"platform":"android-ready"}"#, 1234)
+            .unwrap();
+        assert_eq!(
+            store.load_workspace_json().unwrap().as_deref(),
+            Some(r#"{"platform":"android-ready"}"#)
+        );
+        store
+            .index_message("m:1", "r1", "Aria", "Android Keystore vault compatible")
+            .unwrap();
+        let hits = store.search_room_fts("r1", "Keystore", 10).unwrap();
+        assert_eq!(hits.len(), 1);
     }
 }

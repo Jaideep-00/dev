@@ -32,7 +32,14 @@ import {
   getNativeRuntimeInfo,
   listNativeWindowsAdapters,
   type NativeRuntimeInfo,
+  type RelayConfig,
+  type RelayConfigMode,
 } from '../engine/tauriBridge';
+import {
+  formatConnectionStateLabel,
+  type PeerTransportSnapshot,
+  type ResourceProfile,
+} from '../engine/transport';
 import type {
   DiagnosticsCounters,
   DiscoveryStage,
@@ -60,6 +67,10 @@ interface DiagnosticsScreenProps {
   discoveryStage: DiscoveryStage;
   simNet: SimNetSettings;
   allPeersOffline: boolean;
+  resourceProfile?: ResourceProfile;
+  peerSnapshots?: PeerTransportSnapshot[];
+  onChangeResourceProfile?: (next: ResourceProfile) => void;
+  onConfigureRelay?: (cfg: RelayConfig) => Promise<string | null>;
   onBack: () => void;
   onRestoreIdentity: (identity: LocalIdentity) => void;
   onCycleDiscoveryStage: () => void;
@@ -80,6 +91,10 @@ export function DiagnosticsScreen({
   discoveryStage,
   simNet,
   allPeersOffline,
+  resourceProfile = 'good_network',
+  peerSnapshots = [],
+  onChangeResourceProfile,
+  onConfigureRelay,
   onRestoreIdentity,
   onCycleDiscoveryStage,
   onToggleAllPeersOffline,
@@ -97,6 +112,9 @@ export function DiagnosticsScreen({
   const [copiedFp, setCopiedFp] = useState(false);
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [importPassphrase, setImportPassphrase] = useState('');
+  const [customRelayUrl, setCustomRelayUrl] = useState('');
+  const [relayModeInput, setRelayModeInput] = useState<RelayConfigMode>('disabled');
+  const [savingRelay, setSavingRelay] = useState(false);
   const backupFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -120,7 +138,11 @@ export function DiagnosticsScreen({
       ]);
       if (cancelled) return;
       if (hostAdapters && hostAdapters.length > 0) setAdapters(hostAdapters);
-      if (info) setNativeInfo(info);
+      if (info) {
+        setNativeInfo(info);
+        if (info.relayMode) setRelayModeInput(info.relayMode);
+        if (info.relayUrls?.[0]) setCustomRelayUrl(info.relayUrls[0]);
+      }
     }
     void loadNative();
     return () => {
@@ -605,7 +627,11 @@ export function DiagnosticsScreen({
                                 </div>
                               </td>
                               <td className="py-2.5 pr-3 font-mono" style={{ color: 'var(--muted)' }}>
-                                {member.lanIp ? member.lanIp.split(':')[0] : 'LAN UDP'}
+                                {(() => {
+                                  const snap = peerSnapshots.find((s) => s.authorId === member.id);
+                                  if (snap) return formatConnectionStateLabel(snap);
+                                  return member.lanIp ? member.lanIp.split(':')[0] : 'LAN UDP';
+                                })()}
                               </td>
                               <td className="py-2.5 pr-3">
                                 <span className="inline-flex items-center gap-1.5" style={{ color }}>
@@ -675,7 +701,87 @@ export function DiagnosticsScreen({
                         : 'Browser AES-GCM vault'}
                     </dd>
                   </div>
+                  {nativeInfo?.endpointId && (
+                    <div className="flex items-center justify-between gap-3">
+                      <dt style={{ color: 'var(--muted)' }}>P2P Endpoint ID</dt>
+                      <dd className="m-0 font-mono text-right truncate max-w-[260px]" title={nativeInfo.endpointId}>
+                        {nativeInfo.endpointId}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
+
+                <div className="pt-2 border-t space-y-2 text-xs" style={{ borderColor: 'var(--border)' }}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">Resource profile &amp; P2P relay</span>
+                    {onChangeResourceProfile && (
+                      <select
+                        aria-label="Resource profile"
+                        value={resourceProfile}
+                        onChange={(e) => onChangeResourceProfile(e.target.value as ResourceProfile)}
+                        className="h-7 px-2 rounded-[6px] border text-xs"
+                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                      >
+                        <option value="good_network">Balanced / Desktop</option>
+                        <option value="weak_or_metered">Weak or Metered Network</option>
+                        <option value="mobile_battery">Battery Saver / Mobile</option>
+                      </select>
+                    )}
+                  </div>
+                  {onConfigureRelay && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Relay mode"
+                        value={relayModeInput}
+                        onChange={(e) => setRelayModeInput(e.target.value as RelayConfigMode)}
+                        className="h-8 px-2 rounded-[6px] border text-xs"
+                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                      >
+                        <option value="disabled">LAN + Direct Only</option>
+                        <option value="custom">Custom HTTPS Relay</option>
+                        <option value="default_public">Public N0 Relays</option>
+                      </select>
+                      {relayModeInput === 'custom' && (
+                        <input
+                          type="url"
+                          value={customRelayUrl}
+                          onChange={(e) => setCustomRelayUrl(e.target.value)}
+                          placeholder="https://relay.example.com"
+                          className="flex-1 min-w-[180px] h-8 px-2.5 rounded-[6px] border font-mono text-xs"
+                          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        disabled={savingRelay}
+                        onClick={() => {
+                          setSavingRelay(true);
+                          const cfg: RelayConfig = {
+                            mode: relayModeInput,
+                            customRelayUrls:
+                              relayModeInput === 'custom' && customRelayUrl.trim()
+                                ? [customRelayUrl.trim()]
+                                : [],
+                          };
+                          void onConfigureRelay(cfg)
+                            .then((eid) => {
+                              setLastNotice({
+                                kind: 'ok',
+                                text: eid
+                                  ? `Updated P2P relay mode (${relayModeInput}).`
+                                  : `Relay mode updated (${relayModeInput}).`,
+                              });
+                            })
+                            .finally(() => setSavingRelay(false));
+                        }}
+                        className="h-8 px-3 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                      >
+                        {savingRelay ? 'Applying…' : 'Apply relay'}
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button

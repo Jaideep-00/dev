@@ -30,6 +30,7 @@ interface JoinRoomModalProps {
     canonicalCode: string,
     manualAddr: string | null,
     expectedHostFingerprint?: string | null,
+    p2pHint?: { endpointId?: string; relayUrl?: string } | null,
   ) => Promise<
     | { ok: true; roomId: string }
     | { ok: false; kind: 'wrong-code' | 'not-found'; message: string; attemptsRemaining?: number }
@@ -54,6 +55,7 @@ export function JoinRoomModal({
   const [warnDetail, setWarnDetail] = useState<string | null>(null);
   const [qrInput, setQrInput] = useState('');
   const [qrStatus, setQrStatus] = useState<string | null>(null);
+  const [p2pHint, setP2pHint] = useState<{ endpointId?: string; relayUrl?: string } | null>(null);
   const qrFileRef = useRef<HTMLInputElement>(null);
 
   const hasPlatformBarcodeScanner =
@@ -75,6 +77,14 @@ export function JoinRoomModal({
     if (parsed.invite.hostAddr) {
       setManualAddr(parsed.invite.hostAddr);
       setShowManual(true);
+    }
+    if (parsed.invite.hostEndpointId || parsed.invite.hostRelayUrl) {
+      setP2pHint({
+        ...(parsed.invite.hostEndpointId ? { endpointId: parsed.invite.hostEndpointId } : {}),
+        ...(parsed.invite.hostRelayUrl ? { relayUrl: parsed.invite.hostRelayUrl } : {}),
+      });
+    } else {
+      setP2pHint(null);
     }
     setQrStatus(
       `Loaded ${parsed.invite.fromQrUri ? 'QR invite' : 'join code'}${
@@ -149,6 +159,7 @@ export function JoinRoomModal({
       parsed.canonical,
       showManual && manualAddr.trim() ? manualAddr.trim() : null,
       normalizedFp,
+      p2pHint,
     );
     setSearching(false);
 

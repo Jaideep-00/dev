@@ -2,11 +2,13 @@ import {
   FILE_CHUNK_RAW_BYTES,
   FILE_CHUNK_WINDOW,
   MAX_FILE_BYTES,
+  MAX_FILE_CHUNK_BYTES,
   MAX_FILE_CHUNKS,
   MAX_MEMBERS_PER_ROOM,
   MAX_TEXT_MESSAGE_BYTES,
   MAX_UDP_PACKET_BYTES,
   type AuthorId,
+  type CollaborationSyncEvent,
   type Epoch,
   type HaveSummary,
   type Member,
@@ -20,10 +22,13 @@ import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } fro
 import {
   broadcastNativeLanPacket,
   isTauriRuntime,
+  sendNativeBulkTcpPacket,
+  subscribeNativeBulkPackets,
   subscribeNativeLanPackets,
 } from './tauriBridge';
 
 export const MAX_LAN_PACKET_BYTES = MAX_UDP_PACKET_BYTES;
+export const MAX_BULK_TCP_PACKET_BYTES = 512 * 1024;
 export const MAX_ID_LENGTH = 128;
 export const MAX_NAME_LENGTH = 128;
 export const MAX_REASON_LENGTH = 512;
@@ -34,6 +39,7 @@ export const MAX_WANT_RANGES = 32;
 export const MAX_SYNC_RANGE_SPAN = 64;
 export const MAX_SEQUENCE_NUMBER = 1_000_000_000;
 export const MAX_CIPHERTEXT_HEX_CHARS = (MAX_TEXT_MESSAGE_BYTES + 12 + 16) * 2;
+export const MAX_COLLAB_CIPHERTEXT_HEX_CHARS = (4096 + 12 + 16) * 2;
 export const MAX_SIGNATURE_HEX_CHARS = 256;
 export const EMERGENCY_REKEY_SENTINEL_ID = '__emergency_rekey__';
 
@@ -73,12 +79,59 @@ export interface LanWireMessage {
   // No body field - plaintext never transmitted over LAN
 }
 
+/**
+ * Wire-format encrypted collaboration event (shared pin/task update).
+ * Excludes plaintext operation details - only encrypted ciphertext and metadata travel on LAN.
+ */
+export interface LanWireCollabEvent {
+  id: string;
+  roomId: RoomId;
+  epoch: Epoch;
+  actorId: AuthorId;
+  sequence: number;
+  hlc: { physicalMs: number; logical: number };
+  ciphertextHex: string;
+  signatureHex: string;
+  // No plaintext op field - plaintext never transmitted over LAN
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function isBoundedNonEmptyString(value: unknown, maxLen: number): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= maxLen;
+}
+
+function isValidHaveAuthorsMap(authors: unknown): authors is Record<string, number> {
+  if (!isPlainObject(authors)) return false;
+  const entries = Object.entries(authors);
+  if (entries.length > MAX_HAVE_AUTHORS) return false;
+  return entries.every(
+    ([authorId, seq]) =>
+      isBoundedNonEmptyString(authorId, MAX_ID_LENGTH) &&
+      Number.isSafeInteger(seq) &&
+      (seq as number) >= 0 &&
+      (seq as number) <= MAX_SEQUENCE_NUMBER,
+  );
+}
+
+function isValidWantRanges(ranges: unknown): ranges is WantRange[] {
+  if (!Array.isArray(ranges) || ranges.length > MAX_WANT_RANGES) return false;
+  return ranges.every((w) => {
+    if (!isPlainObject(w)) return false;
+    const start = w.start;
+    const end = w.end;
+    return (
+      isBoundedNonEmptyString(w.authorId, MAX_ID_LENGTH) &&
+      Number.isSafeInteger(start) &&
+      (start as number) > 0 &&
+      Number.isSafeInteger(end) &&
+      (end as number) >= (start as number) &&
+      (end as number) <= MAX_SEQUENCE_NUMBER &&
+      (end as number) - (start as number) + 1 <= MAX_SYNC_RANGE_SPAN
+    );
+  });
 }
 
 function isValidMessageKind(kind: unknown): kind is Message['kind'] {
@@ -118,7 +171,7 @@ function isValidMessageKind(kind: unknown): kind is Message['kind'] {
           typeof kind.chunkSize !== 'number' ||
           !Number.isSafeInteger(kind.chunkSize) ||
           kind.chunkSize <= 0 ||
-          kind.chunkSize > FILE_CHUNK_RAW_BYTES
+          kind.chunkSize > MAX_FILE_CHUNK_BYTES
         ) {
           return false;
         }
@@ -190,6 +243,38 @@ export function isValidLanWireMessage(obj: unknown): obj is LanWireMessage {
   return true;
 }
 
+export function isValidLanWireCollabEvent(obj: unknown): obj is LanWireCollabEvent {
+  if (!isPlainObject(obj)) return false;
+  if ('op' in obj || 'body' in obj) return false;
+  const e = obj;
+  if (
+    !isBoundedNonEmptyString(e.roomId, MAX_ID_LENGTH) ||
+    !Number.isSafeInteger(e.epoch) ||
+    (e.epoch as number) <= 0 ||
+    !isBoundedNonEmptyString(e.actorId, MAX_ID_LENGTH) ||
+    !Number.isSafeInteger(e.sequence) ||
+    (e.sequence as number) <= 0 ||
+    (e.sequence as number) > MAX_SEQUENCE_NUMBER ||
+    e.id !== `${e.actorId}:${e.sequence}` ||
+    !isPlainObject(e.hlc) ||
+    typeof e.hlc.physicalMs !== 'number' ||
+    !Number.isFinite(e.hlc.physicalMs) ||
+    e.hlc.physicalMs < 0 ||
+    !Number.isSafeInteger(e.hlc.logical) ||
+    (e.hlc.logical as number) < 0 ||
+    typeof e.ciphertextHex !== 'string' ||
+    e.ciphertextHex.length === 0 ||
+    e.ciphertextHex.length > MAX_COLLAB_CIPHERTEXT_HEX_CHARS ||
+    !isHexString(e.ciphertextHex) ||
+    typeof e.signatureHex !== 'string' ||
+    e.signatureHex.length === 0 ||
+    e.signatureHex.length > MAX_SIGNATURE_HEX_CHARS
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export type LanWirePacket =
   | {
       type: 'hello';
@@ -197,6 +282,7 @@ export type LanWirePacket =
       displayName: string;
       roomIds: RoomId[];
       publicKeyJwk: JsonWebKey;
+      bulkTcpPort?: number;
     }
   | {
       type: 'join_request';
@@ -248,12 +334,19 @@ export type LanWirePacket =
       targetId: AuthorId;
       roomId: RoomId;
       wants: WantRange[];
+      collabWants?: WantRange[];
     }
   | {
       type: 'data';
       senderId: AuthorId;
       roomId: RoomId;
       message: LanWireMessage;
+    }
+  | {
+      type: 'collab_event';
+      senderId: AuthorId;
+      roomId: RoomId;
+      event: LanWireCollabEvent;
     }
   | {
       type: 'key_rotate';
@@ -402,6 +495,7 @@ const CHANNEL_NAME = 'devchat-lan-v1';
 
 export interface IncomingPacketMeta {
   sourceAddr?: string;
+  transport?: 'udp' | 'tcp' | 'broadcast_channel';
 }
 
 export interface BrowserLanPacketGuard {
@@ -420,6 +514,7 @@ export interface BrowserLanMeshOptions {
 export interface LanTransportOutcome {
   broadcastChannel: boolean;
   nativeUdp?: boolean;
+  nativeTcp?: boolean;
 }
 
 export type LanSendResult =
@@ -445,6 +540,7 @@ export function getPacketSerializedByteLength(pkt: unknown): number | null {
 export class BrowserLanMesh {
   private channel: BroadcastChannel | null = null;
   private nativeUnlisten: (() => void) | null = null;
+  private bulkTcpUnlisten: (() => void) | null = null;
   private closed = false;
   private guard: BrowserLanPacketGuard | undefined;
   private onRejected: ((reason: string, meta?: IncomingPacketMeta) => void) | undefined;
@@ -466,7 +562,7 @@ export class BrowserLanMesh {
         }
         return;
       }
-      if (validateLanWirePacket(raw)) {
+      if (validateLanWirePacket(raw, { allowBulkTcp: meta?.transport === 'tcp' })) {
         this.onPacket(raw, meta);
       } else {
         this.onRejected?.('malformed', meta);
@@ -476,14 +572,14 @@ export class BrowserLanMesh {
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(CHANNEL_NAME);
       this.channel.onmessage = (event) => {
-        handleIncoming(event.data);
+        handleIncoming(event.data, { transport: 'broadcast_channel' });
       };
     }
 
     if (isTauriRuntime()) {
       void subscribeNativeLanPackets((parsed, sourceAddr) => {
         if (this.closed) return;
-        handleIncoming(parsed, { sourceAddr });
+        handleIncoming(parsed, { sourceAddr, transport: 'udp' });
       }).then((unlisten) => {
         if (this.closed) {
           try {
@@ -493,6 +589,21 @@ export class BrowserLanMesh {
           }
         } else {
           this.nativeUnlisten = unlisten;
+        }
+      });
+
+      void subscribeNativeBulkPackets((parsed, sourceAddr) => {
+        if (this.closed) return;
+        handleIncoming(parsed, { sourceAddr, transport: 'tcp' });
+      }).then((unlisten) => {
+        if (this.closed) {
+          try {
+            void Promise.resolve(unlisten?.()).catch(() => {});
+          } catch {
+            // ignore unmount/cleanup errors when WebView listener is already gone
+          }
+        } else {
+          this.bulkTcpUnlisten = unlisten;
         }
       });
     }
@@ -580,12 +691,68 @@ export class BrowserLanMesh {
     });
   }
 
+  /**
+   * Attempts high-throughput unicast TCP delivery for an authenticated file transfer frame
+   * when running in Tauri with a known peer bulk TCP endpoint, avoiding UDP Wi-Fi broadcast throttling.
+   */
+  sendBulkTcp(targetAddr: string, pkt: LanWirePacket): Promise<LanSendResult> {
+    if (this.closed || !isTauriRuntime()) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'transport_error',
+        error: 'Native bulk TCP transport is unavailable.',
+        transports: { broadcastChannel: false, nativeTcp: false },
+      });
+    }
+    const serializedBytes = getPacketSerializedByteLength(pkt);
+    if (serializedBytes === null) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        error: 'Packet could not be serialized.',
+      });
+    }
+    if (serializedBytes > MAX_BULK_TCP_PACKET_BYTES) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'oversized',
+        serializedBytes,
+        error: `Bulk TCP frame (${serializedBytes.toLocaleString()} bytes) exceeds limit.`,
+      });
+    }
+    if (!validateLanWirePacket(pkt, { allowBulkTcp: true })) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'malformed',
+        serializedBytes,
+        error: 'Outgoing bulk packet failed validation.',
+      });
+    }
+    return sendNativeBulkTcpPacket(targetAddr, pkt).then((res) =>
+      res.ok
+        ? {
+            ok: true,
+            serializedBytes,
+            transports: { broadcastChannel: false, nativeTcp: true },
+          }
+        : {
+            ok: false,
+            reason: 'transport_error',
+            serializedBytes,
+            transports: { broadcastChannel: false, nativeTcp: false },
+            error: res.error,
+          },
+    );
+  }
+
   close(): void {
     this.closed = true;
     this.channel?.close();
     this.channel = null;
     this.nativeUnlisten?.();
     this.nativeUnlisten = null;
+    this.bulkTcpUnlisten?.();
+    this.bulkTcpUnlisten = null;
   }
 }
 
@@ -594,12 +761,23 @@ export class BrowserLanMesh {
  * prevent malformed, oversized, or resource-exhausting packets from being processed.
  * Cryptographic verification happens in the receive path.
  */
-export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
+export function validateLanWirePacket(
+  raw: unknown,
+  options?: { allowBulkTcp?: boolean },
+): raw is LanWirePacket {
   if (!isPlainObject(raw) || typeof raw.type !== 'string') return false;
   const pkt = raw as unknown as LanWirePacket;
 
+  const allowTcpFrame =
+    Boolean(options?.allowBulkTcp) &&
+    (pkt.type === 'file_chunk' ||
+      pkt.type === 'file_chunk_req' ||
+      pkt.type === 'file_accept' ||
+      pkt.type === 'file_cancel');
+  const maxBytes = allowTcpFrame ? MAX_BULK_TCP_PACKET_BYTES : MAX_LAN_PACKET_BYTES;
+
   const serializedBytes = getPacketSerializedByteLength(pkt);
-  if (serializedBytes === null || serializedBytes > MAX_LAN_PACKET_BYTES) {
+  if (serializedBytes === null || serializedBytes > maxBytes) {
     return false;
   }
 
@@ -611,7 +789,11 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
         Array.isArray(pkt.roomIds) &&
         pkt.roomIds.length <= MAX_HELLO_ROOMS &&
         pkt.roomIds.every((r) => isBoundedNonEmptyString(r, MAX_ID_LENGTH)) &&
-        isValidEcP256PublicJwk(pkt.publicKeyJwk)
+        isValidEcP256PublicJwk(pkt.publicKeyJwk) &&
+        (pkt.bulkTcpPort === undefined ||
+          (Number.isSafeInteger(pkt.bulkTcpPort) &&
+            pkt.bulkTcpPort > 0 &&
+            pkt.bulkTcpPort <= 65_535))
       );
     case 'join_request':
       return (
@@ -657,7 +839,7 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
       const summary = pkt.summary;
       if (
         !isBoundedNonEmptyString(summary.roomId, MAX_ID_LENGTH) ||
-        !isPlainObject(summary.authors)
+        !isValidHaveAuthorsMap(summary.authors)
       ) {
         return false;
       }
@@ -667,45 +849,36 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
       ) {
         return false;
       }
-      const entries = Object.entries(summary.authors);
-      if (entries.length > MAX_HAVE_AUTHORS) return false;
-      return entries.every(
-        ([authorId, seq]) =>
-          isBoundedNonEmptyString(authorId, MAX_ID_LENGTH) &&
-          Number.isSafeInteger(seq) &&
-          (seq as number) >= 0 &&
-          (seq as number) <= MAX_SEQUENCE_NUMBER,
-      );
+      if (summary.collabAuthors !== undefined && !isValidHaveAuthorsMap(summary.collabAuthors)) {
+        return false;
+      }
+      return true;
     }
-    case 'want':
+    case 'want': {
+      const hasMessageWants = Array.isArray(pkt.wants) && pkt.wants.length > 0;
+      const hasCollabWants = Array.isArray(pkt.collabWants) && pkt.collabWants.length > 0;
       return (
         isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
         isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
         isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
-        Array.isArray(pkt.wants) &&
-        pkt.wants.length > 0 &&
-        pkt.wants.length <= MAX_WANT_RANGES &&
-        pkt.wants.every((w) => {
-          if (!isPlainObject(w)) return false;
-          const start = w.start;
-          const end = w.end;
-          return (
-            isBoundedNonEmptyString(w.authorId, MAX_ID_LENGTH) &&
-            Number.isSafeInteger(start) &&
-            (start as number) > 0 &&
-            Number.isSafeInteger(end) &&
-            (end as number) >= (start as number) &&
-            (end as number) <= MAX_SEQUENCE_NUMBER &&
-            (end as number) - (start as number) + 1 <= MAX_SYNC_RANGE_SPAN
-          );
-        })
+        isValidWantRanges(pkt.wants) &&
+        (pkt.collabWants === undefined || isValidWantRanges(pkt.collabWants)) &&
+        (hasMessageWants || hasCollabWants)
       );
+    }
     case 'data':
       return (
         isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
         isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
         isValidLanWireMessage(pkt.message) &&
         pkt.message.roomId === pkt.roomId
+      );
+    case 'collab_event':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isValidLanWireCollabEvent(pkt.event) &&
+        pkt.event.roomId === pkt.roomId
       );
     case 'key_rotate': {
       if (
@@ -821,7 +994,7 @@ export function validateLanWirePacket(raw: unknown): raw is LanWirePacket {
         pkt.chunkIndex >= 0 &&
         pkt.chunkIndex < pkt.totalChunks &&
         isBoundedNonEmptyString(pkt.ivBase64, 32) &&
-        isBoundedNonEmptyString(pkt.ciphertextBase64, 52_000) &&
+        isBoundedNonEmptyString(pkt.ciphertextBase64, 360_000) &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'file_cancel':
@@ -1054,5 +1227,33 @@ export function buildDataPacket(
     senderId,
     roomId,
     message: messageToWireMessage(msg),
+  };
+}
+
+/** Strips inner plaintext `op` from a persisted CollaborationSyncEvent for encrypted wire transport. */
+export function collabEventToWireEvent(ev: CollaborationSyncEvent): LanWireCollabEvent {
+  return {
+    id: ev.id,
+    roomId: ev.roomId,
+    epoch: ev.epoch,
+    actorId: ev.actorId,
+    sequence: ev.sequence,
+    hlc: ev.hlc,
+    ciphertextHex: ev.ciphertextHex,
+    signatureHex: ev.signatureHex,
+  };
+}
+
+/** Builds an outgoing `collab_event` LAN packet without exposing plaintext operation fields. */
+export function buildCollabEventPacket(
+  senderId: AuthorId,
+  roomId: RoomId,
+  ev: CollaborationSyncEvent,
+): Extract<LanWirePacket, { type: 'collab_event' }> {
+  return {
+    type: 'collab_event',
+    senderId,
+    roomId,
+    event: collabEventToWireEvent(ev),
   };
 }

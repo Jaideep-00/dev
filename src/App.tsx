@@ -64,12 +64,24 @@ import {
 import {
   BrowserLanMesh,
   MAX_HELLO_ROOMS,
+  buildCollabEventPacket,
   buildDataPacket,
   isValidGitHubRepoUrl,
   type IncomingPacketMeta,
+  type LanWireCollabEvent,
   type LanWirePacket,
   wireMessageToMessage,
 } from './engine/lanChannel';
+import {
+  applyVerifiedCollabEventToRoom,
+  computeCollabWants,
+  createSignedCollabEvent,
+  filterCollabEventsForSync,
+  getRoomPinnedMessageIds,
+  getRoomPinnedTasks,
+  reconcileRoomCollaborationOnRestart,
+  verifyAndDecryptIncomingCollabEvent,
+} from './engine/collaborationSync';
 import {
   HOST_APPROVAL_TTL_MS,
   applyKeyRotation,
@@ -106,13 +118,19 @@ import {
   authenticateIncomingJoinAccept,
   processIncomingJoinRequest,
 } from './engine/joinSecurity';
-import { AuthenticatedReplayCache, NetworkPacketGuard } from './engine/packetSecurity';
 import {
+  AuthenticatedReplayCache,
+  NetworkPacketGuard,
+  extractSourceIp,
+} from './engine/packetSecurity';
+import {
+  CHUNK_RETRY_TIMEOUT_MS,
   FileTransferManager,
   buildFileAcceptPacket,
   buildFileCancelPacket,
   buildFileChunkReqPacket,
   encryptAndSignFileChunk,
+  runWithConcurrency,
   saveVerifiedFileWithPicker,
   validateIncomingFileOfferMetadata,
   validateOutgoingFileCandidate,
@@ -193,6 +211,8 @@ import {
   recordSequence,
 } from './engine/sync';
 import {
+  FILE_CHUNK_CONCURRENCY,
+  FILE_CHUNK_PIPELINE_LOW_WATER,
   FILE_CHUNK_WINDOW,
   MAX_FILE_BYTES,
   MAX_TEXT_MESSAGE_BYTES,
@@ -205,9 +225,11 @@ import {
   type MessageKind,
   type NetworkInterfaceCandidate,
   type NotificationPreferences,
+  type PinnedTaskStatus,
   type RoomData,
   type RoomId,
   type SecretScanPreferences,
+  type SharedCollaborationOp,
   type SimNetSettings,
   type SyncDotState,
 } from './engine/types';
@@ -280,72 +302,149 @@ export default function App() {
     roomId: string;
     messageId: string;
     assignedTo: string;
-    status: 'To do' | 'In progress' | 'Done';
+    status: PinnedTaskStatus;
   };
 
-  const [pinnedTasks, setPinnedTasks] = useState<PinnedTask[]>(() => {
-    try {
-      return JSON.parse(localStorage.getItem('devchat-pinned-tasks-v1') || '[]');
-    } catch {
-      return [];
-    }
-  });
+  const collabPublishQueueRef = useRef<Map<RoomId, Promise<void>>>(new Map());
+  const nextCollabSeqRef = useRef<Record<RoomId, number>>({});
+  const pendingCollabWireRef = useRef<
+    Record<RoomId, Array<{ senderId: AuthorId; wireEvent: LanWireCollabEvent }>>
+  >({});
 
-  useEffect(() => {
-    localStorage.setItem('devchat-pinned-tasks-v1', JSON.stringify(pinnedTasks));
-  }, [pinnedTasks]);
+  const pinnedTasks = useMemo<PinnedTask[]>(
+    () => Object.values(rooms).flatMap((room) => getRoomPinnedTasks(room)),
+    [rooms],
+  );
+
+  const pinnedMessageIds = useMemo<Record<string, string[]>>(() => {
+    const out: Record<string, string[]> = {};
+    for (const room of Object.values(rooms)) {
+      const ids = getRoomPinnedMessageIds(room);
+      if (ids.length > 0) out[room.roomId] = ids;
+    }
+    return out;
+  }, [rooms]);
+
+  const [pinnedMessageIndex, setPinnedMessageIndex] = useState(0);
+
+  function enqueueCollabPublish(roomId: RoomId, op: SharedCollaborationOp) {
+    const prevQueue = collabPublishQueueRef.current.get(roomId) ?? Promise.resolve();
+    const run = prevQueue
+      .catch(() => {})
+      .then(async () => {
+        const me = stateRef.current.identity;
+        const baseRoom = stateRef.current.rooms[roomId];
+        if (!me || !baseRoom) return;
+        if (removingRoomsRef.current.has(roomId)) {
+          setComposerNotice('Key rotation is in progress; please try again.');
+          return;
+        }
+        const seqFloor = Math.max(
+          baseRoom.collabNextSeq ?? 1,
+          nextCollabSeqRef.current[roomId] ?? 1,
+        );
+        const created = await createSignedCollabEvent({
+          room: { ...baseRoom, collabNextSeq: seqFloor },
+          senderIdentity: me,
+          op,
+        });
+        if (!created.ok) {
+          setComposerNotice(created.error);
+          return;
+        }
+        nextCollabSeqRef.current[roomId] = Math.max(
+          nextCollabSeqRef.current[roomId] ?? 1,
+          created.event.sequence + 1,
+        );
+
+        setRooms((prev) => {
+          const latest = prev[roomId];
+          if (!latest) return prev;
+          const applied = applyVerifiedCollabEventToRoom(
+            latest,
+            stateRef.current.diagnostics,
+            created.event,
+            true,
+          );
+          if (!applied.accepted) {
+            return {
+              ...prev,
+              [roomId]: {
+                ...latest,
+                collabNextSeq: Math.max(latest.collabNextSeq ?? 1, created.event.sequence + 1),
+              },
+            };
+          }
+          return {
+            ...prev,
+            [roomId]: {
+              ...applied.room,
+              collabNextSeq: Math.max(latest.collabNextSeq ?? 1, created.event.sequence + 1),
+            },
+          };
+        });
+        setComposerNotice(null);
+
+        if (!stateRef.current.allPeersOffline && meshRef.current) {
+          const sendRes = await meshRef.current.send(created.packet);
+          if (!sendRes.ok) {
+            setComposerNotice(
+              `Saved pin/task change locally, but LAN broadcast failed (${sendRes.error}); peers will catch up on reconnect.`,
+            );
+          } else if (getConnectedPeerCount(baseRoom, me.authorId) > 0) {
+            pulseSync(roomId);
+          }
+        }
+      });
+    collabPublishQueueRef.current.set(roomId, run);
+  }
 
   function togglePinnedTask(message: Message) {
-    setPinnedTasks((current) => {
-      const exists = current.some((task) => task.messageId === message.id);
-      if (exists) {
-        return current.filter((task) => task.messageId !== message.id);
-      }
-      return [
-        ...current,
-        {
-          roomId: message.roomId,
-          messageId: message.id,
-          assignedTo: message.authorId,
-          status: 'To do',
-        },
-      ];
+    const room = stateRef.current.rooms[message.roomId];
+    const me = stateRef.current.identity;
+    if (!room || !me) return;
+    const exists = Boolean(room.pinnedTasks?.[message.id]?.exists);
+    if (exists) {
+      enqueueCollabPublish(message.roomId, {
+        kind: 'task',
+        messageId: message.id,
+        action: 'remove',
+      });
+      return;
+    }
+    const defaultAssignee =
+      room.members[message.authorId]?.status === 'active' ? message.authorId : me.authorId;
+    enqueueCollabPublish(message.roomId, {
+      kind: 'task',
+      messageId: message.id,
+      action: 'create',
+      assignedTo: defaultAssignee,
+      status: 'To do',
     });
   }
 
-  function updatePinnedTask(messageId: string, patch: Partial<PinnedTask>) {
-    setPinnedTasks((current) =>
-      current.map((task) =>
-        task.messageId === messageId ? { ...task, ...patch } : task
-      )
-    );
+  function updatePinnedTask(messageId: string, patch: Partial<PinnedTask>, roomId?: RoomId) {
+    const targetRoomId = roomId ?? stateRef.current.activeRoomId;
+    if (!targetRoomId) return;
+    if (patch.assignedTo === undefined && patch.status === undefined) return;
+    enqueueCollabPublish(targetRoomId, {
+      kind: 'task',
+      messageId,
+      action: 'update',
+      ...(patch.assignedTo !== undefined ? { assignedTo: patch.assignedTo } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+    });
   }
 
-  function jumpToPinnedTask(task: PinnedTask) {
-    if (!rooms[task.roomId]) return;
-    selectRoom(task.roomId);
-    window.setTimeout(() => {
-      document.getElementById(`message-${CSS.escape(task.messageId)}`)
-        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 150);
+  function removePinnedTask(messageId: string, roomId?: RoomId) {
+    const targetRoomId = roomId ?? stateRef.current.activeRoomId;
+    if (!targetRoomId) return;
+    enqueueCollabPublish(targetRoomId, {
+      kind: 'task',
+      messageId,
+      action: 'remove',
+    });
   }
-
-  // Local-only pinned messages, stored separately for each room.
-  const [pinnedMessageIds, setPinnedMessageIds] = useState<Record<string, string[]>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem('devchat-pinned-messages-v1') || '{}');
-    } catch {
-      return {};
-    }
-  });
-  const [pinnedMessageIndex, setPinnedMessageIndex] = useState(0);
-
-  useEffect(() => {
-    localStorage.setItem(
-      'devchat-pinned-messages-v1',
-      JSON.stringify(pinnedMessageIds)
-    );
-  }, [pinnedMessageIds]);
 
   const [activeRoomId, setActiveRoomId] = useState<RoomId | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsCounters>(INITIAL_DIAGNOSTICS);
@@ -438,8 +537,10 @@ export default function App() {
   // Encrypted LAN file transfer session manager and UI snapshot state.
   const fileTransferManagerRef = useRef<FileTransferManager>(new FileTransferManager());
   const inFlightFileWindowsRef = useRef<
-    Map<string, { roomId: RoomId; senderId: AuthorId; requestedAtMs: number; remaining: Set<number> }>
+    Map<string, { roomId: RoomId; senderId: AuthorId; stallRetries: number }>
   >(new Map());
+  const peerBulkTcpAddrsRef = useRef<Record<AuthorId, string>>({});
+  const lastTransferUiSyncMsRef = useRef<Record<string, number>>({});
   const [pendingOutgoingFile, setPendingOutgoingFile] = useState<
     (ValidatedOutgoingFile & {
       roomId: RoomId;
@@ -460,6 +561,8 @@ export default function App() {
   const [labAssignmentId, setLabAssignmentId] = useState('lab-1');
   const [transferViews, setTransferViews] = useState<Record<string, TransferProgressView>>({});
   const [nativeRuntimeInfo, setNativeRuntimeInfo] = useState<NativeRuntimeInfo | null>(null);
+  const nativeBulkTcpPortRef = useRef<number | null>(null);
+  nativeBulkTcpPortRef.current = nativeRuntimeInfo?.bulkTcpPort ?? null;
   const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
@@ -565,6 +668,85 @@ export default function App() {
             parsed.identity.authorId,
             Date.now(),
           );
+          const reconciledRooms: Record<RoomId, RoomData> = {};
+          for (const [rId, room] of Object.entries(reconciled.workspace.rooms)) {
+            reconciledRooms[rId] = reconcileRoomCollaborationOnRestart(
+              room,
+              parsed.identity.authorId,
+            );
+          }
+
+          // One-time best-effort migration of any legacy local-only pins/tasks into signed room state,
+          // then scrub legacy plaintext localStorage keys so pin/task data lives only in sealed storage.
+          try {
+            const legacyPinsRaw = localStorage.getItem('devchat-pinned-messages-v1');
+            const legacyTasksRaw = localStorage.getItem('devchat-pinned-tasks-v1');
+            if (legacyPinsRaw || legacyTasksRaw) {
+              const legacyPins = legacyPinsRaw
+                ? (JSON.parse(legacyPinsRaw) as Record<string, unknown>)
+                : {};
+              const legacyTasks = legacyTasksRaw
+                ? (JSON.parse(legacyTasksRaw) as Array<{
+                    roomId?: unknown;
+                    messageId?: unknown;
+                    assignedTo?: unknown;
+                    status?: unknown;
+                  }>)
+                : [];
+              for (const [rId, msgIds] of Object.entries(legacyPins)) {
+                const room = reconciledRooms[rId];
+                if (!room || !Array.isArray(msgIds)) continue;
+                if (Object.keys(room.pinnedMessages ?? {}).length > 0) continue;
+                for (const mId of msgIds) {
+                  if (typeof mId === 'string' && room.messages[mId]) {
+                    const res = await createSignedCollabEvent({
+                      room: reconciledRooms[rId],
+                      senderIdentity: reconciled.workspace.identity,
+                      op: { kind: 'pin', messageId: mId, pinned: true },
+                    });
+                    if (res.ok) reconciledRooms[rId] = res.room;
+                  }
+                }
+              }
+              for (const t of Array.isArray(legacyTasks) ? legacyTasks : []) {
+                if (
+                  !t ||
+                  typeof t.roomId !== 'string' ||
+                  typeof t.messageId !== 'string' ||
+                  typeof t.assignedTo !== 'string'
+                ) {
+                  continue;
+                }
+                const room = reconciledRooms[t.roomId];
+                if (!room || !room.messages[t.messageId]) continue;
+                if (room.pinnedTasks?.[t.messageId]) continue;
+                const safeAssignee =
+                  room.members[t.assignedTo]?.status === 'active'
+                    ? t.assignedTo
+                    : reconciled.workspace.identity.authorId;
+                const safeStatus: PinnedTaskStatus =
+                  t.status === 'Done' || t.status === 'In progress' ? t.status : 'To do';
+                const res = await createSignedCollabEvent({
+                  room: reconciledRooms[t.roomId],
+                  senderIdentity: reconciled.workspace.identity,
+                  op: {
+                    kind: 'task',
+                    messageId: t.messageId,
+                    action: 'create',
+                    assignedTo: safeAssignee,
+                    status: safeStatus,
+                  },
+                });
+                if (res.ok) reconciledRooms[t.roomId] = res.room;
+              }
+              localStorage.removeItem('devchat-pinned-messages-v1');
+              localStorage.removeItem('devchat-pinned-tasks-v1');
+            }
+          } catch {
+            localStorage.removeItem('devchat-pinned-messages-v1');
+            localStorage.removeItem('devchat-pinned-tasks-v1');
+          }
+
           setStorageRecovery(null);
           setPersistenceError(
             reconciled.warnings.length > 0 ? reconciled.warnings.join(' ') : null,
@@ -581,10 +763,10 @@ export default function App() {
             ...reconciled.workspace.identity,
             listenAddr: sanitizePersistedListenAddr(reconciled.workspace.identity.listenAddr),
           });
-          setRooms(reconciled.workspace.rooms);
+          setRooms(reconciledRooms);
           setActiveRoomId(
             reconciled.workspace.activeRoomId ??
-              Object.keys(reconciled.workspace.rooms)[0] ??
+              Object.keys(reconciledRooms)[0] ??
               null,
           );
           setDiagnostics(reconciled.workspace.diagnostics ?? INITIAL_DIAGNOSTICS);
@@ -842,12 +1024,22 @@ export default function App() {
             return;
           }
           if (derivedId !== pkt.senderId) return;
+          let verifiedMember = false;
           for (const roomId of pkt.roomIds.slice(0, MAX_HELLO_ROOMS)) {
             const targetRoom = stateRef.current.rooms[roomId];
             const member = targetRoom?.members[pkt.senderId];
             if (!member || member.status !== 'active') continue;
             if (!sameEcPublicKey(member.publicKeyJwk, pkt.publicKeyJwk)) continue;
+            verifiedMember = true;
             notePeerActivity(roomId, pkt.senderId);
+          }
+          if (verifiedMember && pkt.bulkTcpPort) {
+            const sourceIp = extractSourceIp(meta?.sourceAddr);
+            if (sourceIp && sourceIp !== '0.0.0.0') {
+              peerBulkTcpAddrsRef.current[pkt.senderId] = sourceIp.includes(':')
+                ? `[${sourceIp}]:${pkt.bulkTcpPort}`
+                : `${sourceIp}:${pkt.bulkTcpPort}`;
+            }
           }
         })();
         return;
@@ -1061,7 +1253,130 @@ export default function App() {
               // Ack signing/sending failure does not block local ingestion.
             }
           }
+          // Drain any verified-in-epoch pin/task events that arrived slightly ahead of this message.
+          const bufferedCollab = pendingCollabWireRef.current[pkt.roomId];
+          if (bufferedCollab && bufferedCollab.length > 0) {
+            const roomWithMsg: RoomData = {
+              ...room,
+              messages: { ...room.messages, [messageForIngest.id]: messageForIngest },
+            };
+            const remaining: Array<{ senderId: AuthorId; wireEvent: LanWireCollabEvent }> = [];
+            for (const item of bufferedCollab) {
+              const reverified = await verifyAndDecryptIncomingCollabEvent({
+                room: roomWithMsg,
+                senderId: item.senderId,
+                wireEvent: item.wireEvent,
+              });
+              if (!reverified.ok) continue;
+              if (reverified.event.op.messageId !== messageForIngest.id) {
+                remaining.push(item);
+                continue;
+              }
+              setRooms((prev) => {
+                const target = prev[pkt.roomId];
+                if (!target) return prev;
+                const res = applyVerifiedCollabEventToRoom(
+                  target,
+                  stateRef.current.diagnostics,
+                  reverified.event,
+                  true,
+                );
+                return res.accepted ? { ...prev, [pkt.roomId]: res.room } : prev;
+              });
+            }
+            if (remaining.length > 0) {
+              pendingCollabWireRef.current[pkt.roomId] = remaining;
+            } else {
+              delete pendingCollabWireRef.current[pkt.roomId];
+            }
+          }
           pulseSync(pkt.roomId);
+        })();
+        return;
+      }
+
+      if (pkt.type === 'collab_event') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        if (pkt.event.epoch > room.currentEpoch && !room.keys[pkt.event.epoch]) {
+          const now = Date.now();
+          if (
+            syncCoordinatorRef.current.shouldSendSync(
+              `sr:${room.roomId}:${pkt.senderId}:${room.currentEpoch}`,
+              now,
+            )
+          ) {
+            mesh.send(
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: pkt.senderId,
+                roomId: room.roomId,
+                currentEpoch: room.currentEpoch,
+              }),
+            );
+          }
+          return;
+        }
+        void (async () => {
+          const verified = await verifyAndDecryptIncomingCollabEvent({
+            room,
+            senderId: pkt.senderId,
+            wireEvent: pkt.event,
+          });
+          if (!verified.ok) {
+            if (verified.reason !== 'future_epoch') {
+              setDiagnostics((d) => recordDrop(d, verified.reason as Parameters<typeof recordDrop>[1]));
+            }
+            return;
+          }
+
+          notePeerActivity(pkt.roomId, pkt.senderId);
+          setRooms((prev) => {
+            const target = prev[pkt.roomId];
+            if (!target) return prev;
+            const res = applyVerifiedCollabEventToRoom(
+              target,
+              stateRef.current.diagnostics,
+              verified.event,
+              true,
+            );
+            if (!res.accepted) {
+              const reason = res.dropReason;
+              if (reason === 'unknown_message') {
+                const msgAuthorId = verified.event.op.messageId.split(':')[0] ?? '';
+                if (msgAuthorId && target.members[msgAuthorId]) {
+                  const list = pendingCollabWireRef.current[pkt.roomId] ?? [];
+                  if (!list.some((item) => item.wireEvent.id === pkt.event.id)) {
+                    pendingCollabWireRef.current[pkt.roomId] = [
+                      ...list,
+                      { senderId: pkt.senderId, wireEvent: pkt.event },
+                    ].slice(-64);
+                  }
+                  if (
+                    !stateRef.current.allPeersOffline &&
+                    syncCoordinatorRef.current.shouldSendSync(
+                      `have-msg:${pkt.roomId}:${msgAuthorId}`,
+                      Date.now(),
+                    )
+                  ) {
+                    void mesh.send({
+                      type: 'have',
+                      senderId: me.authorId,
+                      summary: buildHaveSummary(target),
+                    });
+                  }
+                } else {
+                  queueMicrotask(() => setDiagnostics((d) => recordDrop(d, 'unknown_message')));
+                }
+              } else if (reason) {
+                queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
+              }
+              return prev;
+            }
+            guard.commitReplay(pkt);
+            queueMicrotask(() => pulseSync(pkt.roomId));
+            return { ...prev, [pkt.roomId]: res.room };
+          });
         })();
         return;
       }
@@ -1100,8 +1415,9 @@ export default function App() {
           }
         }
         const wants = computeWants(room.logs, pkt.summary, 32);
+        const collabWants = computeCollabWants(room.collabLogs, pkt.summary, 32);
         if (
-          wants.length > 0 &&
+          (wants.length > 0 || collabWants.length > 0) &&
           syncCoordinatorRef.current.shouldSendSync(`want:${room.roomId}:${pkt.senderId}`, now)
         ) {
           mesh.send({
@@ -1110,6 +1426,7 @@ export default function App() {
             targetId: pkt.senderId,
             roomId: room.roomId,
             wants,
+            ...(collabWants.length > 0 ? { collabWants } : {}),
           });
         }
         return;
@@ -1120,6 +1437,12 @@ export default function App() {
         if (!room) return;
         notePeerActivity(room.roomId, pkt.senderId);
         const messages = filterMessagesForSync(room, pkt.senderId, pkt.wants, 64);
+        const collabEvents = filterCollabEventsForSync(
+          room,
+          pkt.senderId,
+          pkt.collabWants ?? [],
+          64,
+        );
         void (async () => {
           for (const msg of messages) {
             // Wire format: use dedicated LanWireMessage type (no plaintext body)
@@ -1154,6 +1477,14 @@ export default function App() {
                   ),
                 };
               });
+            }
+          }
+          for (const ev of collabEvents) {
+            const collabPacket = buildCollabEventPacket(me.authorId, room.roomId, ev);
+            const sendRes = await mesh.send(collabPacket);
+            if (!sendRes.ok) {
+              setComposerNotice(`Pin/task sync retransmission failed: ${sendRes.error}`);
+              break;
             }
           }
         })();
@@ -1512,7 +1843,10 @@ export default function App() {
             pkt.roomId,
             pkt.senderId,
           );
-          syncTransferView(pkt.fileId);
+          if (meta?.transport === 'tcp') {
+            fileTransferManagerRef.current.setTransportMode(pkt.fileId, 'tcp');
+          }
+          syncTransferView(pkt.fileId, true);
         })();
         return;
       }
@@ -1543,8 +1877,8 @@ export default function App() {
           const latestIdentity = stateRef.current.identity;
           if (!latestRoom || !latestIdentity || latestRoom.currentEpoch !== pkt.epoch) return;
 
-          for (const slice of bundle.slices) {
-            if (stateRef.current.allPeersOffline) break;
+          await runWithConcurrency(bundle.slices, FILE_CHUNK_CONCURRENCY, async (slice) => {
+            if (stateRef.current.allPeersOffline) return;
             try {
               const chunkPkt = await encryptAndSignFileChunk({
                 room: latestRoom,
@@ -1557,12 +1891,11 @@ export default function App() {
                 chunkIndex: slice.chunkIndex,
                 plaintextChunk: slice.bytes,
               });
-              const res = await mesh.send(chunkPkt);
-              if (!res.ok) break;
+              await sendBulkFilePacket(pkt.senderId, bundle.entry.fileId, chunkPkt);
             } catch {
-              break;
+              // Cancellation, removal, or offline transition aborts cleanly.
             }
-          }
+          });
           syncTransferView(pkt.fileId);
           pulseSync(pkt.roomId);
         })();
@@ -1572,8 +1905,8 @@ export default function App() {
       if (pkt.type === 'file_chunk' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
-        const meta = fileTransferManagerRef.current.getInboundMetadata(pkt.fileId);
-        if (!meta || meta.roomId !== pkt.roomId) return;
+        const metaInfo = fileTransferManagerRef.current.getInboundMetadata(pkt.fileId);
+        if (!metaInfo || metaInfo.roomId !== pkt.roomId) return;
 
         void (async () => {
           let plainBytes: Uint8Array;
@@ -1581,11 +1914,11 @@ export default function App() {
             plainBytes = await verifyAndDecryptFileChunk({
               room,
               localIdentity: me,
-              expectedFileHashHex: meta.hashHex,
-              expectedFileSize: meta.size,
-              expectedTotalChunks: meta.totalChunks,
-              expectedChunkSize: meta.chunkSize,
-              expectedSenderId: meta.senderId,
+              expectedFileHashHex: metaInfo.hashHex,
+              expectedFileSize: metaInfo.size,
+              expectedTotalChunks: metaInfo.totalChunks,
+              expectedChunkSize: metaInfo.chunkSize,
+              expectedSenderId: metaInfo.senderId,
               packet: pkt,
             });
           } catch {
@@ -1593,25 +1926,28 @@ export default function App() {
             return;
           }
 
+          if (meta?.transport === 'tcp') {
+            fileTransferManagerRef.current.setTransportMode(pkt.fileId, 'tcp');
+          } else {
+            fileTransferManagerRef.current.setTransportMode(pkt.fileId, 'lan_mesh');
+          }
           notePeerActivity(pkt.roomId, pkt.senderId);
-          const win = inFlightFileWindowsRef.current.get(pkt.fileId);
-          win?.remaining.delete(pkt.chunkIndex);
 
           const outcome = await fileTransferManagerRef.current.receiveVerifiedChunk({
             fileId: pkt.fileId,
             chunkIndex: pkt.chunkIndex,
             chunkBytes: plainBytes,
           });
-          syncTransferView(pkt.fileId);
+          const tracker = inFlightFileWindowsRef.current.get(pkt.fileId);
+          if (tracker) tracker.stallRetries = 0;
 
           if (outcome.status === 'progress') {
-            if ((!win || win.remaining.size === 0) && outcome.nextWindow.length > 0) {
-              inFlightFileWindowsRef.current.delete(pkt.fileId);
-              void requestMissingFileChunks(pkt.roomId, meta.senderId, pkt.fileId);
-            }
+            syncTransferView(pkt.fileId);
+            void requestMissingFileChunks(pkt.roomId, metaInfo.senderId, pkt.fileId);
             pulseSync(pkt.roomId);
           } else if (outcome.status === 'completed') {
             inFlightFileWindowsRef.current.delete(pkt.fileId);
+            syncTransferView(pkt.fileId, true);
             updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'stored');
             setComposerNotice(
               `File "${outcome.sanitizedName}" verified (SHA-256 matched). Click Save file… to choose its destination.`,
@@ -1619,6 +1955,7 @@ export default function App() {
             pulseSync(pkt.roomId);
           } else if (outcome.status === 'failed') {
             inFlightFileWindowsRef.current.delete(pkt.fileId);
+            syncTransferView(pkt.fileId, true);
             updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'offered');
             setComposerNotice(`File integrity check failed: ${outcome.error}`);
           }
@@ -1829,6 +2166,7 @@ export default function App() {
           displayName: me.displayName,
           roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
           publicKeyJwk: me.publicKeyJwk,
+          ...(nativeBulkTcpPortRef.current ? { bulkTcpPort: nativeBulkTcpPortRef.current } : {}),
         });
       }
 
@@ -1908,6 +2246,7 @@ export default function App() {
           displayName: me.displayName,
           roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
           publicKeyJwk: me.publicKeyJwk,
+          ...(nativeBulkTcpPortRef.current ? { bulkTcpPort: nativeBulkTcpPortRef.current } : {}),
         });
       }
 
@@ -1978,17 +2317,11 @@ export default function App() {
         }
       }
 
-      // Expire idle abandoned file transfers and re-request stalled chunk windows cleanly.
+      // Expire idle abandoned file transfers cleanly.
       const expiredFiles = fileTransferManagerRef.current.expireAbandonedTransfers(now);
       for (const expiredId of expiredFiles) {
         inFlightFileWindowsRef.current.delete(expiredId);
-        syncTransferView(expiredId);
-      }
-      for (const [fid, win] of inFlightFileWindowsRef.current.entries()) {
-        if (now - win.requestedAtMs > 2500) {
-          inFlightFileWindowsRef.current.delete(fid);
-          void requestMissingFileChunks(win.roomId, win.senderId, fid);
-        }
+        syncTransferView(expiredId, true);
       }
       setPendingLocalhostRequests((prev) =>
         prev.some((s) => s.expiresAtMs <= now) ? prev.filter((s) => s.expiresAtMs > now) : prev,
@@ -1998,10 +2331,53 @@ export default function App() {
       );
     }, 1500);
 
+    // Lightweight high-frequency stall recovery timer (only does work while an inbound file transfer is active).
+    const fileStallTimer = window.setInterval(() => {
+      if (inFlightFileWindowsRef.current.size === 0) return;
+      const currentMesh = meshRef.current;
+      const me = stateRef.current.identity;
+      if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
+
+      const now = Date.now();
+      for (const [fid, tracker] of inFlightFileWindowsRef.current.entries()) {
+        const timedOut = fileTransferManagerRef.current.getTimedOutInFlightChunks(
+          fid,
+          now,
+          CHUNK_RETRY_TIMEOUT_MS,
+          FILE_CHUNK_WINDOW,
+        );
+        if (timedOut.length === 0) continue;
+
+        tracker.stallRetries += 1;
+        if (tracker.stallRetries > 10) {
+          inFlightFileWindowsRef.current.delete(fid);
+          fileTransferManagerRef.current.pauseInboundTransfer(
+            fid,
+            'Transfer timed out waiting for peer chunks. Click Resume when peer is reachable.',
+          );
+          syncTransferView(fid, true);
+          continue;
+        }
+        const targetRoom = stateRef.current.rooms[tracker.roomId];
+        if (!targetRoom) continue;
+        void buildFileChunkReqPacket({
+          roomId: tracker.roomId,
+          targetId: tracker.senderId,
+          fileId: fid,
+          epoch: targetRoom.currentEpoch,
+          chunkIndices: timedOut,
+          senderIdentity: me,
+        })
+          .then((reqPkt) => sendBulkFilePacket(tracker.senderId, fid, reqPkt))
+          .catch(() => {});
+      }
+    }, 350);
+
     return () => {
       window.removeEventListener('online', onBrowserOnline);
       window.removeEventListener('offline', onBrowserOffline);
       window.clearInterval(timer);
+      window.clearInterval(fileStallTimer);
     };
   }, [ready, identity, allPeersOffline]);
 
@@ -2202,21 +2578,17 @@ export default function App() {
     );
   }
 
-  function togglePinnedMessage(messageId: string) {
-    if (!activeRoom) return;
-
-    setPinnedMessageIds((current) => {
-      const existing = current[activeRoom.roomId] || [];
-      const updated = existing.includes(messageId)
-        ? existing.filter((id) => id !== messageId)
-        : [...existing, messageId];
-
-      return {
-        ...current,
-        [activeRoom.roomId]: updated,
-      };
+  function togglePinnedMessage(messageId: string, roomId?: RoomId) {
+    const targetRoomId = roomId ?? stateRef.current.activeRoomId;
+    if (!targetRoomId) return;
+    const room = stateRef.current.rooms[targetRoomId];
+    if (!room) return;
+    const currentlyPinned = Boolean(room.pinnedMessages?.[messageId]?.pinned);
+    enqueueCollabPublish(targetRoomId, {
+      kind: 'pin',
+      messageId,
+      pinned: !currentlyPinned,
     });
-
     setPinnedMessageIndex(0);
   }
 
@@ -3363,8 +3735,14 @@ export default function App() {
     }
   }
 
-  function syncTransferView(fileId: string) {
+  function syncTransferView(fileId: string, immediate: boolean = false) {
     const view = fileTransferManagerRef.current.getProgress(fileId);
+    const now = Date.now();
+    const lastMs = lastTransferUiSyncMsRef.current[fileId] ?? 0;
+    if (!immediate && view?.status === 'transferring' && now - lastMs < 90) {
+      return;
+    }
+    lastTransferUiSyncMsRef.current[fileId] = now;
     setTransferViews((prev) => {
       if (!view) {
         if (!(fileId in prev)) return prev;
@@ -3374,6 +3752,30 @@ export default function App() {
       }
       return { ...prev, [fileId]: view };
     });
+  }
+
+  async function sendBulkFilePacket(
+    targetPeerId: AuthorId,
+    fileId: string,
+    packet: LanWirePacket,
+  ) {
+    const mesh = meshRef.current;
+    if (!mesh) {
+      return { ok: false as const, reason: 'transport_error' as const, error: 'Mesh offline' };
+    }
+    const tcpAddr = isTauriRuntime() ? peerBulkTcpAddrsRef.current[targetPeerId] : undefined;
+    if (tcpAddr) {
+      const tcpRes = await mesh.sendBulkTcp(tcpAddr, packet);
+      if (tcpRes.ok) {
+        fileTransferManagerRef.current.setTransportMode(fileId, 'tcp');
+        return tcpRes;
+      }
+      // Clear unreachable TCP endpoint so remaining chunks immediately fail over to UDP mesh
+      // until the peer's next verified hello refreshes its TCP endpoint.
+      delete peerBulkTcpAddrsRef.current[targetPeerId];
+    }
+    fileTransferManagerRef.current.setTransportMode(fileId, 'lan_mesh');
+    return mesh.send(packet);
   }
 
   function updateFileOfferMessageState(
@@ -3403,23 +3805,25 @@ export default function App() {
     roomId: RoomId,
     senderId: AuthorId,
     fileId: string,
+    forceImmediate: boolean = false,
   ): Promise<void> {
     const me = stateRef.current.identity;
     const room = stateRef.current.rooms[roomId];
     const mesh = meshRef.current;
     if (!me || !room || !mesh || stateRef.current.allPeersOffline) return;
 
-    const missing = fileTransferManagerRef.current.getMissingChunkWindow(
+    const batch = fileTransferManagerRef.current.getNextPipelineBatch(
       fileId,
       FILE_CHUNK_WINDOW,
+      forceImmediate ? FILE_CHUNK_WINDOW : FILE_CHUNK_PIPELINE_LOW_WATER,
     );
-    if (missing.length === 0) return;
+    if (batch.length === 0) return;
 
+    const existing = inFlightFileWindowsRef.current.get(fileId);
     inFlightFileWindowsRef.current.set(fileId, {
       roomId,
       senderId,
-      requestedAtMs: Date.now(),
-      remaining: new Set(missing),
+      stallRetries: existing?.stallRetries ?? 0,
     });
 
     try {
@@ -3428,13 +3832,14 @@ export default function App() {
         targetId: senderId,
         fileId,
         epoch: room.currentEpoch,
-        chunkIndices: missing,
+        chunkIndices: batch,
         senderIdentity: me,
       });
-      await mesh.send(reqPkt);
+      await sendBulkFilePacket(senderId, fileId, reqPkt);
       syncTransferView(fileId);
     } catch (err) {
       inFlightFileWindowsRef.current.delete(fileId);
+      fileTransferManagerRef.current.clearInFlightChunks(fileId);
       setComposerNotice(
         `Unable to request file chunks: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -3570,7 +3975,7 @@ export default function App() {
     try {
       fileTransferManagerRef.current.startIncomingTransfer(room.roomId, msg.authorId, offerMeta);
       updateFileOfferMessageState(room.roomId, offerMeta.fileId, 'fetching');
-      syncTransferView(offerMeta.fileId);
+      syncTransferView(offerMeta.fileId, true);
 
       const acceptPkt = await buildFileAcceptPacket({
         roomId: room.roomId,
@@ -3579,11 +3984,11 @@ export default function App() {
         epoch: room.currentEpoch,
         senderIdentity: identity,
       });
-      await meshRef.current.send(acceptPkt);
-      await requestMissingFileChunks(room.roomId, msg.authorId, offerMeta.fileId);
+      await sendBulkFilePacket(msg.authorId, offerMeta.fileId, acceptPkt);
+      await requestMissingFileChunks(room.roomId, msg.authorId, offerMeta.fileId, true);
     } catch (err) {
       updateFileOfferMessageState(room.roomId, offerMeta.fileId, 'offered');
-      syncTransferView(offerMeta.fileId);
+      syncTransferView(offerMeta.fileId, true);
       setComposerNotice(
         err instanceof Error ? err.message : 'Unable to start file transfer.',
       );
@@ -3603,7 +4008,7 @@ export default function App() {
       peerTarget,
       'Cancelled by user',
     );
-    syncTransferView(fileId);
+    syncTransferView(fileId, true);
     if (msg.kind.state === 'fetching') {
       updateFileOfferMessageState(msg.roomId, fileId, 'offered');
     }
@@ -3618,7 +4023,7 @@ export default function App() {
           reason: 'Cancelled by recipient',
           senderIdentity: identity,
         });
-        await meshRef.current.send(cancelPkt);
+        await sendBulkFilePacket(peerTarget, fileId, cancelPkt);
       } catch {
         // Ignore network errors while cancelling.
       }
@@ -3633,9 +4038,9 @@ export default function App() {
       return;
     }
     const missing = fileTransferManagerRef.current.resumeInboundTransfer(fileId);
-    syncTransferView(fileId);
+    syncTransferView(fileId, true);
     if (missing.length > 0) {
-      await requestMissingFileChunks(msg.roomId, msg.authorId, fileId);
+      await requestMissingFileChunks(msg.roomId, msg.authorId, fileId, true);
     } else {
       await handleFetchFile(msg);
     }
@@ -3807,13 +4212,8 @@ export default function App() {
       if (isTauriRuntime()) {
         void deleteNativeRoomFts(roomId);
       }
-      setPinnedMessageIds((prev) => {
-        if (!(roomId in prev)) return prev;
-        const next = { ...prev };
-        delete next[roomId];
-        return next;
-      });
-      setPinnedTasks((prev) => prev.filter((task) => task.roomId !== roomId));
+      delete pendingCollabWireRef.current[roomId];
+      delete nextCollabSeqRef.current[roomId];
     }
     setRooms((prev) => {
       const next = { ...prev };
@@ -4048,6 +4448,10 @@ export default function App() {
     if (!confirmResetChecked) return;
     await persistQueueRef.current;
     localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem('devchat-pinned-messages-v1');
+    localStorage.removeItem('devchat-pinned-tasks-v1');
+    pendingCollabWireRef.current = {};
+    nextCollabSeqRef.current = {};
     if (isTauriRuntime()) {
       await clearNativeWorkspace();
     }
@@ -4064,10 +4468,14 @@ export default function App() {
   async function handleResetWorkspace() {
     await persistQueueRef.current;
     localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem('devchat-pinned-messages-v1');
+    localStorage.removeItem('devchat-pinned-tasks-v1');
     if (isTauriRuntime()) {
       await clearNativeWorkspace();
     }
     heldGapMessagesRef.current = {};
+    pendingCollabWireRef.current = {};
+    nextCollabSeqRef.current = {};
     failedJoinAttemptsRef.current = 0;
     failedJoinCooldownUntilRef.current = 0;
     joinRateLimiterRef.current = new JoinAttemptRateLimiter();
@@ -4644,15 +5052,7 @@ export default function App() {
               onCancelFile={(msg) => void handleCancelFileTransfer(msg)}
               onResumeFile={(msg) => void handleResumeFileTransfer(msg)}
               onRetryMessage={(roomId, msgId) => void handleRetryMessage(roomId, msgId)}
-              onTogglePinnedMessage={(roomId, msgId) => {
-                setPinnedMessageIds((current) => {
-                  const existing = current[roomId] || [];
-                  const updated = existing.includes(msgId)
-                    ? existing.filter((id) => id !== msgId)
-                    : [...existing, msgId];
-                  return { ...current, [roomId]: updated };
-                });
-              }}
+              onTogglePinnedMessage={(roomId, msgId) => togglePinnedMessage(msgId, roomId)}
               onTogglePinnedTask={(msg) => togglePinnedTask(msg)}
             />
           </div>
@@ -5600,11 +6000,11 @@ export default function App() {
             })();
           }}
           onJumpToMessage={jumpToPinnedMessage}
-          onUnpinMessage={togglePinnedMessage}
-          onUpdatePinnedTask={updatePinnedTask}
-          onRemovePinnedTask={(messageId) => {
-            setPinnedTasks((current) => current.filter((t) => t.messageId !== messageId));
-          }}
+          onUnpinMessage={(messageId) => togglePinnedMessage(messageId, activeRoom.roomId)}
+          onUpdatePinnedTask={(messageId, patch) =>
+            updatePinnedTask(messageId, patch, activeRoom.roomId)
+          }
+          onRemovePinnedTask={(messageId) => removePinnedTask(messageId, activeRoom.roomId)}
           onSelectFile={(msg) => {
             if (msg.kind.type === 'file_offer') {
               setSelectedFileId(msg.kind.fileId ?? msg.id);

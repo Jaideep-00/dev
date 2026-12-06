@@ -6,12 +6,19 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
 
 pub const DEVCHAT_LAN_UDP_PORT: u16 = 41739;
+pub const DEVCHAT_BULK_TCP_PORT: u16 = 41740;
+pub const MAX_BULK_TCP_PACKET_BYTES: usize = 512 * 1024;
+const MAX_CONCURRENT_TCP_PEERS: usize = 24;
+const BULK_TCP_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+const BULK_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const BULK_TCP_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const INBOUND_UDP_RATE_WINDOW: Duration = Duration::from_secs(1);
-const MAX_INBOUND_UDP_PACKETS_PER_SEC: usize = 400;
+const MAX_INBOUND_UDP_PACKETS_PER_SEC: usize = 1_200;
 const JOIN_IP_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_JOIN_REQUESTS_PER_IP_PER_WINDOW: usize = 12;
 const JOIN_GLOBAL_RATE_WINDOW: Duration = Duration::from_secs(30);
@@ -30,6 +37,188 @@ pub enum NetError {
     PacketTooLarge(usize),
     #[error("LAN mesh sender closed")]
     ChannelClosed,
+}
+
+/// Validates raw inbound TCP bulk frame bytes (`file_accept`, `file_chunk_req`, `file_chunk`, `file_cancel`).
+/// Isolates bulk file transfer traffic so unauthorized control/discovery packet types cannot cross the bulk port.
+pub fn validate_bulk_tcp_frame_with_type(bytes: &[u8]) -> Option<(String, String)> {
+    if bytes.is_empty() || bytes.len() > MAX_BULK_TCP_PACKET_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let packet_type = parsed.as_object()?.get("type")?.as_str()?;
+    match packet_type {
+        "file_accept" | "file_chunk_req" | "file_chunk" | "file_cancel" => {
+            Some((trimmed.to_string(), packet_type.to_string()))
+        }
+        _ => None,
+    }
+}
+
+type BulkOutboundJob = (Vec<u8>, oneshot::Sender<Result<(), NetError>>);
+
+/// Persistent, connection-pooled unicast TCP bulk transfer listener and sender.
+/// Keeps lightweight LAN messaging/discovery on UDP port 41739 while streaming file chunks
+/// over reliable OS TCP with TCP_NODELAY and buffered writes.
+pub struct BulkTcpHandle {
+    pub local_addr: SocketAddr,
+    pools: Arc<AsyncMutex<HashMap<SocketAddr, mpsc::Sender<BulkOutboundJob>>>>,
+}
+
+impl BulkTcpHandle {
+    pub async fn start<F>(on_packet: F) -> Result<Self, NetError>
+    where
+        F: Fn(String, SocketAddr) + Send + Sync + 'static,
+    {
+        let listener = match TcpListener::bind(("0.0.0.0", DEVCHAT_BULK_TCP_PORT)).await {
+            Ok(sock) => sock,
+            Err(_) => TcpListener::bind(("0.0.0.0", 0)).await?,
+        };
+        let local_addr = listener.local_addr()?;
+        let on_packet = Arc::new(on_packet);
+        let peer_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_PEERS));
+
+        tokio::spawn(async move {
+            while let Ok((stream, src)) = listener.accept().await {
+                let Ok(permit) = Arc::clone(&peer_slots).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let cb = Arc::clone(&on_packet);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = stream.set_nodelay(true);
+                    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+                    let mut len_buf = [0u8; 4];
+                    loop {
+                        let read_hdr = tokio::time::timeout(
+                            BULK_TCP_IDLE_READ_TIMEOUT,
+                            reader.read_exact(&mut len_buf),
+                        )
+                        .await;
+                        match read_hdr {
+                            Ok(Ok(_)) => {}
+                            _ => break,
+                        }
+                        let frame_len = u32::from_be_bytes(len_buf) as usize;
+                        if frame_len == 0 || frame_len > MAX_BULK_TCP_PACKET_BYTES {
+                            break;
+                        }
+                        let mut payload = vec![0u8; frame_len];
+                        let read_body = tokio::time::timeout(
+                            BULK_TCP_IDLE_READ_TIMEOUT,
+                            reader.read_exact(&mut payload),
+                        )
+                        .await;
+                        match read_body {
+                            Ok(Ok(_)) => {
+                                if let Some((json_str, _)) = validate_bulk_tcp_frame_with_type(&payload)
+                                {
+                                    cb(json_str, src);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            pools: Arc::new(AsyncMutex::new(HashMap::new())),
+        })
+    }
+
+    async fn get_or_spawn_sender(
+        &self,
+        target_addr: SocketAddr,
+    ) -> Result<mpsc::Sender<BulkOutboundJob>, NetError> {
+        {
+            let guard = self.pools.lock().await;
+            if let Some(tx) = guard.get(&target_addr) {
+                if !tx.is_closed() {
+                    return Ok(tx.clone());
+                }
+            }
+        }
+
+        let stream = tokio::time::timeout(BULK_TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+            .await
+            .map_err(|_| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Bulk TCP connect timed out",
+                ))
+            })??;
+        let _ = stream.set_nodelay(true);
+
+        let (tx, mut rx) = mpsc::channel::<BulkOutboundJob>(64);
+        let pools_ref = Arc::clone(&self.pools);
+        tokio::spawn(async move {
+            let mut writer = BufWriter::with_capacity(128 * 1024, stream);
+            while let Some((payload, reply_tx)) = rx.recv().await {
+                if payload.len() > MAX_BULK_TCP_PACKET_BYTES {
+                    let _ = reply_tx.send(Err(NetError::PacketTooLarge(payload.len())));
+                    continue;
+                }
+                let header = (payload.len() as u32).to_be_bytes();
+                let write_res = tokio::time::timeout(BULK_TCP_WRITE_TIMEOUT, async {
+                    writer.write_all(&header).await?;
+                    writer.write_all(&payload).await?;
+                    writer.flush().await
+                })
+                .await;
+
+                match write_res {
+                    Ok(Ok(())) => {
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Ok(Err(err)) => {
+                        let _ = reply_tx.send(Err(NetError::Io(err)));
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = reply_tx.send(Err(NetError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Bulk TCP write timed out",
+                        ))));
+                        break;
+                    }
+                }
+            }
+            let mut guard = pools_ref.lock().await;
+            guard.remove(&target_addr);
+        });
+
+        let mut guard = self.pools.lock().await;
+        guard.insert(target_addr, tx.clone());
+        Ok(tx)
+    }
+
+    pub async fn send_json(
+        &self,
+        target_addr: SocketAddr,
+        packet_json: String,
+    ) -> Result<(), NetError> {
+        let bytes = packet_json.into_bytes();
+        if bytes.len() > MAX_BULK_TCP_PACKET_BYTES {
+            return Err(NetError::PacketTooLarge(bytes.len()));
+        }
+        let tx = self.get_or_spawn_sender(target_addr).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx.send((bytes, reply_tx)).await.is_err() {
+            let mut guard = self.pools.lock().await;
+            guard.remove(&target_addr);
+            return Err(NetError::ChannelClosed);
+        }
+        reply_rx.await.map_err(|_| NetError::ChannelClosed)?
+    }
 }
 
 /// Validates raw inbound UDP bytes before forwarding to the WebView IPC bridge and returns
@@ -358,5 +547,62 @@ mod tests {
             let _ = flood_limiter.allow(ip, later);
         }
         assert!(flood_limiter.per_ip.len() <= MAX_TRACKED_JOIN_IPS);
+    }
+
+    #[test]
+    fn validates_bulk_tcp_frame_allowlist_and_bounds() {
+        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_chunk","chunkIndex":0}"#).is_some());
+        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_chunk_req"}"#).is_some());
+        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_accept"}"#).is_some());
+        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_cancel"}"#).is_some());
+        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"join_request"}"#).is_none());
+        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"hello"}"#).is_none());
+        let oversized = vec![b'{'; MAX_BULK_TCP_PACKET_BYTES + 1];
+        assert!(validate_bulk_tcp_frame_with_type(&oversized).is_none());
+    }
+
+    #[tokio::test]
+    async fn bulk_tcp_streams_128k_frames_over_loopback() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_cell = Arc::new(tokio::sync::Mutex::new(Some(done_tx)));
+        let total_frames = 32usize;
+
+        let receiver = BulkTcpHandle::start(move |json, _src| {
+            let prev = count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(json.contains("\"file_chunk\""));
+            if prev + 1 == total_frames {
+                if let Ok(mut guard) = done_cell.try_lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        })
+        .await
+        .expect("bulk tcp receiver starts");
+
+        let sender = BulkTcpHandle::start(|_, _| {})
+            .await
+            .expect("bulk tcp sender starts");
+        let target: SocketAddr = format!("127.0.0.1:{}", receiver.local_addr.port())
+            .parse()
+            .unwrap();
+        let chunk_payload = format!(
+            r#"{{"type":"file_chunk","payload":"{}"}}"#,
+            "A".repeat(174_000)
+        );
+        for _ in 0..total_frames {
+            sender
+                .send_json(target, chunk_payload.clone())
+                .await
+                .expect("bulk tcp send succeeds");
+        }
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("all 32 x 128KiB frames arrive within 5s")
+            .unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), total_frames);
     }
 }

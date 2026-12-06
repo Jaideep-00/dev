@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CHUNK_RETRY_TIMEOUT_MS,
   FileTransferManager,
   MAX_CONCURRENT_INBOUND_TRANSFERS,
   MAX_CONCURRENT_OUTBOUND_TRANSFERS,
@@ -9,6 +10,7 @@ import {
   buildFileChunkReqPacket,
   encryptAndSignFileChunk,
   normalizeMimeType,
+  runWithConcurrency,
   validateIncomingFileOfferMetadata,
   validateOutgoingFileCandidate,
   verifyAndAssembleChunks,
@@ -17,10 +19,16 @@ import {
 } from './fileTransfer';
 import { generateIdentityKeypair, generateRoomKeyBase64 } from './crypto';
 import { generateJoinCode } from './joinCode';
-import { validateLanWirePacket } from './lanChannel';
+import { validateLanWirePacket, type LanWirePacket } from './lanChannel';
+import { NetworkPacketGuard } from './packetSecurity';
 import {
+  FILE_CHUNK_CONCURRENCY,
+  FILE_CHUNK_PIPELINE_LOW_WATER,
   FILE_CHUNK_RAW_BYTES,
+  FILE_CHUNK_TCP_BYTES,
+  FILE_CHUNK_WINDOW,
   MAX_FILE_BYTES,
+  MAX_FILE_CHUNK_BYTES,
   MAX_UDP_PACKET_BYTES,
   type LocalIdentity,
   type Member,
@@ -637,5 +645,289 @@ describe('Phase 10.4–10.5 – Cancellation, safe resume, unauthorized recipien
         data: 'plaintext-forbidden',
       }),
     ).toBe(false);
+  });
+
+  it('supports multiple chunk sizes (24/44/64/128/256 KiB), sliding-window pipelining, and selective retry on missing ack/loss', async () => {
+    const alice = await generateIdentityKeypair('Alice');
+    const bob = await generateIdentityKeypair('Bob');
+    const room = makeRoom(alice, [alice, bob], generateRoomKeyBase64());
+
+    for (const chunkBytes of [
+      24 * 1024,
+      FILE_CHUNK_RAW_BYTES,
+      64 * 1024,
+      FILE_CHUNK_TCP_BYTES,
+      MAX_FILE_CHUNK_BYTES,
+    ]) {
+      const size = chunkBytes * 3 + 111;
+      const payload = makePatternBytes(size, chunkBytes & 0xff);
+      const offer = await validateOutgoingFileCandidate({
+        rawName: `multi-${chunkBytes}.bin`,
+        size,
+        bytes: payload,
+        chunkSize: chunkBytes,
+      });
+      expect(offer.chunkSize).toBe(chunkBytes);
+      expect(offer.totalChunks).toBe(4);
+
+      const senderMgr = new FileTransferManager();
+      const recvMgr = new FileTransferManager();
+      senderMgr.registerOutgoingOffer(room.roomId, alice.authorId, offer, 1_000);
+      senderMgr.handleIncomingAccept(offer.fileId, room.roomId, bob.authorId, 1_000);
+
+      const offerMeta = validateIncomingFileOfferMetadata({
+        type: 'file_offer',
+        fileId: offer.fileId,
+        hash: offer.hashHex,
+        name: offer.sanitizedName,
+        rawName: offer.rawName,
+        size: offer.size,
+        chunkSize: offer.chunkSize,
+        totalChunks: offer.totalChunks,
+        state: 'offered',
+      });
+      recvMgr.startIncomingTransfer(room.roomId, alice.authorId, offerMeta, 1_000);
+
+      const isUdpCompatible = chunkBytes <= FILE_CHUNK_RAW_BYTES;
+      const batch = recvMgr.getNextPipelineBatch(
+        offer.fileId,
+        FILE_CHUNK_WINDOW,
+        FILE_CHUNK_PIPELINE_LOW_WATER,
+        1_000,
+      );
+      expect(batch).toEqual([0, 1, 2, 3]);
+
+      const slices = senderMgr.getOutgoingChunkSlices({
+        fileId: offer.fileId,
+        roomId: room.roomId,
+        requesterId: bob.authorId,
+        chunkIndices: batch,
+      })!;
+
+      // Drop chunk 1 intentionally to test timed-out selective retransmission
+      await runWithConcurrency(slices.slices, FILE_CHUNK_CONCURRENCY, async (slice) => {
+        if (slice.chunkIndex === 1) return;
+        const pkt = await encryptAndSignFileChunk({
+          room,
+          senderIdentity: alice,
+          recipientId: bob.authorId,
+          fileId: offer.fileId,
+          fileHashHex: offer.hashHex,
+          fileSize: offer.size,
+          totalChunks: offer.totalChunks,
+          chunkIndex: slice.chunkIndex,
+          plaintextChunk: slice.bytes,
+        });
+        expect(validateLanWirePacket(pkt, { allowBulkTcp: !isUdpCompatible })).toBe(true);
+        const plain = await verifyAndDecryptFileChunk({
+          room,
+          localIdentity: bob,
+          expectedFileHashHex: offerMeta.hashHex,
+          expectedFileSize: offerMeta.size,
+          expectedTotalChunks: offerMeta.totalChunks,
+          expectedChunkSize: offerMeta.chunkSize,
+          expectedSenderId: alice.authorId,
+          packet: pkt,
+        });
+        await recvMgr.receiveVerifiedChunk({
+          fileId: offer.fileId,
+          chunkIndex: slice.chunkIndex,
+          chunkBytes: plain,
+          nowMs: 1_100,
+        });
+      });
+
+      const timedOut = recvMgr.getTimedOutInFlightChunks(
+        offer.fileId,
+        1_000 + CHUNK_RETRY_TIMEOUT_MS + 10,
+      );
+      expect(timedOut).toEqual([1]);
+
+      const retrySlice = senderMgr.getOutgoingChunkSlices({
+        fileId: offer.fileId,
+        roomId: room.roomId,
+        requesterId: bob.authorId,
+        chunkIndices: timedOut,
+      })!.slices[0];
+      const retryPkt = await encryptAndSignFileChunk({
+        room,
+        senderIdentity: alice,
+        recipientId: bob.authorId,
+        fileId: offer.fileId,
+        fileHashHex: offer.hashHex,
+        fileSize: offer.size,
+        totalChunks: offer.totalChunks,
+        chunkIndex: 1,
+        plaintextChunk: retrySlice.bytes,
+      });
+      const retryPlain = await verifyAndDecryptFileChunk({
+        room,
+        localIdentity: bob,
+        expectedFileHashHex: offerMeta.hashHex,
+        expectedFileSize: offerMeta.size,
+        expectedTotalChunks: offerMeta.totalChunks,
+        expectedChunkSize: offerMeta.chunkSize,
+        expectedSenderId: alice.authorId,
+        packet: retryPkt,
+      });
+      const finalRes = await recvMgr.receiveVerifiedChunk({
+        fileId: offer.fileId,
+        chunkIndex: 1,
+        chunkBytes: retryPlain,
+        nowMs: 1_500,
+      });
+      expect(finalRes.status).toBe('completed');
+      expect(recvMgr.getVerifiedFile(offer.fileId)?.bytes).toEqual(payload);
+    }
+  });
+
+  it('handles simultaneous transfers, speed/ETA tracking, and leaves messaging unstarved in PacketGuard', async () => {
+    const alice = await generateIdentityKeypair('Alice');
+    const bob = await generateIdentityKeypair('Bob');
+    const room = makeRoom(alice, [alice, bob], generateRoomKeyBase64());
+    const senderMgr = new FileTransferManager();
+    const recvMgr = new FileTransferManager();
+
+    // Two concurrent multi-chunk transfers interleaved
+    const f1Bytes = makePatternBytes(FILE_CHUNK_RAW_BYTES * 2 + 123, 11);
+    const f2Bytes = makePatternBytes(FILE_CHUNK_RAW_BYTES * 2 + 456, 77);
+    const offer1 = await validateOutgoingFileCandidate({
+      rawName: 'concurrent-a.bin',
+      size: f1Bytes.byteLength,
+      bytes: f1Bytes,
+    });
+    const offer2 = await validateOutgoingFileCandidate({
+      rawName: 'concurrent-b.bin',
+      size: f2Bytes.byteLength,
+      bytes: f2Bytes,
+    });
+    senderMgr.registerOutgoingOffer(room.roomId, alice.authorId, offer1, 1000);
+    senderMgr.registerOutgoingOffer(room.roomId, alice.authorId, offer2, 1000);
+    senderMgr.handleIncomingAccept(offer1.fileId, room.roomId, bob.authorId, 1000);
+    senderMgr.handleIncomingAccept(offer2.fileId, room.roomId, bob.authorId, 1000);
+
+    recvMgr.startIncomingTransfer(
+      room.roomId,
+      alice.authorId,
+      validateIncomingFileOfferMetadata({
+        type: 'file_offer',
+        fileId: offer1.fileId,
+        hash: offer1.hashHex,
+        name: offer1.sanitizedName,
+        rawName: offer1.rawName,
+        size: offer1.size,
+        chunkSize: offer1.chunkSize,
+        totalChunks: offer1.totalChunks,
+        state: 'offered',
+      }),
+      1000,
+    );
+    recvMgr.startIncomingTransfer(
+      room.roomId,
+      alice.authorId,
+      validateIncomingFileOfferMetadata({
+        type: 'file_offer',
+        fileId: offer2.fileId,
+        hash: offer2.hashHex,
+        name: offer2.sanitizedName,
+        rawName: offer2.rawName,
+        size: offer2.size,
+        chunkSize: offer2.chunkSize,
+        totalChunks: offer2.totalChunks,
+        state: 'offered',
+      }),
+      1000,
+    );
+
+    const guard = new NetworkPacketGuard({ deferReplayCommit: true });
+
+    // Deliver all chunks of both files concurrently while also admitting normal chat traffic
+    await Promise.all(
+      [
+        { offer: offer1, bytes: f1Bytes },
+        { offer: offer2, bytes: f2Bytes },
+      ].map(async ({ offer }) => {
+        const batch = recvMgr.getNextPipelineBatch(offer.fileId);
+        const bundle = senderMgr.getOutgoingChunkSlices({
+          fileId: offer.fileId,
+          roomId: room.roomId,
+          requesterId: bob.authorId,
+          chunkIndices: batch,
+          nowMs: 1200,
+        })!;
+        for (const slice of bundle.slices) {
+          const pkt = await encryptAndSignFileChunk({
+            room,
+            senderIdentity: alice,
+            recipientId: bob.authorId,
+            fileId: offer.fileId,
+            fileHashHex: offer.hashHex,
+            fileSize: offer.size,
+            totalChunks: offer.totalChunks,
+            chunkIndex: slice.chunkIndex,
+            plaintextChunk: slice.bytes,
+          });
+          expect(guard.evaluate(pkt, 1300).accepted).toBe(true);
+          const plain = await verifyAndDecryptFileChunk({
+            room,
+            localIdentity: bob,
+            expectedFileHashHex: offer.hashHex,
+            expectedFileSize: offer.size,
+            expectedTotalChunks: offer.totalChunks,
+            expectedChunkSize: offer.chunkSize,
+            expectedSenderId: alice.authorId,
+            packet: pkt,
+          });
+          await recvMgr.receiveVerifiedChunk({
+            fileId: offer.fileId,
+            chunkIndex: slice.chunkIndex,
+            chunkBytes: plain,
+            nowMs: 1300 + slice.chunkIndex * 50,
+          });
+        }
+      }),
+    );
+
+    expect(recvMgr.getVerifiedFile(offer1.fileId)?.bytes).toEqual(f1Bytes);
+    expect(recvMgr.getVerifiedFile(offer2.fileId)?.bytes).toEqual(f2Bytes);
+    const p1 = recvMgr.getProgress(offer1.fileId);
+    expect(p1?.status).toBe('completed');
+    expect(p1?.bytesPerSec).toBeGreaterThan(0);
+
+    // Verify 300 file_chunk packets do NOT starve general chat packets from the same sender
+    for (let i = 0; i < 300; i++) {
+      const dummyFileChunk: LanWirePacket = {
+        type: 'file_chunk',
+        senderId: alice.authorId,
+        targetId: bob.authorId,
+        roomId: room.roomId,
+        fileId: 'flood-check',
+        epoch: 1,
+        chunkIndex: i,
+        totalChunks: 400,
+        ivBase64: `iv-${i}`.padEnd(16, 'A'),
+        ciphertextBase64: 'B'.repeat(48),
+        signatureHex: 'a'.repeat(128),
+      };
+      expect(guard.evaluate(dummyFileChunk, 5_000 + i).accepted).toBe(true);
+    }
+    const chatPacket: LanWirePacket = {
+      type: 'data',
+      senderId: alice.authorId,
+      roomId: room.roomId,
+      message: {
+        id: `${alice.authorId}:1`,
+        roomId: room.roomId,
+        epoch: 1,
+        authorId: alice.authorId,
+        authorName: alice.displayName,
+        sequence: 1,
+        hlc: { physicalMs: 5_500, logical: 0 },
+        kind: { type: 'text' },
+        ciphertextHex: 'a1b2c3d4e5f6',
+        signatureHex: 'a'.repeat(128),
+      },
+    };
+    expect(guard.evaluate(chatPacket, 5_500).accepted).toBe(true);
   });
 });

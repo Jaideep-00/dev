@@ -15,7 +15,7 @@ import {
 import { formatHlcTime } from '../engine/clock';
 import { MAX_AUTO_RETRY_ATTEMPTS } from '../engine/delivery';
 import type { TransferProgressView } from '../engine/fileTransfer';
-import { formatBytes } from '../engine/safety';
+import { formatBytes, formatEta, formatTransferSpeed } from '../engine/safety';
 import type { MemberRole, Message } from '../engine/types';
 import { PeerAvatar } from './PeerAvatar';
 
@@ -394,14 +394,23 @@ export function MessageLine({
                   />
                 </div>
                 <div
-                  className="flex items-center justify-between text-[11px] font-mono tabular-nums"
+                  className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums"
                   style={{ color: isSelf ? 'rgba(255,255,255,0.78)' : 'var(--muted)' }}
                 >
                   <span>
                     {formatBytes(transferProgress.bytesTransferred)} of{' '}
                     {formatBytes(transferProgress.size)}
+                    {transferProgress.status === 'transferring' && transferProgress.bytesPerSec
+                      ? ` · ${formatTransferSpeed(transferProgress.bytesPerSec)}`
+                      : ''}
+                    {transferProgress.status === 'transferring' && transferProgress.etaSeconds != null
+                      ? ` · ${formatEta(transferProgress.etaSeconds)}`
+                      : ''}
                   </span>
-                  <span>{pct}%</span>
+                  <span>
+                    {transferProgress.transportMode === 'tcp' ? 'TCP · ' : ''}
+                    {pct}%
+                  </span>
                 </div>
               </div>
             )}

@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +12,8 @@ use devchat_core::safety::sanitize_windows_filename;
 use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_crypto::dpapi::is_dpapi_active;
 use devchat_net::{
-    enumerate_lan_interfaces, selected_lan_interface, validate_inbound_udp_frame, LanMeshHandle,
+    enumerate_lan_interfaces, selected_lan_interface, validate_bulk_tcp_frame_with_type,
+    validate_inbound_udp_frame, BulkTcpHandle, LanMeshHandle, MAX_BULK_TCP_PACKET_BYTES,
     MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
@@ -61,6 +63,7 @@ struct AppState {
     db_path: PathBuf,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
+    bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
     pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
 }
 
@@ -186,6 +189,32 @@ fn validate_outbound_lan_json(packet_json: &str) -> Result<String, String> {
         .ok_or_else(|| "LAN packet must be a valid JSON object with a packet type.".to_string())
 }
 
+fn validate_bulk_tcp_target(target_addr: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = target_addr
+        .trim()
+        .parse()
+        .map_err(|_| "Invalid peer TCP endpoint address.".to_string())?;
+    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return Err("Refusing unspecified, multicast, or zero-port TCP target.".to_string());
+    }
+    Ok(addr)
+}
+
+fn validate_outbound_bulk_tcp_json(packet_json: &str) -> Result<String, String> {
+    let bytes = packet_json.as_bytes();
+    if bytes.len() > MAX_BULK_TCP_PACKET_BYTES {
+        return Err(format!(
+            "Bulk TCP frame exceeds limit ({} bytes)",
+            bytes.len()
+        ));
+    }
+    validate_bulk_tcp_frame_with_type(bytes)
+        .map(|(json, _)| json)
+        .ok_or_else(|| {
+            "Bulk TCP packet must be an authenticated file transfer frame.".to_string()
+        })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeInfo {
@@ -195,6 +224,7 @@ struct RuntimeInfo {
     db_path: String,
     lan_ip: Option<String>,
     udp_port: u16,
+    bulk_tcp_port: Option<u16>,
     lan_listening: bool,
     lan_error: Option<String>,
 }
@@ -230,6 +260,10 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
             (false, 0, err_guard.clone())
         }
     };
+    let bulk_tcp_port = {
+        let guard = state.bulk_tcp.read().await;
+        guard.as_ref().map(|h| h.local_addr.port())
+    };
 
     Ok(RuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -238,6 +272,7 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         db_path: redacted_db_filename(&state.db_path),
         lan_ip: chosen.map(|c| c.ipv4),
         udp_port: port,
+        bulk_tcp_port,
         lan_listening,
         lan_error,
     })
@@ -331,8 +366,27 @@ async fn broadcast_lan_packet(
             .await
             .map_err(|e| e.to_string())
     } else {
-        let err_detail = state.lan_mesh_error.read().await.clone();
-        Err(err_detail.unwrap_or_else(|| "LAN UDP transport is not ready.".to_string()))
+        let err_guard = state.lan_mesh_error.read().await.clone();
+        Err(err_guard.unwrap_or_else(|| "LAN UDP transport is not ready.".to_string()))
+    }
+}
+
+#[tauri::command]
+async fn send_bulk_tcp_packet(
+    state: State<'_, AppState>,
+    target_addr: String,
+    packet_json: String,
+) -> Result<(), String> {
+    let addr = validate_bulk_tcp_target(&target_addr)?;
+    let validated = validate_outbound_bulk_tcp_json(&packet_json)?;
+    let guard = state.bulk_tcp.read().await;
+    if let Some(handle) = guard.as_ref() {
+        handle
+            .send_json(addr, validated)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Err("Bulk TCP transport is unavailable.".to_string())
     }
 }
 
@@ -542,6 +596,8 @@ pub fn run() {
     let lan_mesh_setup = Arc::clone(&lan_mesh);
     let lan_mesh_error = Arc::new(RwLock::new(None));
     let lan_mesh_error_setup = Arc::clone(&lan_mesh_error);
+    let bulk_tcp = Arc::new(RwLock::new(None));
+    let bulk_tcp_setup = Arc::clone(&bulk_tcp);
     let pending_cli_files = Arc::new(Mutex::new(Vec::new()));
     let cli_queue_setup = Arc::clone(&pending_cli_files);
 
@@ -552,13 +608,32 @@ pub fn run() {
             db_path,
             lan_mesh,
             lan_mesh_error,
+            bulk_tcp,
             pending_cli_files,
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let cli_app_handle = app_handle.clone();
+            let tcp_app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 run_authenticated_cli_bridge(cli_app_handle, cli_queue_setup).await;
+            });
+            tauri::async_runtime::spawn(async move {
+                let emitter = tcp_app_handle;
+                if let Ok(handle) = BulkTcpHandle::start(move |packet_json, source_addr| {
+                    let _ = emitter.emit(
+                        "devchat://bulk-packet",
+                        IncomingLanEvent {
+                            packet_json,
+                            source_addr: source_addr.to_string(),
+                        },
+                    );
+                })
+                .await
+                {
+                    let mut guard = bulk_tcp_setup.write().await;
+                    *guard = Some(handle);
+                }
             });
             tauri::async_runtime::spawn(async move {
                 let emitter = app_handle.clone();
@@ -595,6 +670,7 @@ pub fn run() {
             search_room_fts,
             delete_room_fts,
             broadcast_lan_packet,
+            send_bulk_tcp_packet,
             take_cli_staged_file,
             validate_localhost_share
         ])
@@ -668,5 +744,16 @@ mod tests {
         assert!(validate_localhost_share_config(3000, 180, false, true).is_err());
         assert!(validate_localhost_share_config(3000, 15, true, true).is_err());
         assert!(validate_localhost_share_config(3000, 15, false, false).is_err());
+    }
+
+    #[test]
+    fn validates_bulk_tcp_targets_and_frames() {
+        assert!(validate_bulk_tcp_target("192.168.1.42:41740").is_ok());
+        assert!(validate_bulk_tcp_target("127.0.0.1:41740").is_ok());
+        assert!(validate_bulk_tcp_target("0.0.0.0:41740").is_err());
+        assert!(validate_bulk_tcp_target("224.0.0.1:41740").is_err());
+        assert!(validate_bulk_tcp_target("192.168.1.42:0").is_err());
+        assert!(validate_outbound_bulk_tcp_json(r#"{"type":"file_chunk","chunkIndex":1}"#).is_ok());
+        assert!(validate_outbound_bulk_tcp_json(r#"{"type":"data","body":"hi"}"#).is_err());
     }
 }

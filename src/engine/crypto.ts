@@ -6,15 +6,45 @@ export function bytesToHex(bytes: Uint8Array): string {
     .join('');
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+const SHARED_TEXT_ENCODER = new TextEncoder();
+const MAX_CRYPTO_CACHE_ENTRIES = 128;
+const ecdsaKeyCache = new Map<string, Promise<CryptoKey>>();
+const aesKeyCache = new Map<string, Promise<CryptoKey>>();
+const authorIdCache = new Map<string, Promise<AuthorId>>();
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, val: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= MAX_CRYPTO_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+/** Fast chunked Base64 encoder avoiding single-byte string concatenation bottlenecks. */
+export function fastBytesToBase64(bytes: Uint8Array): string {
+  const withToBase64 = bytes as Uint8Array & { toBase64?: () => string };
+  if (typeof withToBase64.toBase64 === 'function') {
+    return withToBase64.toBase64();
+  }
   let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const sub = bytes.subarray(i, Math.min(i + step, bytes.length));
+    binary += String.fromCharCode.apply(null, sub as unknown as number[]);
   }
   return btoa(binary);
 }
 
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+/** Fast Base64 decoder avoiding naive per-character re-encoding allocations. */
+export function fastBase64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const ctor = Uint8Array as typeof Uint8Array & {
+    fromBase64?: (src: string) => Uint8Array<ArrayBuffer>;
+  };
+  if (typeof ctor.fromBase64 === 'function') {
+    return ctor.fromBase64(b64);
+  }
   const binary = atob(b64);
   const buffer = new ArrayBuffer(binary.length);
   const out = new Uint8Array(buffer);
@@ -22,6 +52,14 @@ function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
     out[i] = binary.charCodeAt(i);
   }
   return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  return fastBytesToBase64(bytes);
+}
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  return fastBase64ToBytes(b64);
 }
 
 function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
@@ -198,8 +236,73 @@ export function formatPublicKeyFingerprint(fingerprintHex: string): string {
  * `authorId` actually matches the public key they presented.
  */
 export async function deriveAuthorId(publicKeyJwk: JsonWebKey): Promise<AuthorId> {
+  if (
+    publicKeyJwk &&
+    publicKeyJwk.kty === 'EC' &&
+    publicKeyJwk.crv === 'P-256' &&
+    typeof publicKeyJwk.x === 'string' &&
+    typeof publicKeyJwk.y === 'string'
+  ) {
+    const cacheKey = `${publicKeyJwk.x}:${publicKeyJwk.y}`;
+    const cached = authorIdCache.get(cacheKey);
+    if (cached) return cached;
+    const pending = computePublicKeyFingerprint(publicKeyJwk).then((fp) => fp.slice(0, 32));
+    pending.catch(() => authorIdCache.delete(cacheKey));
+    setBoundedCache(authorIdCache, cacheKey, pending);
+    return pending;
+  }
   const fullFingerprint = await computePublicKeyFingerprint(publicKeyJwk);
   return fullFingerprint.slice(0, 32);
+}
+
+export async function getCachedAesGcmKey(
+  roomKeyBase64: string,
+  usage: 'encrypt' | 'decrypt',
+): Promise<CryptoKey> {
+  const cacheKey = `${usage}:${roomKeyBase64}`;
+  const cached = aesKeyCache.get(cacheKey);
+  if (cached) return cached;
+  const pending = crypto.subtle.importKey(
+    'raw',
+    fastBase64ToBytes(roomKeyBase64) as BufferSource,
+    'AES-GCM',
+    false,
+    [usage],
+  );
+  pending.catch(() => aesKeyCache.delete(cacheKey));
+  setBoundedCache(aesKeyCache, cacheKey, pending);
+  return pending;
+}
+
+async function getCachedEcdsaKey(
+  jwk: JsonWebKey,
+  usage: 'sign' | 'verify',
+): Promise<CryptoKey> {
+  const cacheKey =
+    typeof jwk.x === 'string' && typeof jwk.y === 'string'
+      ? `${usage}:${jwk.x}:${jwk.y}:${typeof jwk.d === 'string' ? 'priv' : 'pub'}`
+      : null;
+  if (cacheKey) {
+    const cached = ecdsaKeyCache.get(cacheKey);
+    if (cached) return cached;
+    const pending = crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      [usage],
+    );
+    pending.catch(() => ecdsaKeyCache.delete(cacheKey));
+    setBoundedCache(ecdsaKeyCache, cacheKey, pending);
+    return pending;
+  }
+  return crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    [usage],
+  );
 }
 
 /** Generate an ECDSA P-256 identity keypair using real Web Crypto API. */
@@ -227,14 +330,8 @@ export async function generateIdentityKeypair(
 }
 
 export async function signPayload(privateKeyJwk: JsonWebKey, payload: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'jwk',
-    privateKeyJwk,
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign'],
-  );
-  const data = new TextEncoder().encode(payload);
+  const key = await getCachedEcdsaKey(privateKeyJwk, 'sign');
+  const data = SHARED_TEXT_ENCODER.encode(payload);
   const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
   return bytesToHex(new Uint8Array(sig));
 }
@@ -245,18 +342,12 @@ export async function verifyPayload(
   signatureHex: string,
 ): Promise<boolean> {
   try {
-    const key = await crypto.subtle.importKey(
-      'jwk',
-      publicKeyJwk,
-      { name: 'ECDSA', namedCurve: 'P-256' },
-      false,
-      ['verify'],
-    );
+    const key = await getCachedEcdsaKey(publicKeyJwk, 'verify');
     const sigBytes = new Uint8Array(signatureHex.length / 2);
     for (let i = 0; i < sigBytes.length; i++) {
       sigBytes[i] = parseInt(signatureHex.slice(i * 2, i * 2 + 2), 16);
     }
-    const data = new TextEncoder().encode(payload);
+    const data = SHARED_TEXT_ENCODER.encode(payload);
     return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sigBytes, data);
   } catch {
     return false;
@@ -269,18 +360,17 @@ export async function encryptRoomPayload(
   aad: string,
   plaintext: string,
 ): Promise<string> {
-  const keyBytes = base64ToBytes(roomKeyBase64) as BufferSource;
-  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+  const cryptoKey = await getCachedAesGcmKey(roomKeyBase64, 'encrypt');
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
   const ct = await crypto.subtle.encrypt(
     {
       name: 'AES-GCM',
       iv,
-      additionalData: new TextEncoder().encode(aad),
+      additionalData: SHARED_TEXT_ENCODER.encode(aad),
     },
     cryptoKey,
-    new TextEncoder().encode(plaintext),
+    SHARED_TEXT_ENCODER.encode(plaintext),
   );
   const combined = new Uint8Array(iv.length + ct.byteLength);
   combined.set(iv, 0);
@@ -549,7 +639,7 @@ export async function decryptRoomPayload(
     throw new Error(`Ciphertext too long: maximum ${maxHexLen} hex chars`);
   }
   
-  const cryptoKey = await crypto.subtle.importKey('raw', keyBytes as BufferSource, 'AES-GCM', false, ['decrypt']);
+  const cryptoKey = await getCachedAesGcmKey(roomKeyBase64, 'decrypt');
   
   const combined = new Uint8Array(ciphertextHex.length / 2);
   for (let i = 0; i < combined.length; i++) {
@@ -577,7 +667,7 @@ export async function decryptRoomPayload(
       {
         name: 'AES-GCM',
         iv,
-        additionalData: new TextEncoder().encode(aad),
+        additionalData: SHARED_TEXT_ENCODER.encode(aad),
       },
       cryptoKey,
       ct,

@@ -1,11 +1,24 @@
-import { bytesToHex, deriveAuthorId, isHexString, randomRoomId, signPayload, verifyPayload } from './crypto';
+import {
+  bytesToHex,
+  deriveAuthorId,
+  fastBase64ToBytes,
+  fastBytesToBase64,
+  getCachedAesGcmKey,
+  isHexString,
+  randomRoomId,
+  signPayload,
+  verifyPayload,
+} from './crypto';
 import { isValidEcP256PublicJwk } from './keyExchange';
 import type { LanWirePacket } from './lanChannel';
 import { sanitizeWindowsFilename } from './safety';
 import {
+  FILE_CHUNK_CONCURRENCY,
+  FILE_CHUNK_PIPELINE_LOW_WATER,
   FILE_CHUNK_RAW_BYTES,
   FILE_CHUNK_WINDOW,
   MAX_FILE_BYTES,
+  MAX_FILE_CHUNK_BYTES,
   MAX_FILE_CHUNKS,
   type AuthorId,
   type Epoch,
@@ -17,9 +30,13 @@ import {
 
 export const MAX_CONCURRENT_OUTBOUND_TRANSFERS = 3;
 export const MAX_CONCURRENT_INBOUND_TRANSFERS = 3;
-export const MAX_TOTAL_TRANSFER_RAM_BYTES = 128 * 1024 * 1024;
+export const MAX_TOTAL_TRANSFER_RAM_BYTES = 256 * 1024 * 1024;
 export const TRANSFER_IDLE_TIMEOUT_MS = 5 * 60_000;
+export const CHUNK_RETRY_TIMEOUT_MS = 450;
 export const MAX_MIME_LENGTH = 128;
+
+const SHARED_TEXT_ENCODER = new TextEncoder();
+const DISK_WRITE_SLICE_BYTES = 4 * 1024 * 1024;
 
 const MIME_REGEX =
   /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}$/;
@@ -97,28 +114,32 @@ export interface TransferProgressView {
   chunksCompleted: number;
   totalChunks: number;
   bytesTransferred: number;
+  bytesPerSec?: number;
+  etaSeconds?: number | null;
+  transportMode?: 'tcp' | 'lan_mesh';
   status: TransferLifecycleStatus;
   error?: string;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkLen = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkLen) {
-    const slice = bytes.subarray(i, Math.min(i + chunkLen, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(b64);
-  const buffer = new ArrayBuffer(binary.length);
-  const out = new Uint8Array(buffer);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
+/** Runs async work across items with a bounded worker pool to keep concurrency controlled. */
+export async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= items.length) break;
+        await worker(items[idx], idx);
+      }
+    }),
+  );
 }
 
 export function normalizeMimeType(rawType?: string): string {
@@ -138,21 +159,36 @@ export function isPotentiallyExecutableFilename(filename: string): boolean {
   return DANGEROUS_EXTENSIONS.has(ext);
 }
 
+/** Computes SHA-256 hex digest without duplicating full-buffer backing arrays when possible. */
 export async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+  let source: BufferSource;
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    source = bytes.buffer;
+  } else if (bytes.buffer instanceof ArrayBuffer) {
+    source = bytes as BufferSource;
+  } else {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    source = copy.buffer;
+  }
+  const digest = await crypto.subtle.digest('SHA-256', source);
   return bytesToHex(new Uint8Array(digest));
 }
 
-/** Validates file name, size, and MIME metadata before preparing a file offer. */
+/** Validates file name, size, chunk size, and MIME metadata before preparing a file offer. */
 export async function validateOutgoingFileCandidate(params: {
   rawName: string;
   size: number;
   mimeType?: string;
   bytes: Uint8Array;
+  chunkSize?: number;
 }): Promise<ValidatedOutgoingFile> {
   const { rawName, size, bytes } = params;
+  const chunkSize = params.chunkSize ?? FILE_CHUNK_RAW_BYTES;
   if (typeof rawName !== 'string' || rawName.trim().length === 0 || rawName.length > 260) {
     throw new Error('File name must be between 1 and 260 characters.');
   }
@@ -167,11 +203,14 @@ export async function validateOutgoingFileCandidate(params: {
   if (bytes.byteLength !== size) {
     throw new Error('File byte length does not match reported file size.');
   }
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0 || chunkSize > MAX_FILE_CHUNK_BYTES) {
+    throw new Error(`Invalid chunk size (must be between 1 and ${MAX_FILE_CHUNK_BYTES} bytes).`);
+  }
 
   const sanitizedName = sanitizeWindowsFilename(rawName);
   const mimeType = normalizeMimeType(params.mimeType);
   const hashHex = await computeBytesSha256Hex(bytes);
-  const totalChunks = Math.ceil(size / FILE_CHUNK_RAW_BYTES);
+  const totalChunks = Math.ceil(size / chunkSize);
   if (totalChunks <= 0 || totalChunks > MAX_FILE_CHUNKS) {
     throw new Error('File chunk count exceeds allowed transfer ceiling.');
   }
@@ -191,7 +230,7 @@ export async function validateOutgoingFileCandidate(params: {
     size,
     mimeType,
     hashHex,
-    chunkSize: FILE_CHUNK_RAW_BYTES,
+    chunkSize,
     totalChunks,
     bytes,
     warning: warnings.length > 0 ? warnings.join(' ') : null,
@@ -216,7 +255,7 @@ export function validateIncomingFileOfferMetadata(
     throw new Error('Invalid filename in file offer metadata.');
   }
   const chunkSize = kind.chunkSize ?? FILE_CHUNK_RAW_BYTES;
-  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0 || chunkSize > FILE_CHUNK_RAW_BYTES) {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0 || chunkSize > MAX_FILE_CHUNK_BYTES) {
     throw new Error('Invalid chunk size in file offer metadata.');
   }
   const expectedTotalChunks = Math.ceil(kind.size / chunkSize);
@@ -529,7 +568,7 @@ export async function encryptAndSignFileChunk(params: {
   }
   if (
     plaintextChunk.byteLength <= 0 ||
-    plaintextChunk.byteLength > FILE_CHUNK_RAW_BYTES
+    plaintextChunk.byteLength > MAX_FILE_CHUNK_BYTES
   ) {
     throw new Error('Plaintext file chunk byte length is out of bounds.');
   }
@@ -537,13 +576,7 @@ export async function encryptAndSignFileChunk(params: {
     throw new Error('Chunk index out of bounds.');
   }
 
-  const aesKey = await crypto.subtle.importKey(
-    'raw',
-    base64ToBytes(epochKey.keyBase64) as BufferSource,
-    'AES-GCM',
-    false,
-    ['encrypt'],
-  );
+  const aesKey = await getCachedAesGcmKey(epochKey.keyBase64, 'encrypt');
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
 
@@ -559,20 +592,27 @@ export async function encryptAndSignFileChunk(params: {
     chunkIndex,
   });
 
-  const plainCopy = new Uint8Array(plaintextChunk.byteLength);
-  plainCopy.set(plaintextChunk);
+  const plainSource: BufferSource =
+    plaintextChunk.buffer instanceof ArrayBuffer
+      ? (plaintextChunk as BufferSource)
+      : (() => {
+          const copy = new Uint8Array(plaintextChunk.byteLength);
+          copy.set(plaintextChunk);
+          return copy.buffer;
+        })();
+
   const ctBuf = await crypto.subtle.encrypt(
     {
       name: 'AES-GCM',
       iv,
-      additionalData: new TextEncoder().encode(aad),
+      additionalData: SHARED_TEXT_ENCODER.encode(aad),
     },
     aesKey,
-    plainCopy.buffer,
+    plainSource,
   );
 
-  const ivBase64 = bytesToBase64(iv);
-  const ciphertextBase64 = bytesToBase64(new Uint8Array(ctBuf));
+  const ivBase64 = fastBytesToBase64(iv);
+  const ciphertextBase64 = fastBytesToBase64(new Uint8Array(ctBuf));
 
   const signatureHex = await signPayload(
     senderIdentity.privateKeyJwk,
@@ -674,22 +714,16 @@ export async function verifyAndDecryptFileChunk(params: {
     throw new Error('Missing room encryption key for chunk epoch.');
   }
 
-  const iv = base64ToBytes(packet.ivBase64);
+  const iv = fastBase64ToBytes(packet.ivBase64);
   if (iv.length !== 12) {
     throw new Error('Invalid AES-GCM nonce length for file chunk.');
   }
-  const ct = base64ToBytes(packet.ciphertextBase64);
+  const ct = fastBase64ToBytes(packet.ciphertextBase64);
   if (ct.length <= 16) {
     throw new Error('Corrupted or truncated file chunk ciphertext.');
   }
 
-  const aesKey = await crypto.subtle.importKey(
-    'raw',
-    base64ToBytes(epochKey.keyBase64) as BufferSource,
-    'AES-GCM',
-    false,
-    ['decrypt'],
-  );
+  const aesKey = await getCachedAesGcmKey(epochKey.keyBase64, 'decrypt');
 
   const aad = fileChunkAad({
     roomId: room.roomId,
@@ -707,7 +741,7 @@ export async function verifyAndDecryptFileChunk(params: {
     {
       name: 'AES-GCM',
       iv,
-      additionalData: new TextEncoder().encode(aad),
+      additionalData: SHARED_TEXT_ENCODER.encode(aad),
     },
     aesKey,
     ct,
@@ -783,8 +817,13 @@ interface OutboundTransferEntry {
   authorizedPeers: Set<AuthorId>;
   cancelledPeers: Set<AuthorId>;
   status: TransferLifecycleStatus;
+  transportMode?: 'tcp' | 'lan_mesh';
   createdAtMs: number;
+  startedAtMs: number;
   lastActivityMs: number;
+  lastRateSampleMs: number;
+  lastRateSampleBytes: number;
+  bytesPerSec: number;
   bytesServed: number;
   chunksServed: number;
 }
@@ -799,18 +838,52 @@ interface InboundTransferEntry {
   hashHex: string;
   chunkSize: number;
   totalChunks: number;
-  chunks: Map<number, Uint8Array>;
+  /** Single contiguous pre-allocated buffer for zero-copy in-place chunk assembly and SHA-256 verification. */
+  assembledBuffer: Uint8Array | null;
+  receivedBitset: Uint8Array;
+  receivedCount: number;
+  inFlight: Map<number, number>;
   bytesReceived: number;
   verifiedBytes: Uint8Array | null;
   status: TransferLifecycleStatus;
+  transportMode?: 'tcp' | 'lan_mesh';
   error?: string;
   createdAtMs: number;
+  startedAtMs: number;
   lastActivityMs: number;
+  lastRateSampleMs: number;
+  lastRateSampleBytes: number;
+  bytesPerSec: number;
+}
+
+function updateEntryRate(
+  entry: {
+    startedAtMs: number;
+    lastRateSampleMs: number;
+    lastRateSampleBytes: number;
+    bytesPerSec: number;
+  },
+  currentBytes: number,
+  nowMs: number,
+  forceFinal: boolean = false,
+): void {
+  const sampleElapsed = nowMs - entry.lastRateSampleMs;
+  if (sampleElapsed >= 150) {
+    const deltaBytes = Math.max(0, currentBytes - entry.lastRateSampleBytes);
+    const instantBps = (deltaBytes * 1000) / sampleElapsed;
+    entry.bytesPerSec =
+      entry.bytesPerSec > 0 ? entry.bytesPerSec * 0.55 + instantBps * 0.45 : instantBps;
+    entry.lastRateSampleMs = nowMs;
+    entry.lastRateSampleBytes = currentBytes;
+  } else if (forceFinal || entry.bytesPerSec === 0) {
+    const totalElapsed = Math.max(1, nowMs - entry.startedAtMs);
+    entry.bytesPerSec = (currentBytes * 1000) / totalElapsed;
+  }
 }
 
 /**
- * Coordinates encrypted file offers, bounded concurrency & RAM budgets, chunk serving,
- * chunk verification, SHA-256 reassembly, cancellation, resume, and idle expiration.
+ * Coordinates encrypted file offers, bounded concurrency & RAM budgets, contiguous in-place chunk
+ * reassembly, sliding-window pipelining, SHA-256 verification, cancellation, resume, and idle expiry.
  */
 export class FileTransferManager {
   private readonly outbound = new Map<string, OutboundTransferEntry>();
@@ -844,11 +917,31 @@ export class FileTransferManager {
     for (const item of this.inbound.values()) {
       if (item.verifiedBytes) {
         total += item.verifiedBytes.byteLength;
-      } else {
-        total += item.bytesReceived;
+      } else if (item.assembledBuffer) {
+        total += item.assembledBuffer.byteLength;
       }
     }
     return total;
+  }
+
+  private hasReceivedChunk(entry: InboundTransferEntry, idx: number): boolean {
+    const byteIdx = idx >> 3;
+    if (byteIdx < 0 || byteIdx >= entry.receivedBitset.length) return false;
+    return ((entry.receivedBitset[byteIdx] >> (idx & 7)) & 1) === 1;
+  }
+
+  private markReceivedChunk(entry: InboundTransferEntry, idx: number): void {
+    const byteIdx = idx >> 3;
+    if (byteIdx >= 0 && byteIdx < entry.receivedBitset.length) {
+      entry.receivedBitset[byteIdx] |= 1 << (idx & 7);
+    }
+  }
+
+  setTransportMode(fileId: string, mode: 'tcp' | 'lan_mesh'): void {
+    const inEntry = this.inbound.get(fileId);
+    if (inEntry) inEntry.transportMode = mode;
+    const outEntry = this.outbound.get(fileId);
+    if (outEntry) outEntry.transportMode = mode;
   }
 
   registerOutgoingOffer(
@@ -884,7 +977,11 @@ export class FileTransferManager {
       cancelledPeers: new Set(),
       status: 'offered',
       createdAtMs: nowMs,
+      startedAtMs: nowMs,
       lastActivityMs: nowMs,
+      lastRateSampleMs: nowMs,
+      lastRateSampleBytes: 0,
+      bytesPerSec: 0,
       bytesServed: 0,
       chunksServed: 0,
     });
@@ -901,6 +998,11 @@ export class FileTransferManager {
     if (entry.status === 'cancelled' || entry.status === 'failed') return false;
     if (entry.cancelledPeers.has(peerId)) return false;
     entry.authorizedPeers.add(peerId);
+    if (entry.status === 'offered') {
+      entry.startedAtMs = nowMs;
+      entry.lastRateSampleMs = nowMs;
+      entry.lastRateSampleBytes = entry.bytesServed;
+    }
     entry.status = 'transferring';
     entry.lastActivityMs = nowMs;
     return true;
@@ -919,6 +1021,7 @@ export class FileTransferManager {
       hashHex: string;
       size: number;
       totalChunks: number;
+      chunkSize: number;
     };
     slices: Array<{ chunkIndex: number; bytes: Uint8Array }>;
   } | null {
@@ -942,6 +1045,7 @@ export class FileTransferManager {
       entry.bytesServed += end - start;
       entry.chunksServed += 1;
     }
+    updateEntryRate(entry, entry.bytesServed, nowMs, entry.chunksServed >= entry.totalChunks);
 
     return {
       entry: {
@@ -950,6 +1054,7 @@ export class FileTransferManager {
         hashHex: entry.hashHex,
         size: entry.size,
         totalChunks: entry.totalChunks,
+        chunkSize: entry.chunkSize,
       },
       slices,
     };
@@ -994,12 +1099,19 @@ export class FileTransferManager {
       hashHex: offer.hashHex,
       chunkSize: offer.chunkSize,
       totalChunks: offer.totalChunks,
-      chunks: new Map(),
+      assembledBuffer: new Uint8Array(offer.size),
+      receivedBitset: new Uint8Array(Math.ceil(offer.totalChunks / 8)),
+      receivedCount: 0,
+      inFlight: new Map(),
       bytesReceived: 0,
       verifiedBytes: null,
       status: 'transferring',
       createdAtMs: nowMs,
+      startedAtMs: nowMs,
       lastActivityMs: nowMs,
+      lastRateSampleMs: nowMs,
+      lastRateSampleBytes: 0,
+      bytesPerSec: 0,
     });
   }
 
@@ -1013,11 +1125,84 @@ export class FileTransferManager {
     const cap = Math.max(1, Math.min(windowSize, FILE_CHUNK_WINDOW));
     const missing: number[] = [];
     for (let i = 0; i < entry.totalChunks && missing.length < cap; i++) {
-      if (!entry.chunks.has(i)) {
+      if (!this.hasReceivedChunk(entry, i)) {
         missing.push(i);
       }
     }
     return missing;
+  }
+
+  /**
+   * Returns the next pipelined batch of unrequested missing chunks whenever active
+   * in-flight chunks drop at or below `lowWaterMark`, preventing idle RTT bubbles.
+   */
+  getNextPipelineBatch(
+    fileId: string,
+    maxWindow: number = FILE_CHUNK_WINDOW,
+    lowWaterMark: number = FILE_CHUNK_PIPELINE_LOW_WATER,
+    nowMs: number = Date.now(),
+  ): number[] {
+    const entry = this.inbound.get(fileId);
+    if (!entry || (entry.status !== 'transferring' && entry.status !== 'paused')) return [];
+    for (const idx of entry.inFlight.keys()) {
+      if (this.hasReceivedChunk(entry, idx)) {
+        entry.inFlight.delete(idx);
+      }
+    }
+    const effectiveWindow = Math.max(1, Math.min(maxWindow, FILE_CHUNK_WINDOW));
+    if (entry.inFlight.size > lowWaterMark) {
+      return [];
+    }
+    const slots = effectiveWindow - entry.inFlight.size;
+    if (slots <= 0) return [];
+    const batch: number[] = [];
+    for (let i = 0; i < entry.totalChunks && batch.length < slots; i++) {
+      if (!this.hasReceivedChunk(entry, i) && !entry.inFlight.has(i)) {
+        batch.push(i);
+        entry.inFlight.set(i, nowMs);
+      }
+    }
+    return batch;
+  }
+
+  markChunksInFlight(fileId: string, chunkIndices: number[], nowMs: number = Date.now()): void {
+    const entry = this.inbound.get(fileId);
+    if (!entry) return;
+    for (const idx of chunkIndices) {
+      if (!this.hasReceivedChunk(entry, idx)) {
+        entry.inFlight.set(idx, nowMs);
+      }
+    }
+  }
+
+  /** Returns stale in-flight chunks that timed out waiting for peer delivery, refreshing their timers. */
+  getTimedOutInFlightChunks(
+    fileId: string,
+    nowMs: number = Date.now(),
+    timeoutMs: number = CHUNK_RETRY_TIMEOUT_MS,
+    maxBatch: number = FILE_CHUNK_WINDOW,
+  ): number[] {
+    const entry = this.inbound.get(fileId);
+    if (!entry || entry.status !== 'transferring') return [];
+    const timedOut: number[] = [];
+    const cap = Math.max(1, Math.min(maxBatch, FILE_CHUNK_WINDOW));
+    for (const [idx, requestedAt] of entry.inFlight.entries()) {
+      if (this.hasReceivedChunk(entry, idx)) {
+        entry.inFlight.delete(idx);
+        continue;
+      }
+      if (nowMs - requestedAt >= timeoutMs) {
+        timedOut.push(idx);
+        entry.inFlight.set(idx, nowMs);
+        if (timedOut.length >= cap) break;
+      }
+    }
+    return timedOut;
+  }
+
+  clearInFlightChunks(fileId: string): void {
+    const entry = this.inbound.get(fileId);
+    if (entry) entry.inFlight.clear();
   }
 
   getInboundMetadata(fileId: string): {
@@ -1053,56 +1238,101 @@ export class FileTransferManager {
     nowMs?: number;
   }): Promise<
     | { status: 'duplicate' }
-    | { status: 'progress'; chunksCompleted: number; totalChunks: number; nextWindow: number[] }
+    | {
+        status: 'progress';
+        chunksCompleted: number;
+        totalChunks: number;
+        inFlightCount: number;
+        nextWindow: number[];
+      }
     | { status: 'completed'; bytes: Uint8Array; sha256Hex: string; sanitizedName: string; mimeType: string }
     | { status: 'failed'; error: string }
   > {
     const nowMs = params.nowMs ?? Date.now();
     const entry = this.inbound.get(params.fileId);
-    if (!entry || entry.status === 'cancelled' || entry.status === 'failed' || entry.status === 'completed') {
+    if (
+      !entry ||
+      !entry.assembledBuffer ||
+      entry.status === 'cancelled' ||
+      entry.status === 'failed' ||
+      entry.status === 'completed'
+    ) {
       return { status: 'duplicate' };
     }
-    if (entry.chunks.has(params.chunkIndex)) {
+    if (params.chunkIndex < 0 || params.chunkIndex >= entry.totalChunks) {
+      return { status: 'duplicate' };
+    }
+    if (this.hasReceivedChunk(entry, params.chunkIndex)) {
+      entry.inFlight.delete(params.chunkIndex);
       return { status: 'duplicate' };
     }
 
-    entry.chunks.set(params.chunkIndex, params.chunkBytes);
+    const offset = params.chunkIndex * entry.chunkSize;
+    const expectedLen =
+      params.chunkIndex < entry.totalChunks - 1
+        ? entry.chunkSize
+        : entry.size - (entry.totalChunks - 1) * entry.chunkSize;
+    if (params.chunkBytes.byteLength !== expectedLen || offset + expectedLen > entry.size) {
+      entry.assembledBuffer = null;
+      entry.receivedBitset = new Uint8Array(0);
+      entry.inFlight.clear();
+      entry.status = 'failed';
+      entry.error = 'Chunk size mismatch during contiguous assembly.';
+      return { status: 'failed', error: entry.error };
+    }
+
+    entry.assembledBuffer.set(params.chunkBytes, offset);
+    this.markReceivedChunk(entry, params.chunkIndex);
+    entry.receivedCount += 1;
+    entry.inFlight.delete(params.chunkIndex);
     entry.bytesReceived += params.chunkBytes.byteLength;
     entry.lastActivityMs = nowMs;
     entry.status = 'transferring';
+    updateEntryRate(entry, entry.bytesReceived, nowMs, entry.receivedCount === entry.totalChunks);
 
-    if (entry.chunks.size < entry.totalChunks) {
+    if (entry.receivedCount < entry.totalChunks) {
       return {
         status: 'progress',
-        chunksCompleted: entry.chunks.size,
+        chunksCompleted: entry.receivedCount,
         totalChunks: entry.totalChunks,
+        inFlightCount: entry.inFlight.size,
         nextWindow: this.getMissingChunkWindow(params.fileId, FILE_CHUNK_WINDOW),
       };
     }
 
     entry.status = 'verifying';
     try {
-      const assembled = await verifyAndAssembleChunks({
-        chunks: entry.chunks,
-        expectedTotalChunks: entry.totalChunks,
-        expectedFileSize: entry.size,
-        expectedHashHex: entry.hashHex,
-      });
-      // Release intermediate chunk map once assembled buffer passes SHA-256 verification.
-      entry.chunks.clear();
-      entry.verifiedBytes = assembled.bytes;
+      if (entry.bytesReceived !== entry.size) {
+        throw new Error(
+          `Reconstructed file size (${entry.bytesReceived}) does not match expected ${entry.size} bytes.`,
+        );
+      }
+      const assembled = entry.assembledBuffer;
+      const sha256Hex = await computeBytesSha256Hex(assembled);
+      if (sha256Hex !== entry.hashHex.toLowerCase()) {
+        throw new Error(
+          `SHA-256 integrity verification failed (expected ${entry.hashHex.slice(0, 12)}, got ${sha256Hex.slice(0, 12)}).`,
+        );
+      }
+      entry.verifiedBytes = assembled;
+      entry.assembledBuffer = null;
+      entry.receivedBitset = new Uint8Array(0);
+      entry.inFlight.clear();
       entry.status = 'completed';
       entry.lastActivityMs = nowMs;
+      updateEntryRate(entry, entry.size, nowMs, true);
       return {
         status: 'completed',
-        bytes: assembled.bytes,
-        sha256Hex: assembled.sha256Hex,
+        bytes: assembled,
+        sha256Hex,
         sanitizedName: entry.sanitizedName,
         mimeType: entry.mimeType,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'File integrity check failed.';
-      entry.chunks.clear();
+      entry.assembledBuffer = null;
+      entry.receivedBitset = new Uint8Array(0);
+      entry.inFlight.clear();
       entry.verifiedBytes = null;
       entry.status = 'failed';
       entry.error = msg;
@@ -1115,6 +1345,7 @@ export class FileTransferManager {
     if (!entry) return;
     if (entry.status === 'transferring') {
       entry.status = 'paused';
+      entry.inFlight.clear();
       if (reason) entry.error = reason;
     }
   }
@@ -1124,7 +1355,11 @@ export class FileTransferManager {
     if (!entry) return [];
     if (entry.status !== 'paused' && entry.status !== 'transferring') return [];
     entry.status = 'transferring';
+    entry.startedAtMs = nowMs;
+    entry.lastRateSampleMs = nowMs;
+    entry.lastRateSampleBytes = entry.bytesReceived;
     entry.lastActivityMs = nowMs;
+    entry.inFlight.clear();
     delete entry.error;
     return this.getMissingChunkWindow(fileId, FILE_CHUNK_WINDOW);
   }
@@ -1135,7 +1370,9 @@ export class FileTransferManager {
   } | null {
     const inEntry = this.inbound.get(fileId);
     if (inEntry && inEntry.status !== 'completed' && inEntry.status !== 'cancelled') {
-      inEntry.chunks.clear();
+      inEntry.assembledBuffer = null;
+      inEntry.receivedBitset = new Uint8Array(0);
+      inEntry.inFlight.clear();
       inEntry.verifiedBytes = null;
       inEntry.status = 'cancelled';
       inEntry.error = reason ?? 'Cancelled';
@@ -1201,7 +1438,9 @@ export class FileTransferManager {
       const isActive =
         entry.status === 'transferring' || entry.status === 'paused' || entry.status === 'verifying';
       if (isActive && nowMs - entry.lastActivityMs > idleTimeoutMs) {
-        entry.chunks.clear();
+        entry.assembledBuffer = null;
+        entry.receivedBitset = new Uint8Array(0);
+        entry.inFlight.clear();
         entry.verifiedBytes = null;
         entry.status = 'failed';
         entry.error = 'Transfer expired due to inactivity.';
@@ -1226,9 +1465,17 @@ export class FileTransferManager {
     const inEntry = this.inbound.get(fileId);
     if (inEntry) {
       const completedChunks =
-        inEntry.status === 'completed' ? inEntry.totalChunks : inEntry.chunks.size;
-      const bytesCount =
-        inEntry.status === 'completed' ? inEntry.size : inEntry.bytesReceived;
+        inEntry.status === 'completed' ? inEntry.totalChunks : inEntry.receivedCount;
+      const bytesCount = Math.min(
+        inEntry.status === 'completed' ? inEntry.size : inEntry.bytesReceived,
+        inEntry.size,
+      );
+      const bps = inEntry.bytesPerSec > 0 ? Math.round(inEntry.bytesPerSec) : undefined;
+      const remainingBytes = Math.max(0, inEntry.size - bytesCount);
+      const etaSeconds =
+        inEntry.status === 'transferring' && inEntry.bytesPerSec > 0
+          ? Math.max(0, Math.ceil(remainingBytes / inEntry.bytesPerSec))
+          : null;
       return {
         direction: 'inbound',
         fileId: inEntry.fileId,
@@ -1240,7 +1487,10 @@ export class FileTransferManager {
         hashHex: inEntry.hashHex,
         chunksCompleted: completedChunks,
         totalChunks: inEntry.totalChunks,
-        bytesTransferred: Math.min(bytesCount, inEntry.size),
+        bytesTransferred: bytesCount,
+        ...(bps !== undefined ? { bytesPerSec: bps } : {}),
+        etaSeconds,
+        ...(inEntry.transportMode ? { transportMode: inEntry.transportMode } : {}),
         status: inEntry.status,
         ...(inEntry.error ? { error: inEntry.error } : {}),
       };
@@ -1248,6 +1498,13 @@ export class FileTransferManager {
 
     const outEntry = this.outbound.get(fileId);
     if (outEntry) {
+      const bytesCount = Math.min(outEntry.bytesServed, outEntry.size);
+      const bps = outEntry.bytesPerSec > 0 ? Math.round(outEntry.bytesPerSec) : undefined;
+      const remainingBytes = Math.max(0, outEntry.size - bytesCount);
+      const etaSeconds =
+        outEntry.status === 'transferring' && outEntry.bytesPerSec > 0
+          ? Math.max(0, Math.ceil(remainingBytes / outEntry.bytesPerSec))
+          : null;
       return {
         direction: 'outbound',
         fileId: outEntry.fileId,
@@ -1259,7 +1516,10 @@ export class FileTransferManager {
         hashHex: outEntry.hashHex,
         chunksCompleted: Math.min(outEntry.chunksServed, outEntry.totalChunks),
         totalChunks: outEntry.totalChunks,
-        bytesTransferred: Math.min(outEntry.bytesServed, outEntry.size),
+        bytesTransferred: bytesCount,
+        ...(bps !== undefined ? { bytesPerSec: bps } : {}),
+        etaSeconds,
+        ...(outEntry.transportMode ? { transportMode: outEntry.transportMode } : {}),
         status: outEntry.status,
       };
     }
@@ -1280,6 +1540,10 @@ export class FileTransferManager {
     }
     return ids;
   }
+
+  listInboundTransferIds(): string[] {
+    return Array.from(this.inbound.keys());
+  }
 }
 
 interface SaveFilePickerWindow {
@@ -1296,7 +1560,7 @@ interface SaveFilePickerWindow {
 
 /**
  * Saves already SHA-256-verified file bytes strictly via user destination selection
- * (`showSaveFilePicker` when supported, else sanitized `<a download>` trigger).
+ * (`showSaveFilePicker` streamed in bounded slices when supported, else zero-copy `<a download>`).
  * Never automatically opens or executes received files.
  */
 export async function saveVerifiedFileWithPicker(params: {
@@ -1306,9 +1570,6 @@ export async function saveVerifiedFileWithPicker(params: {
 }): Promise<{ saved: boolean; cancelled?: boolean; fileName: string }> {
   const safeName = sanitizeWindowsFilename(params.sanitizedFileName);
   const safeMime = normalizeMimeType(params.mimeType);
-  const bufferCopy = new Uint8Array(params.bytes.byteLength);
-  bufferCopy.set(params.bytes);
-  const blob = new Blob([bufferCopy.buffer], { type: safeMime });
 
   const pickerWin = typeof window !== 'undefined' ? (window as unknown as SaveFilePickerWindow) : null;
   if (pickerWin && typeof pickerWin.showSaveFilePicker === 'function') {
@@ -1318,7 +1579,13 @@ export async function saveVerifiedFileWithPicker(params: {
         excludeAcceptAllOption: false,
       });
       const writable = await handle.createWritable();
-      await writable.write(blob);
+      for (let offset = 0; offset < params.bytes.byteLength; offset += DISK_WRITE_SLICE_BYTES) {
+        const end = Math.min(offset + DISK_WRITE_SLICE_BYTES, params.bytes.byteLength);
+        const sliceView = params.bytes.subarray(offset, end);
+        const copy = new Uint8Array(sliceView.byteLength);
+        copy.set(sliceView);
+        await writable.write(copy.buffer);
+      }
       await writable.close();
       return { saved: true, fileName: safeName };
     } catch (err) {
@@ -1329,6 +1596,19 @@ export async function saveVerifiedFileWithPicker(params: {
     }
   }
 
+  let blobSource: BlobPart;
+  if (
+    params.bytes.buffer instanceof ArrayBuffer &&
+    params.bytes.byteOffset === 0 &&
+    params.bytes.byteLength === params.bytes.buffer.byteLength
+  ) {
+    blobSource = params.bytes.buffer;
+  } else {
+    const bufferCopy = new Uint8Array(params.bytes.byteLength);
+    bufferCopy.set(params.bytes);
+    blobSource = bufferCopy.buffer;
+  }
+  const blob = new Blob([blobSource], { type: safeMime });
   const url = URL.createObjectURL(blob);
   try {
     const anchor = document.createElement('a');

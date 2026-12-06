@@ -163,6 +163,23 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function formatTransferSpeed(bytesPerSec?: number): string {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(0)} KB/s`;
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+export function formatEta(etaSeconds?: number | null): string {
+  if (etaSeconds === null || etaSeconds === undefined || !Number.isFinite(etaSeconds) || etaSeconds < 0) {
+    return '';
+  }
+  if (etaSeconds < 60) return `${Math.max(1, Math.round(etaSeconds))}s left`;
+  const mins = Math.floor(etaSeconds / 60);
+  const secs = Math.round(etaSeconds % 60);
+  return `${mins}m ${secs}s left`;
+}
+
 export const SAMPLE_WINDOWS_ADAPTERS: NetworkInterfaceCandidate[] = [
   {
     name: 'vEthernet (WSL)',

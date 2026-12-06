@@ -19,7 +19,7 @@ import {
 } from '../engine/fileTransfer';
 import { isValidGitHubRepoUrl } from '../engine/lanChannel';
 import { createRoomInviteUri } from '../engine/qrInvite';
-import { formatBytes, sanitizeWindowsFilename } from '../engine/safety';
+import { formatBytes, formatEta, formatTransferSpeed, sanitizeWindowsFilename } from '../engine/safety';
 import { inspectGitDiffOrPatch, scanForSensitiveSecrets } from '../engine/standoutFeatures';
 import {
   FILE_CHUNK_RAW_BYTES,
@@ -358,9 +358,17 @@ export function RightContextPanel({
                   }}
                 />
               </div>
-              <div className="flex justify-between text-[11px] font-mono" style={{ color: 'var(--muted)' }}>
-                <span>{formatBytes(tp.bytesTransferred)} of {formatBytes(tp.size)}</span>
-                <span>{pct}%</span>
+              <div className="flex justify-between gap-2 text-[11px] font-mono tabular-nums" style={{ color: 'var(--muted)' }}>
+                <span>
+                  {formatBytes(tp.bytesTransferred)} of {formatBytes(tp.size)}
+                  {tp.status === 'transferring' && tp.bytesPerSec
+                    ? ` · ${formatTransferSpeed(tp.bytesPerSec)}`
+                    : ''}
+                  {tp.status === 'transferring' && tp.etaSeconds != null
+                    ? ` · ${formatEta(tp.etaSeconds)}`
+                    : ''}
+                </span>
+                <span>{tp.transportMode === 'tcp' ? 'TCP · ' : ''}{pct}%</span>
               </div>
             </div>
           )}
@@ -750,6 +758,11 @@ export function RightContextPanel({
                               color: 'var(--text)',
                             }}
                           >
+                            {!activeMembersList.some((m) => m.id === task.assignedTo) && (
+                              <option value={task.assignedTo} disabled>
+                                {room.members[task.assignedTo]?.displayName ?? task.assignedTo.slice(0, 8)} (removed)
+                              </option>
+                            )}
                             {activeMembersList.map((member) => (
                               <option key={member.id} value={member.id}>
                                 {member.displayName}
@@ -825,6 +838,13 @@ export function RightContextPanel({
                               </div>
                               <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
                                 {formatBytes(msg.kind.size)} · {msg.authorName} · {formatHlcTime(msg.hlc)}
+                                {tp?.status === 'transferring' && tp.bytesPerSec
+                                  ? ` · ${formatTransferSpeed(tp.bytesPerSec)}`
+                                  : tp?.status === 'paused'
+                                    ? ' · Paused'
+                                    : tp?.status === 'failed'
+                                      ? ' · Failed'
+                                      : ''}
                               </div>
                             </div>
                           </div>

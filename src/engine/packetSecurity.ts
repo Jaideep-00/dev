@@ -1,5 +1,6 @@
 import { JOIN_REQUEST_MAX_SKEW_MS } from './keyExchangePackets';
 import {
+  MAX_BULK_TCP_PACKET_BYTES,
   MAX_LAN_PACKET_BYTES,
   validateLanWirePacket,
   type IncomingPacketMeta,
@@ -134,7 +135,7 @@ interface ReplayEntry {
 const DEFAULT_OPTIONS: Required<PacketGuardOptions> = {
   maxPacketBytes: MAX_LAN_PACKET_BYTES,
   globalWindowMs: 5_000,
-  globalMaxPackets: 400,
+  globalMaxPackets: 6_000,
   senderWindowMs: 5_000,
   senderMaxPackets: 200,
   joinMaxPerWindow: 6,
@@ -143,8 +144,8 @@ const DEFAULT_OPTIONS: Required<PacketGuardOptions> = {
   syncWindowMs: 10_000,
   controlMaxPerWindow: 12,
   controlWindowMs: 10_000,
-  fileMaxPerWindow: 160,
-  fileWindowMs: 5_000,
+  fileMaxPerWindow: 4_000,
+  fileWindowMs: 2_000,
   maxReplayCacheEntries: 4096,
   maxTrackedSenders: 512,
   deferReplayCommit: false,
@@ -198,12 +199,22 @@ export class NetworkPacketGuard {
       return { accepted: false, reason: 'malformed' };
     }
 
-    if (serializedByteLen > this.opts.maxPacketBytes) {
+    const isBulkTcpPacket =
+      meta?.transport === 'tcp' &&
+      (raw.type === 'file_chunk' ||
+        raw.type === 'file_chunk_req' ||
+        raw.type === 'file_accept' ||
+        raw.type === 'file_cancel');
+    const maxBytesAllowed = isBulkTcpPacket
+      ? Math.max(this.opts.maxPacketBytes, MAX_BULK_TCP_PACKET_BYTES)
+      : this.opts.maxPacketBytes;
+
+    if (serializedByteLen > maxBytesAllowed) {
       return { accepted: false, reason: 'oversized' };
     }
 
     const pkt = raw as LanWirePacket;
-    if (!validateLanWirePacket(pkt)) {
+    if (!validateLanWirePacket(pkt, { allowBulkTcp: isBulkTcpPacket })) {
       return { accepted: false, reason: 'malformed' };
     }
 
@@ -291,7 +302,18 @@ export class NetworkPacketGuard {
       pkt.type === 'join_request' && sourceIp ? `ip:${sourceIp}` : pkt.senderId;
     const state = this.getOrCreateSender(bucketKey, nowMs);
 
-    if (!bumpWindow(state.general, nowMs, this.opts.senderWindowMs, this.opts.senderMaxPackets)) {
+    const isFileBulkPacket =
+      pkt.type === 'file_accept' ||
+      pkt.type === 'file_chunk_req' ||
+      pkt.type === 'file_chunk' ||
+      pkt.type === 'file_cancel';
+
+    // Keep bulk file transfer bursts isolated from general chat/sync rate limits
+    // so messaging traffic is never starved during large transfers.
+    if (
+      !isFileBulkPacket &&
+      !bumpWindow(state.general, nowMs, this.opts.senderWindowMs, this.opts.senderMaxPackets)
+    ) {
       return false;
     }
 
@@ -330,6 +352,7 @@ export class NetworkPacketGuard {
         );
       case 'data':
       case 'message_ack':
+      case 'collab_event':
         return true;
       case 'file_accept':
       case 'file_chunk_req':
@@ -373,7 +396,10 @@ export class NetworkPacketGuard {
         };
       case 'want':
         return {
-          key: `want:${pkt.senderId}:${pkt.targetId}:${pkt.roomId}:${stableStringify(pkt.wants)}`,
+          key: `want:${pkt.senderId}:${pkt.targetId}:${pkt.roomId}:${stableStringify({
+            wants: pkt.wants,
+            collabWants: pkt.collabWants ?? [],
+          })}`,
           ttlMs: 1_000,
         };
       case 'sync_request':
@@ -383,8 +409,16 @@ export class NetworkPacketGuard {
         };
       case 'have':
         return {
-          key: `have:${pkt.senderId}:${pkt.summary.roomId}:${pkt.summary.currentEpoch ?? 0}:${stableStringify(pkt.summary.authors)}`,
+          key: `have:${pkt.senderId}:${pkt.summary.roomId}:${pkt.summary.currentEpoch ?? 0}:${stableStringify({
+            authors: pkt.summary.authors,
+            collabAuthors: pkt.summary.collabAuthors ?? {},
+          })}`,
           ttlMs: 1_000,
+        };
+      case 'collab_event':
+        return {
+          key: `ce:${pkt.roomId}:${pkt.event.epoch}:${pkt.event.actorId}:${pkt.event.sequence}:${pkt.event.signatureHex.slice(0, 16)}`,
+          ttlMs: 2_000,
         };
       case 'join_accept':
         return {

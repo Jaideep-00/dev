@@ -8,9 +8,15 @@ export const MAX_UDP_PACKET_BYTES = 65_000;
 export const MAX_TEXT_MESSAGE_BYTES = 28 * 1024;
 export const MAX_MEMBERS_PER_ROOM = 50;
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
-export const FILE_CHUNK_RAW_BYTES = 24 * 1024;
-export const MAX_FILE_CHUNKS = Math.ceil(MAX_FILE_BYTES / FILE_CHUNK_RAW_BYTES);
-export const FILE_CHUNK_WINDOW = 8;
+/** Safe raw chunk size for JSON+Base64 UDP datagrams (44 KiB -> ~60.5 KB JSON <= 65 KB limit). */
+export const FILE_CHUNK_RAW_BYTES = 44 * 1024;
+/** High-throughput raw chunk size for binary-framed unicast TCP bulk transfer (128 KiB). */
+export const FILE_CHUNK_TCP_BYTES = 128 * 1024;
+export const MAX_FILE_CHUNK_BYTES = 256 * 1024;
+export const MAX_FILE_CHUNKS = Math.ceil(MAX_FILE_BYTES / (16 * 1024));
+export const FILE_CHUNK_WINDOW = 32;
+export const FILE_CHUNK_PIPELINE_LOW_WATER = 16;
+export const FILE_CHUNK_CONCURRENCY = 4;
 
 export type AuthorId = string; // hex fingerprint of signing public key
 export type RoomId = string; // 32-char hex (128-bit)
@@ -116,6 +122,7 @@ export interface HaveSummary {
   roomId: RoomId;
   currentEpoch?: Epoch;
   authors: Record<AuthorId, Sequence>;
+  collabAuthors?: Record<AuthorId, Sequence>;
 }
 
 export type DropReason =
@@ -125,6 +132,7 @@ export type DropReason =
   | 'oversized_body'
   | 'invalid_signature'
   | 'unknown_author'
+  | 'unknown_message'
   | 'removed_author'
   | 'stale_epoch';
 
@@ -161,6 +169,57 @@ export interface StoredMemberJoinedPacket {
   signatureHex: string;
 }
 
+export type PinnedTaskStatus = 'To do' | 'In progress' | 'Done';
+
+export interface CollabEventStamp {
+  hlc: HlcTimestamp;
+  actorId: AuthorId;
+  sequence: Sequence;
+}
+
+export type SharedCollaborationOp =
+  | {
+      kind: 'pin';
+      messageId: string;
+      pinned: boolean;
+    }
+  | {
+      kind: 'task';
+      messageId: string;
+      action: 'create' | 'update' | 'remove';
+      assignedTo?: AuthorId;
+      status?: PinnedTaskStatus;
+    };
+
+export interface CollaborationSyncEvent {
+  id: string; // `${actorId}:${sequence}`
+  roomId: RoomId;
+  epoch: Epoch;
+  actorId: AuthorId;
+  sequence: Sequence;
+  hlc: HlcTimestamp;
+  op: SharedCollaborationOp;
+  ciphertextHex: string;
+  signatureHex: string;
+}
+
+export interface SharedPinnedMessageEntry {
+  messageId: string;
+  pinned: boolean;
+  stamp: CollabEventStamp;
+}
+
+export interface SharedTaskEntry {
+  roomId: RoomId;
+  messageId: string;
+  exists: boolean;
+  existsStamp?: CollabEventStamp;
+  assignedTo: AuthorId;
+  assignedToStamp?: CollabEventStamp;
+  status: PinnedTaskStatus;
+  statusStamp?: CollabEventStamp;
+}
+
 export interface RoomData {
   roomId: RoomId;
   name: string;
@@ -181,6 +240,11 @@ export interface RoomData {
   messages: Record<string, Message>;
   clock: HlcTimestamp;
   localNextSeq: Sequence;
+  collabNextSeq?: Sequence;
+  collabLogs?: Record<AuthorId, AuthorLogStateData>;
+  collabEvents?: Record<string, CollaborationSyncEvent>;
+  pinnedMessages?: Record<string, SharedPinnedMessageEntry>;
+  pinnedTasks?: Record<string, SharedTaskEntry>;
   rotationHistory?: Record<Epoch, StoredKeyRotationPacket>;
   pendingRotationAcks?: Record<Epoch, AuthorId[]>;
   memberAnnouncements?: Record<AuthorId, StoredMemberJoinedPacket>;

@@ -141,7 +141,17 @@ export function buildHaveSummary(room: RoomData): HaveSummary {
   for (const [authorId, log] of Object.entries(room.logs)) {
     authors[authorId] = highestSeen(log);
   }
-  return { roomId: room.roomId, currentEpoch: room.currentEpoch, authors };
+  const collabAuthors: Record<AuthorId, Sequence> = {};
+  for (const [actorId, log] of Object.entries(room.collabLogs ?? {})) {
+    const tip = highestSeen(log);
+    if (tip > 0) collabAuthors[actorId] = tip;
+  }
+  return {
+    roomId: room.roomId,
+    currentEpoch: room.currentEpoch,
+    authors,
+    ...(Object.keys(collabAuthors).length > 0 ? { collabAuthors } : {}),
+  };
 }
 
 /**
@@ -575,6 +585,28 @@ export function reconcileWorkspaceOnRestart<
         ? room.localNextSeq
         : minNextSeq;
 
+    const reconciledCollabLogs: Record<AuthorId, AuthorLogStateData> = {
+      ...(room.collabLogs ?? {}),
+    };
+    for (const ev of Object.values(room.collabEvents ?? {})) {
+      if (
+        ev &&
+        Number.isSafeInteger(ev.sequence) &&
+        ev.sequence > 0 &&
+        ev.actorId &&
+        ev.id === `${ev.actorId}:${ev.sequence}`
+      ) {
+        const prevCollab = reconciledCollabLogs[ev.actorId] ?? createEmptyLogState();
+        reconciledCollabLogs[ev.actorId] = recordSequence(prevCollab, ev.sequence).next;
+      }
+    }
+    const ownCollabLog = reconciledCollabLogs[localAuthorId] ?? createEmptyLogState();
+    const minNextCollabSeq = highestSeen(ownCollabLog) + 1;
+    const safeCollabNextSeq =
+      Number.isSafeInteger(room.collabNextSeq) && (room.collabNextSeq as number) >= minNextCollabSeq
+        ? room.collabNextSeq
+        : minNextCollabSeq;
+
     // Reset remote peers from stale persisted 'connected'/'nearby' state after crash/restart
     // so live heartbeats must confirm active online presence.
     const reconciledMembers: RoomData['members'] = {};
@@ -594,6 +626,9 @@ export function reconcileWorkspaceOnRestart<
       ...room,
       currentEpoch: safeEpoch,
       localNextSeq: safeNextSeq,
+      ...(Object.keys(reconciledCollabLogs).length > 0 || room.collabNextSeq !== undefined
+        ? { collabLogs: reconciledCollabLogs, collabNextSeq: safeCollabNextSeq }
+        : {}),
       members: reconciledMembers,
       logs: reconciledLogs,
       messages: reconciledMessages,

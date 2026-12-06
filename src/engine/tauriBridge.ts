@@ -9,6 +9,7 @@ export interface NativeRuntimeInfo {
   dbPath: string;
   lanIp: string | null;
   udpPort: number;
+  bulkTcpPort?: number | null;
   lanListening?: boolean;
   lanError?: string | null;
 }
@@ -178,6 +179,51 @@ export async function subscribeNativeLanPackets(
         onPacket(parsed, event.payload.sourceAddr);
       } catch {
         // drop malformed UDP frames
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function sendNativeBulkTcpPacket(
+  targetAddr: string,
+  packet: unknown,
+): Promise<NativeBroadcastResult> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Tauri native TCP runtime is unavailable' };
+  }
+  let packetJson: string;
+  try {
+    packetJson = JSON.stringify(packet);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to serialize bulk TCP frame.',
+    };
+  }
+  try {
+    await invoke('send_bulk_tcp_packet', { targetAddr, packetJson });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function subscribeNativeBulkPackets(
+  onPacket: (parsedPacket: unknown, sourceAddr: string) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<IncomingLanEvent>('devchat://bulk-packet', (event) => {
+      try {
+        const parsed = JSON.parse(event.payload.packetJson) as unknown;
+        onPacket(parsed, event.payload.sourceAddr);
+      } catch {
+        // drop malformed bulk TCP frames
       }
     });
   } catch {

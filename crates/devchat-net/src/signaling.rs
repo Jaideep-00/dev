@@ -478,8 +478,20 @@ pub fn load_tls_identity_from_pem(
     Ok((certs, key))
 }
 
+/// Returns the *ring*-backed crypto provider used for DevChat signaling TLS.
+///
+/// DevChat deliberately stays on `ring` to match Iroh's `tls-ring` configuration
+/// and avoid mixing crypto backends in one process. `ring` has no post-quantum
+/// key exchange, so rustls 0.23.48 deprecated `ring::default_provider()`.
+/// Switching to `aws-lc-rs` would change the TLS stack, so the existing provider
+/// is retained and the deprecation acknowledged here.
+#[allow(deprecated)]
+fn signaling_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn build_tls_client_config(root_store: RootCertStore) -> Result<Arc<ClientConfig>, SignalingError> {
-    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let cfg = ClientConfig::builder_with_provider(signaling_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| SignalingError::Protocol(format!("TLS protocol version config failed: {e}")))?
         .with_root_certificates(root_store)
@@ -500,9 +512,7 @@ impl RendezvousServerHandle {
         cert_chain: Vec<CertificateDer<'static>>,
         private_key: PrivateKeyDer<'static>,
     ) -> Result<Self, SignalingError> {
-        let server_cfg = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let server_cfg = ServerConfig::builder_with_provider(signaling_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| SignalingError::Protocol(format!("TLS server version config failed: {e}")))?
         .with_no_client_auth()
@@ -1170,9 +1180,7 @@ mod tests {
     #[tokio::test]
     async fn rendezvous_tls_rejects_oversized_and_malformed_responses() {
         let (cert_der, key_der) = build_test_tls_cert("rendezvous.devchat.test", false);
-        let server_cfg = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let server_cfg = ServerConfig::builder_with_provider(signaling_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .unwrap()
         .with_no_client_auth()

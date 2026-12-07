@@ -1,4 +1,4 @@
-use devchat_crypto::{sign_ed25519_bytes, verify_ed25519_bytes};
+use devchat_crypto::{ed25519_public_key_from_seed, sign_ed25519_bytes, verify_ed25519_bytes};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -82,7 +82,8 @@ pub fn validate_https_relay_url(raw: &str) -> bool {
         return false;
     }
     let host_part = rest.split('/').next().unwrap_or("");
-    !host_part.is_empty() && host_part.contains('.') || host_part.starts_with("localhost")
+    let host_only = host_part.split(':').next().unwrap_or("");
+    !host_only.is_empty() && (host_only.contains('.') || host_only == "localhost")
 }
 
 fn is_valid_hex_len(raw: &str, expected_bytes: usize) -> bool {
@@ -94,6 +95,31 @@ fn is_valid_room_tag(tag: &str) -> bool {
 }
 
 impl SignedPeerAnnouncement {
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_new_with_seed(
+        secret_key: &[u8; 32],
+        author_id: String,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
+        room_tags: Vec<String>,
+        issued_at_ms: u64,
+        ttl_ms: u64,
+        nonce: String,
+    ) -> Result<Self, SignalingError> {
+        let public_key = ed25519_public_key_from_seed(secret_key);
+        Self::sign_new(
+            secret_key,
+            &public_key,
+            author_id,
+            relay_url,
+            direct_addrs,
+            room_tags,
+            issued_at_ms,
+            ttl_ms,
+            nonce,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sign_new(
         secret_key: &[u8; 32],
@@ -151,7 +177,7 @@ impl SignedPeerAnnouncement {
             let parsed: SocketAddr = addr_str
                 .parse()
                 .map_err(|_| SignalingError::InvalidFormat("malformed socket address"))?;
-            if parsed.port() == 0 || parsed.ip().is_unspecified() || parsed.ip().is_multicast() {
+            if !crate::p2p::validate_external_direct_addr(parsed) {
                 return Err(SignalingError::InvalidFormat("unusable candidate IP/port"));
             }
         }
@@ -644,5 +670,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(room_peers.len(), 1);
+    }
+
+    #[test]
+    fn rejects_loopback_link_local_and_privileged_port_direct_candidates() {
+        let (sk, pk) = test_ed25519_pair();
+        let now = 1_750_000_000_000u64;
+        for bad_addr in [
+            "127.0.0.1:41739",
+            "[::1]:41739",
+            "169.254.10.2:41739",
+            "[fe80::1]:41739",
+            "203.0.113.10:443",
+        ] {
+            let res = SignedPeerAnnouncement::sign_new(
+                &sk,
+                &pk,
+                "alice-author-1234".into(),
+                None,
+                vec![bad_addr.into()],
+                vec![],
+                now,
+                60_000,
+                "nonce-bad-addr".into(),
+            );
+            assert!(
+                matches!(res, Err(SignalingError::InvalidFormat(_))),
+                "expected InvalidFormat for {bad_addr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_new_with_seed_matches_iroh_endpoint_id() {
+        let seed = [7u8; 32];
+        let reg = Arc::new(crate::transport::ConnectionRegistry::new(false));
+        let handle = crate::p2p::IrohMeshHandle::start(
+            Some(seed),
+            crate::p2p::RelayConfig {
+                mode: crate::p2p::RelayConfigMode::Disabled,
+                custom_relay_urls: vec![],
+                insecure_skip_relay_cert_verify: false,
+            },
+            reg,
+            |_| {},
+        )
+        .await
+        .expect("endpoint starts");
+
+        let ann = SignedPeerAnnouncement::sign_new_with_seed(
+            &seed,
+            "alice-author".into(),
+            None,
+            vec!["198.51.100.12:41739".into()],
+            vec!["0123456789abcdef0123456789abcdef".into()],
+            unix_now_ms(),
+            60_000,
+            "nonce-seed-1".into(),
+        )
+        .expect("announcement signed with seed");
+        assert_eq!(ann.endpoint_id, handle.endpoint_id_string());
+        assert!(ann.verify(unix_now_ms()).is_ok());
+
+        handle.close().await;
     }
 }

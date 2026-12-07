@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Bell,
@@ -18,9 +18,9 @@ import {
 } from 'lucide-react';
 import { formatPublicKeyFingerprint } from '../engine/crypto';
 import type { JoinRequestPacket } from '../engine/keyExchangePackets';
-import { createRoomInviteUri } from '../engine/qrInvite';
+import { createRoomInviteUri, createSignedRoomInviteUri } from '../engine/qrInvite';
 import { getActiveMemberCount, getConnectedPeerCount, getOrderedMessages } from '../engine/sync';
-import type { AuthorId, Member, RoomData } from '../engine/types';
+import type { AuthorId, LocalIdentity, Member, RoomData } from '../engine/types';
 import { InviteQrCode } from './InviteQrCode';
 import { PeerAvatar } from './PeerAvatar';
 
@@ -35,9 +35,12 @@ export interface PendingRoomApprovalItem {
 interface RoomSettingsScreenProps {
   room: RoomData;
   selfId: AuthorId;
+  selfIdentity?: LocalIdentity | null;
   hostFingerprint: string;
   hostListenAddr?: string;
   hostAlternateAddrs?: string[];
+  hostEndpointId?: string | null;
+  hostRelayUrl?: string | null;
   hostListenStatus?: string;
   isPinned?: boolean;
   inviteSecondsRemaining?: number;
@@ -67,9 +70,12 @@ interface RoomSettingsScreenProps {
 export function RoomSettingsScreen({
   room,
   selfId,
+  selfIdentity = null,
   hostFingerprint,
   hostListenAddr,
   hostAlternateAddrs = [],
+  hostEndpointId = null,
+  hostRelayUrl = null,
   hostListenStatus,
   isPinned = false,
   inviteSecondsRemaining = 0,
@@ -104,19 +110,71 @@ export function RoomSettingsScreen({
     Object.values(room.members).find((m) => m.id !== selfId && m.status === 'active')?.id ?? '',
   );
 
+  const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (!hostFingerprint || !room.inviteActive || !selfIdentity) {
+      setSignedQrUri(null);
+      return;
+    }
+    void createSignedRoomInviteUri({
+      joinCode: room.joinCode,
+      hostFingerprint,
+      hostPublicKeyJwk: selfIdentity.publicKeyJwk,
+      hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
+      inviterName: selfIdentity.displayName,
+      expiresAtMs: Date.now() + Math.max(60_000, inviteSecondsRemaining * 1000),
+      roomName: room.name,
+      hostAddr: hostListenAddr,
+      hostEndpointId: hostEndpointId ?? undefined,
+      hostRelayUrl: hostRelayUrl ?? undefined,
+    })
+      .then((res) => {
+        if (!cancelled) setSignedQrUri(res.uri);
+      })
+      .catch(() => {
+        if (!cancelled) setSignedQrUri(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    hostFingerprint,
+    room.inviteActive,
+    room.joinCode,
+    room.name,
+    selfIdentity,
+    hostListenAddr,
+    hostEndpointId,
+    hostRelayUrl,
+    inviteSecondsRemaining,
+  ]);
+
   const inviteQrPayload = useMemo(() => {
     if (!hostFingerprint || !room.inviteActive) return null;
     try {
-      return createRoomInviteUri({
+      const base = createRoomInviteUri({
         joinCode: room.joinCode,
         hostFingerprint,
         roomName: room.name,
         hostAddr: hostListenAddr,
+        hostEndpointId: hostEndpointId ?? undefined,
+        hostRelayUrl: hostRelayUrl ?? undefined,
       });
+      return signedQrUri ? { ...base, uri: signedQrUri } : base;
     } catch {
       return null;
     }
-  }, [hostFingerprint, room.inviteActive, room.joinCode, room.name, hostListenAddr]);
+  }, [
+    hostFingerprint,
+    room.inviteActive,
+    room.joinCode,
+    room.name,
+    hostListenAddr,
+    hostEndpointId,
+    hostRelayUrl,
+    signedQrUri,
+  ]);
 
   const isOwner = room.ownerId === selfId;
   const members = Object.values(room.members);

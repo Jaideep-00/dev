@@ -53,11 +53,87 @@ pub enum RelayConfigMode {
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
-            mode: RelayConfigMode::Disabled,
+            mode: RelayConfigMode::DefaultPublic,
             custom_relay_urls: Vec::new(),
             insecure_skip_relay_cert_verify: false,
         }
     }
+}
+
+/// Validates a direct socket candidate received from external discovery (`hello`, QR, or rendezvous)
+/// so untrusted peers cannot trigger loopback, link-local, multicast, or privileged-port (< 1024) probing.
+pub fn validate_external_direct_addr(addr: SocketAddr) -> bool {
+    if addr.port() < 1024 {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            {
+                return false;
+            }
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return !mapped_v4.is_loopback()
+                    && !mapped_v4.is_unspecified()
+                    && !mapped_v4.is_multicast()
+                    && !mapped_v4.is_broadcast()
+                    && !mapped_v4.is_link_local();
+            }
+            true
+        }
+    }
+}
+
+/// Filters and orders validated candidate socket addresses (public IPv4/IPv6 first, then LAN/private)
+/// bounded to [`crate::signaling::MAX_DIRECT_ADDRS`].
+pub fn collect_valid_direct_addrs<I>(addrs: I) -> Vec<SocketAddr>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let mut public_v6 = Vec::new();
+    let mut public_v4 = Vec::new();
+    let mut private_addrs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for sa in addrs {
+        if !validate_external_direct_addr(sa) || !seen.insert(sa) {
+            continue;
+        }
+        match sa.ip() {
+            IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                    if !mapped_v4.is_private() {
+                        public_v4.push(sa);
+                    } else {
+                        private_addrs.push(sa);
+                    }
+                } else if !v6.is_unique_local() {
+                    public_v6.push(sa);
+                } else {
+                    private_addrs.push(sa);
+                }
+            }
+            IpAddr::V4(v4) if !v4.is_private() => public_v4.push(sa),
+            _ => private_addrs.push(sa),
+        }
+    }
+
+    public_v4
+        .into_iter()
+        .chain(public_v6)
+        .chain(private_addrs)
+        .take(crate::signaling::MAX_DIRECT_ADDRS)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +270,11 @@ impl IrohMeshHandle {
                 builder = builder.relay_mode(RelayMode::Disabled);
             }
             RelayConfigMode::Custom => {
+                if relay_config.custom_relay_urls.is_empty() {
+                    return Err(P2pError::InvalidRelayUrl(
+                        "Custom relay mode requires at least one HTTPS relay URL".to_string(),
+                    ));
+                }
                 let mut parsed_urls = Vec::new();
                 for raw in &relay_config.custom_relay_urls {
                     let url: RelayUrl = raw
@@ -388,6 +469,89 @@ impl IrohMeshHandle {
         self.endpoint.addr()
     }
 
+    fn collect_direct_addrs_from_endpoint(endpoint: &Endpoint) -> Vec<String> {
+        let ep_addr = endpoint.addr();
+        let mut raw_addrs: Vec<SocketAddr> = ep_addr.ip_addrs().copied().collect();
+
+        let bound = endpoint.bound_sockets();
+        let lan_ifaces = crate::interface::enumerate_lan_interfaces();
+        for b in bound {
+            if !b.ip().is_unspecified() && !b.ip().is_loopback() {
+                raw_addrs.push(b);
+                continue;
+            }
+            if b.port() == 0 {
+                continue;
+            }
+            for iface in &lan_ifaces {
+                if !iface.is_up
+                    || iface.is_loopback
+                    || devchat_core::safety::is_virtual_adapter(&iface.name, &iface.description)
+                {
+                    continue;
+                }
+                if b.is_ipv4() && !iface.ipv4.trim().is_empty() {
+                    if let Ok(ip4) = iface.ipv4.trim().parse::<std::net::Ipv4Addr>() {
+                        raw_addrs.push(SocketAddr::from((ip4, b.port())));
+                    }
+                } else if b.is_ipv6() {
+                    if let Some(ref v6_raw) = iface.ipv6 {
+                        let clean = v6_raw.split('%').next().unwrap_or("").trim();
+                        if let Ok(ip6) = clean.parse::<std::net::Ipv6Addr>() {
+                            raw_addrs.push(SocketAddr::from((ip6, b.port())));
+                        }
+                    }
+                }
+            }
+        }
+
+        collect_valid_direct_addrs(raw_addrs)
+            .into_iter()
+            .map(|sa| sa.to_string())
+            .collect()
+    }
+
+    /// Returns deduplicated, validated `ip:port` / `[ipv6]:port` direct candidates currently
+    /// known for this endpoint (endpoint-discovered reflexive/mapped addrs + physical LAN sockets).
+    pub fn local_direct_addrs(&self) -> Vec<String> {
+        Self::collect_direct_addrs_from_endpoint(&self.endpoint)
+    }
+
+    /// Returns active HTTPS relay URLs currently assigned to this endpoint.
+    pub fn local_relay_urls(&self) -> Vec<String> {
+        self.endpoint
+            .addr()
+            .relay_urls()
+            .map(|u| u.to_string())
+            .collect()
+    }
+
+    /// Watches `iroh`'s `EndpointAddr` for asynchronous reflexive IP / home relay updates
+    /// (e.g. after initial startup or Windows adapter transitions) until the endpoint closes.
+    pub fn spawn_addr_watcher<F>(&self, on_change: F)
+    where
+        F: Fn(Vec<String>, Vec<String>) + Send + Sync + 'static,
+    {
+        use iroh::Watcher as _;
+        let ep = self.endpoint.clone();
+        let closed = ep.closed();
+        let mut watcher = ep.watch_addr();
+        let mut last_direct = Self::collect_direct_addrs_from_endpoint(&ep);
+        let mut last_relays: Vec<String> = ep.addr().relay_urls().map(|u| u.to_string()).collect();
+        tokio::spawn(closed.run_until(async move {
+            while watcher.updated().await.is_ok() {
+                let next_direct = Self::collect_direct_addrs_from_endpoint(&ep);
+                let next_relays: Vec<String> =
+                    ep.addr().relay_urls().map(|u| u.to_string()).collect();
+                if next_direct != last_direct || next_relays != last_relays {
+                    last_direct = next_direct.clone();
+                    last_relays = next_relays.clone();
+                    on_change(next_direct, next_relays);
+                }
+            }
+        }));
+    }
+
     pub async fn bind_author_to_endpoint(&self, endpoint_id_str: &str, author_id: String) -> Result<(), P2pError> {
         let eid: EndpointId = endpoint_id_str
             .trim()
@@ -513,10 +677,23 @@ impl IrohMeshHandle {
             match cached {
                 Some(s) => s,
                 None => {
-                    let opened = conn
-                        .open_uni()
-                        .await
-                        .map_err(|e| P2pError::Endpoint(format!("open_uni failed: {e}")))?;
+                    let opened = match conn.open_uni().await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.connections.lock().await.remove(&(target_eid, lane));
+                            let err_msg = format!("open_uni failed: {e}");
+                            self.registry.update_peer_state(
+                                author_id,
+                                Some(target_eid.to_string()),
+                                PeerConnectionState::Offline,
+                                &[],
+                                None,
+                                Some(err_msg.clone()),
+                                unix_now_ms(),
+                            );
+                            return Err(P2pError::Endpoint(err_msg));
+                        }
+                    };
                     let arc = Arc::new(AsyncMutex::new(opened));
                     let mut s_guard = self.send_streams.lock().await;
                     s_guard.insert((target_eid, lane), Arc::clone(&arc));
@@ -538,13 +715,49 @@ impl IrohMeshHandle {
             Ok(Ok(())) => Ok(path_kind),
             Ok(Err(e)) => {
                 self.send_streams.lock().await.remove(&(target_eid, lane));
-                Err(P2pError::Endpoint(format!("stream write failed: {e}")))
+                self.connections.lock().await.remove(&(target_eid, lane));
+                let err_msg = format!("stream write failed: {e}");
+                self.registry.update_peer_state(
+                    author_id,
+                    Some(target_eid.to_string()),
+                    PeerConnectionState::Offline,
+                    &[],
+                    None,
+                    Some(err_msg.clone()),
+                    unix_now_ms(),
+                );
+                Err(P2pError::Endpoint(err_msg))
             }
             Err(_) => {
                 self.send_streams.lock().await.remove(&(target_eid, lane));
-                Err(P2pError::Endpoint("stream write timed out".to_string()))
+                self.connections.lock().await.remove(&(target_eid, lane));
+                let err_msg = "stream write timed out".to_string();
+                self.registry.update_peer_state(
+                    author_id,
+                    Some(target_eid.to_string()),
+                    PeerConnectionState::Offline,
+                    &[],
+                    None,
+                    Some(err_msg.clone()),
+                    unix_now_ms(),
+                );
+                Err(P2pError::Endpoint(err_msg))
             }
         }
+    }
+
+    /// Clears cached send streams and QUIC connections and notifies `iroh` of a Windows
+    /// network-interface or sleep/resume transition so subsequent sends negotiate fresh paths.
+    pub async fn reset_paths_on_network_change(&self) {
+        self.send_streams.lock().await.clear();
+        let drained: Vec<Connection> = {
+            let mut guard = self.connections.lock().await;
+            guard.drain().map(|(_, conn)| conn).collect()
+        };
+        for conn in drained {
+            conn.close(0u32.into(), b"network-changed");
+        }
+        self.endpoint.network_change().await;
     }
 
     pub async fn close(&self) {
@@ -734,6 +947,196 @@ mod tests {
             connect_plus_first_ctrl_ms, bulk_ms, throughput_mbps
         );
         assert_eq!(received_count.load(std::sync::atomic::Ordering::SeqCst), total_chunks);
+
+        peer_a.close().await;
+        peer_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn relay_config_default_uses_default_public_and_empty_custom_fails() {
+        let def = RelayConfig::default();
+        assert_eq!(def.mode, RelayConfigMode::DefaultPublic);
+        assert!(def.custom_relay_urls.is_empty());
+
+        let reg = Arc::new(ConnectionRegistry::new(false));
+        let empty_custom = RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![],
+            insecure_skip_relay_cert_verify: false,
+        };
+        let err = match IrohMeshHandle::start(None, empty_custom, reg, |_| {}).await {
+            Ok(handle) => {
+                handle.close().await;
+                panic!("empty custom relay list must fail closed");
+            }
+            Err(e) => e,
+        };
+        assert!(matches!(err, P2pError::InvalidRelayUrl(_)));
+    }
+
+    #[test]
+    fn collect_valid_direct_addrs_rejects_unusable_and_prioritizes_public() {
+        let candidates: Vec<SocketAddr> = vec![
+            "127.0.0.1:41739".parse().unwrap(),
+            "[::1]:41739".parse().unwrap(),
+            "0.0.0.0:41739".parse().unwrap(),
+            "169.254.1.5:41739".parse().unwrap(),
+            "[fe80::1]:41739".parse().unwrap(),
+            "203.0.113.1:80".parse().unwrap(),
+            "192.168.1.44:41739".parse().unwrap(),
+            "198.51.100.7:41739".parse().unwrap(),
+            "198.51.100.7:41739".parse().unwrap(),
+            "[2001:db8::22]:41739".parse().unwrap(),
+        ];
+        let filtered = collect_valid_direct_addrs(candidates);
+        let strs: Vec<String> = filtered.into_iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            strs,
+            vec![
+                "198.51.100.7:41739",
+                "[2001:db8::22]:41739",
+                "192.168.1.44:41739",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_direct_addr_falls_back_to_external_relay() {
+        let (_relay_map, relay_url, _server) = iroh::test_utils::run_relay_server()
+            .await
+            .expect("in-process iroh relay server starts");
+        let relay_cfg = RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![relay_url.to_string()],
+            insecure_skip_relay_cert_verify: true,
+        };
+
+        let reg_a = Arc::new(ConnectionRegistry::new(false));
+        let reg_b = Arc::new(ConnectionRegistry::new(false));
+        let (tx_b, mut rx_b) = mpsc::channel::<IncomingP2pPacket>(8);
+
+        let peer_a = IrohMeshHandle::start(None, relay_cfg.clone(), Arc::clone(&reg_a), |_| {})
+            .await
+            .expect("peer_a starts with custom relay");
+        let peer_b = IrohMeshHandle::start(None, relay_cfg, Arc::clone(&reg_b), move |pkt| {
+            let _ = tx_b.try_send(pkt);
+        })
+        .await
+        .expect("peer_b starts with custom relay");
+
+        peer_a.endpoint.online().await;
+        peer_b.endpoint.online().await;
+
+        let unreachable_direct: SocketAddr = "203.0.113.99:59123".parse().unwrap();
+        let fallback_addr = build_endpoint_addr(
+            &peer_b.endpoint_id_string(),
+            &[unreachable_direct],
+            Some(&relay_url.to_string()),
+        )
+        .expect("build endpoint addr with dead direct ip and valid relay");
+
+        let msg = r#"{"type":"data","roomId":"r-fb","ciphertextHex":"beef02"}"#;
+        let path = peer_a
+            .connect_and_send_json("bob-fallback", fallback_addr, TrafficLane::Control, msg)
+            .await
+            .expect("relay fallback succeeds when direct address is unreachable");
+        assert_eq!(path, TransportPathKind::ExternalRelay);
+
+        let received = tokio::time::timeout(Duration::from_secs(5), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.packet_json, msg);
+
+        peer_a.close().await;
+        peer_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn unreachable_peer_without_relay_reports_offline_and_error() {
+        let reg_a = Arc::new(ConnectionRegistry::new(false));
+        let disabled_cfg = RelayConfig {
+            mode: RelayConfigMode::Disabled,
+            custom_relay_urls: vec![],
+            insecure_skip_relay_cert_verify: false,
+        };
+        let peer_a = IrohMeshHandle::start(None, disabled_cfg, Arc::clone(&reg_a), |_| {})
+            .await
+            .expect("peer_a starts");
+        let bogus_eid = SecretKey::generate().public().to_string();
+        let dead_addr = build_endpoint_addr(&bogus_eid, &[], None).unwrap();
+
+        let err = peer_a
+            .connect_and_send_json(
+                "ghost-peer",
+                dead_addr,
+                TrafficLane::Control,
+                r#"{"type":"data","roomId":"r1"}"#,
+            )
+            .await
+            .expect_err("unreachable peer without candidates or relay must fail");
+        assert!(matches!(err, P2pError::Endpoint(_)));
+
+        let snap = reg_a
+            .snapshots()
+            .into_iter()
+            .find(|s| s.author_id == "ghost-peer")
+            .expect("peer snapshot recorded");
+        assert_eq!(snap.state, PeerConnectionState::Offline);
+        assert!(snap.last_error.is_some());
+
+        peer_a.close().await;
+    }
+
+    #[tokio::test]
+    async fn reset_paths_on_network_change_clears_cached_sessions() {
+        let reg_a = Arc::new(ConnectionRegistry::new(false));
+        let reg_b = Arc::new(ConnectionRegistry::new(false));
+        let (tx_b, mut rx_b) = mpsc::channel::<IncomingP2pPacket>(8);
+        let disabled_cfg = RelayConfig {
+            mode: RelayConfigMode::Disabled,
+            custom_relay_urls: vec![],
+            insecure_skip_relay_cert_verify: false,
+        };
+
+        let peer_a = IrohMeshHandle::start(None, disabled_cfg.clone(), Arc::clone(&reg_a), |_| {})
+            .await
+            .unwrap();
+        let peer_b = IrohMeshHandle::start(None, disabled_cfg, Arc::clone(&reg_b), move |pkt| {
+            let _ = tx_b.try_send(pkt);
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let addr_b = peer_b.local_endpoint_addr().await;
+        let msg1 = r#"{"type":"data","roomId":"r1","seq":1}"#;
+        peer_a
+            .connect_and_send_json("bob", addr_b.clone(), TrafficLane::Control, msg1)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(!peer_a.connections.lock().await.is_empty());
+        assert!(!peer_a.send_streams.lock().await.is_empty());
+
+        peer_a.reset_paths_on_network_change().await;
+        assert!(peer_a.connections.lock().await.is_empty());
+        assert!(peer_a.send_streams.lock().await.is_empty());
+
+        let msg2 = r#"{"type":"data","roomId":"r1","seq":2}"#;
+        peer_a
+            .connect_and_send_json("bob", addr_b, TrafficLane::Control, msg2)
+            .await
+            .expect("sending after network-change reset re-establishes QUIC session");
+        let received2 = tokio::time::timeout(Duration::from_secs(5), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received2.packet_json, msg2);
 
         peer_a.close().await;
         peer_b.close().await;

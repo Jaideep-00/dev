@@ -5,7 +5,7 @@ import {
   parsePublicKeyFingerprint,
 } from '../engine/crypto';
 import { parseJoinCode } from '../engine/joinCode';
-import { parseRoomInviteInput } from '../engine/qrInvite';
+import { verifyAndParseRoomInviteInput } from '../engine/qrInvite';
 import { DISCOVERABLE_LAN_ROOMS } from '../engine/seed';
 
 interface BarcodeDetectorLike {
@@ -62,10 +62,10 @@ export function JoinRoomModal({
     typeof window !== 'undefined' &&
     'BarcodeDetector' in window;
 
-  function applyInviteInput(rawText: string) {
+  async function applyInviteInput(rawText: string) {
     setError(null);
     setQrStatus(null);
-    const parsed = parseRoomInviteInput(rawText);
+    const parsed = await verifyAndParseRoomInviteInput(rawText);
     if (!parsed.ok) {
       setError(parsed.error);
       return;
@@ -87,7 +87,7 @@ export function JoinRoomModal({
       setP2pHint(null);
     }
     setQrStatus(
-      `Loaded ${parsed.invite.fromQrUri ? 'QR invite' : 'join code'}${
+      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? 'verified v2 QR invite' : 'QR invite') : 'join code'}${
         parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''
       }${parsed.invite.hostFingerprint ? ' (host fingerprint pinned)' : ''}.`,
     );
@@ -117,7 +117,7 @@ export function JoinRoomModal({
         return;
       }
       setQrInput(rawValue);
-      applyInviteInput(rawValue);
+      void applyInviteInput(rawValue);
     } catch {
       setError('Could not scan QR image on this platform.');
     }
@@ -245,7 +245,9 @@ export function JoinRoomModal({
               />
               <button
                 type="button"
-                onClick={() => applyInviteInput(qrInput)}
+                onClick={() => {
+                  void applyInviteInput(qrInput);
+                }}
                 disabled={!qrInput.trim()}
                 className="px-3 h-8 rounded-[7px] border text-xs font-semibold cursor-pointer disabled:opacity-50 hover:bg-[var(--hover)]"
                 style={{ borderColor: 'var(--border)', color: 'var(--text)' }}

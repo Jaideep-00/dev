@@ -21,15 +21,20 @@ export interface NativeRuntimeInfo {
   platform: string;
   rustBackend: boolean;
   dpapiEnabled: boolean;
+  osVaultEnabled?: boolean;
+  vaultBackend?: string;
+  vaultError?: string | null;
   dbPath: string;
   lanIp: string | null;
   udpPort: number;
   bulkTcpPort?: number | null;
   endpointId?: string | null;
+  directAddrs?: string[];
   relayMode?: RelayConfigMode;
   relayUrls?: string[];
   lanListening?: boolean;
   lanError?: string | null;
+  p2pError?: string | null;
 }
 
 interface IncomingLanEvent {
@@ -451,6 +456,141 @@ export async function subscribeNativeP2pPackets(
       } catch {
         // drop malformed frames
       }
+    });
+  } catch {
+    return null;
+  }
+}
+
+export interface SignedPeerAnnouncement {
+  version: number;
+  authorId: string;
+  endpointId: string;
+  relayUrl?: string | null;
+  directAddrs: string[];
+  roomTags: string[];
+  issuedAtMs: number;
+  expiresAtMs: number;
+  nonce: string;
+  signatureHex: string;
+}
+
+export async function announceNativeRendezvous(params: {
+  serverAddr: string;
+  authorId: string;
+  directAddrs?: string[];
+  roomTags?: string[];
+  ttlMs?: number;
+}): Promise<{ ok: true; announcement: SignedPeerAnnouncement } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Tauri runtime is unavailable' };
+  }
+  try {
+    const announcement = await invoke<SignedPeerAnnouncement>('announce_rendezvous', {
+      serverAddr: params.serverAddr,
+      authorId: params.authorId,
+      directAddrs: params.directAddrs ?? [],
+      roomTags: params.roomTags ?? [],
+      ttlMs: params.ttlMs ?? null,
+    });
+    return { ok: true, announcement };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function lookupNativeRendezvousPeer(
+  serverAddr: string,
+  endpointId: string,
+): Promise<SignedPeerAnnouncement | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<SignedPeerAnnouncement | null>('lookup_rendezvous_peer', {
+      serverAddr,
+      endpointId,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function lookupNativeRendezvousRoom(
+  serverAddr: string,
+  roomTag: string,
+): Promise<SignedPeerAnnouncement[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<SignedPeerAnnouncement[]>('lookup_rendezvous_room', {
+      serverAddr,
+      roomTag,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function notifyNativeNetworkChanged(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('notify_network_changed');
+  } catch {
+    // ignore
+  }
+}
+
+export async function subscribeNativeNetworkChanged(
+  onChanged: (payload: {
+    interfaces: NetworkInterfaceCandidate[];
+    directAddrs?: string[];
+    relayUrls?: string[];
+  }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<{
+      interfaces?: NetworkInterfaceCandidate[];
+      directAddrs?: string[];
+      relayUrls?: string[];
+    }>('devchat://network-changed', (event) => {
+      onChanged({
+        interfaces: event.payload?.interfaces ?? [],
+        directAddrs: event.payload?.directAddrs,
+        relayUrls: event.payload?.relayUrls,
+      });
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeNativeP2pStatus(
+  onStatus: (status: {
+    ready: boolean;
+    endpointId?: string | null;
+    directAddrs?: string[];
+    relayUrls?: string[];
+    error?: string | null;
+  }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<{
+      ready?: boolean;
+      endpointId?: string | null;
+      directAddrs?: string[];
+      relayUrls?: string[];
+      error?: string | null;
+    }>('devchat://p2p-status', (event) => {
+      onStatus({
+        ready: Boolean(event.payload?.ready),
+        endpointId: event.payload?.endpointId ?? null,
+        directAddrs: event.payload?.directAddrs,
+        relayUrls: event.payload?.relayUrls,
+        error: event.payload?.error ?? null,
+      });
     });
   } catch {
     return null;

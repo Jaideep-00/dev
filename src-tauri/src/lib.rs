@@ -16,10 +16,11 @@ use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_crypto::dpapi::is_dpapi_active;
 use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
-    build_endpoint_addr, enumerate_lan_interfaces, selected_lan_interface,
-    validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame, BulkTcpHandle,
-    ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService, RelayConfig,
-    RelayConfigMode, MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
+    build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
+    selected_lan_interface, validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame,
+    BulkTcpHandle, ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService,
+    RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
+    MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
 use rand::RngCore;
@@ -28,6 +29,7 @@ use tauri::{Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
+use zeroize::Zeroize;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -63,14 +65,24 @@ struct CliStagedFilePayload {
     bytes_base64: String,
 }
 
+struct ZeroizedP2pSecret([u8; 32]);
+
+impl Drop for ZeroizedP2pSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 struct AppState {
     store: Mutex<Result<LocalStore, String>>,
     db_path: PathBuf,
+    vault_error: Mutex<Option<String>>,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
     bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
     p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
-    p2p_secret_key: [u8; 32],
+    p2p_mesh_error: Arc<RwLock<Option<String>>>,
+    p2p_secret_key: Mutex<Option<ZeroizedP2pSecret>>,
     p2p_relay_config: Arc<RwLock<RelayConfig>>,
     peer_relay: Arc<PeerRelayService>,
     connection_registry: Arc<ConnectionRegistry>,
@@ -242,15 +254,30 @@ struct RuntimeInfo {
     platform: String,
     rust_backend: bool,
     dpapi_enabled: bool,
+    os_vault_enabled: bool,
+    vault_backend: String,
+    vault_error: Option<String>,
     db_path: String,
     lan_ip: Option<String>,
     udp_port: u16,
     bulk_tcp_port: Option<u16>,
     endpoint_id: Option<String>,
+    direct_addrs: Vec<String>,
     relay_mode: RelayConfigMode,
     relay_urls: Vec<String>,
     lan_listening: bool,
     lan_error: Option<String>,
+    p2p_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct P2pStatusEvent {
+    ready: bool,
+    endpoint_id: Option<String>,
+    direct_addrs: Vec<String>,
+    relay_urls: Vec<String>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,30 +297,78 @@ struct IncomingP2pEvent {
     source_addr: String,
 }
 
-fn load_or_create_p2p_secret_key(db_path: &Path) -> [u8; 32] {
+fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, String> {
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| "Database path has no parent directory for P2P key.".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Unable to create DevChat storage directory: {e}"))?;
+
     let key_path = db_path.with_file_name("devchat_p2p.key");
+    let tmp_path = db_path.with_file_name("devchat_p2p.key.tmp");
     let vault = platform_default_vault();
-    if let Ok(sealed) = std::fs::read(&key_path) {
-        if let Ok(raw) = vault.unprotect(&sealed) {
-            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                return arr;
-            }
+
+    if key_path.exists() {
+        let sealed = std::fs::read(&key_path).map_err(|e| {
+            format!("Unable to read existing sealed P2P transport key ({e}); existing key preserved.")
+        })?;
+        let mut raw = vault.unprotect(&sealed).map_err(|e| {
+            format!("Unable to unlock sealed P2P transport key via OS vault ({e}); existing key preserved.")
+        })?;
+        if raw.len() != 32 {
+            raw.zeroize();
+            return Err(
+                "Sealed P2P transport key has invalid length; existing key preserved without replacement."
+                    .to_string(),
+            );
         }
+        let mut out = ZeroizedP2pSecret([0u8; 32]);
+        out.0.copy_from_slice(&raw);
+        raw.zeroize();
+        return Ok(out);
     }
-    let mut fresh = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut fresh);
-    if vault.is_os_backed() {
-        if let Ok(sealed) = vault.protect(&fresh) {
-            if let Some(parent) = key_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&key_path, sealed);
-        }
+
+    if !vault.is_os_backed() {
+        return Err(
+            "OS-backed DPAPI vault is unavailable; refusing to persist unsealed P2P transport key."
+                .to_string(),
+        );
     }
-    fresh
+
+    let mut fresh = ZeroizedP2pSecret([0u8; 32]);
+    rand::thread_rng().fill_bytes(&mut fresh.0);
+    let sealed = vault
+        .protect(&fresh.0)
+        .map_err(|e| format!("Unable to protect new P2P transport key via DPAPI vault: {e}"))?;
+
+    use std::io::Write as _;
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &key_path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Unable to atomically persist sealed P2P transport key: {e}"
+        ));
+    }
+
+    Ok(fresh)
 }
 
 fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
+    if cfg.mode == RelayConfigMode::Custom && cfg.custom_relay_urls.is_empty() {
+        return Err("Custom relay mode requires at least one valid HTTPS relay URL.".to_string());
+    }
     if cfg.custom_relay_urls.len() > 8 {
         return Err("Too many custom relay URLs (max 8).".to_string());
     }
@@ -333,25 +408,53 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         let guard = state.bulk_tcp.read().await;
         guard.as_ref().map(|h| h.local_addr.port())
     };
-    let endpoint_id = {
+    let (endpoint_id, direct_addrs, live_relay_urls) = {
         let guard = state.p2p_mesh.read().await;
-        guard.as_ref().map(|h| h.endpoint_id_string())
+        if let Some(h) = guard.as_ref() {
+            (
+                Some(h.endpoint_id_string()),
+                h.local_direct_addrs(),
+                h.local_relay_urls(),
+            )
+        } else {
+            (None, Vec::new(), Vec::new())
+        }
     };
     let relay_cfg = state.p2p_relay_config.read().await.clone();
+    let relay_urls = if relay_cfg.mode == RelayConfigMode::Custom {
+        relay_cfg.custom_relay_urls
+    } else if !live_relay_urls.is_empty() {
+        live_relay_urls
+    } else {
+        relay_cfg.custom_relay_urls
+    };
+    let vault = platform_default_vault();
+    let vault_error = state.vault_error.lock().ok().and_then(|g| g.clone());
 
     Ok(RuntimeInfo {
         platform: std::env::consts::OS.to_string(),
         rust_backend: true,
         dpapi_enabled: is_dpapi_active(),
+        os_vault_enabled: vault.is_os_backed(),
+        vault_backend: vault.backend_name().to_string(),
+        vault_error,
         db_path: redacted_db_filename(&state.db_path),
-        lan_ip: chosen.map(|c| c.ipv4),
+        lan_ip: chosen.and_then(|c| {
+            if !c.ipv4.trim().is_empty() {
+                Some(c.ipv4)
+            } else {
+                c.ipv6
+            }
+        }),
         udp_port: port,
         bulk_tcp_port,
         endpoint_id,
+        direct_addrs,
         relay_mode: relay_cfg.mode,
-        relay_urls: relay_cfg.custom_relay_urls,
+        relay_urls,
         lan_listening,
         lan_error,
+        p2p_error: state.p2p_mesh_error.read().await.clone(),
     })
 }
 
@@ -481,6 +584,102 @@ fn set_resource_profile(
     state.connection_registry.set_resource_profile(profile)
 }
 
+fn copy_unlocked_p2p_secret(state: &AppState) -> Result<[u8; 32], String> {
+    let key_opt = state
+        .p2p_secret_key
+        .lock()
+        .map_err(|_| "P2P identity key lock error.".to_string())?
+        .as_ref()
+        .map(|k| k.0);
+    if let Some(bytes) = key_opt {
+        return Ok(bytes);
+    }
+    let vault_err = state.vault_error.lock().ok().and_then(|g| g.clone());
+    Err(vault_err.unwrap_or_else(|| {
+        "Persistent P2P identity key is locked or unavailable; check OS vault access.".to_string()
+    }))
+}
+
+async fn start_p2p_mesh_with_key(
+    app_handle: tauri::AppHandle,
+    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_mesh_error: Arc<RwLock<Option<String>>>,
+    reg: Arc<ConnectionRegistry>,
+    relay_config: RelayConfig,
+    mut key_bytes: [u8; 32],
+) -> Result<String, String> {
+    let emitter = app_handle.clone();
+    let res = IrohMeshHandle::start(
+        Some(key_bytes),
+        relay_config,
+        reg,
+        move |pkt| {
+            let _ = emitter.emit(
+                "devchat://p2p-packet",
+                IncomingP2pEvent {
+                    packet_json: pkt.packet_json,
+                    sender_endpoint_id: pkt.sender_endpoint_id,
+                    lane: pkt.lane,
+                    path_kind: pkt.path_kind,
+                    source_addr: pkt.source_addr,
+                },
+            );
+        },
+    )
+    .await;
+    key_bytes.zeroize();
+    match res {
+        Ok(handle) => {
+            let eid = handle.endpoint_id_string();
+            let direct_addrs = handle.local_direct_addrs();
+            let relay_urls = handle.local_relay_urls();
+            let watch_app = app_handle.clone();
+            let watch_eid = eid.clone();
+            handle.spawn_addr_watcher(move |next_direct, next_relays| {
+                let _ = watch_app.emit(
+                    "devchat://p2p-status",
+                    P2pStatusEvent {
+                        ready: true,
+                        endpoint_id: Some(watch_eid.clone()),
+                        direct_addrs: next_direct,
+                        relay_urls: next_relays,
+                        error: None,
+                    },
+                );
+            });
+            *p2p_mesh.write().await = Some(handle);
+            *p2p_mesh_error.write().await = None;
+            let _ = app_handle.emit(
+                "devchat://p2p-status",
+                P2pStatusEvent {
+                    ready: true,
+                    endpoint_id: Some(eid.clone()),
+                    direct_addrs,
+                    relay_urls,
+                    error: None,
+                },
+            );
+            Ok(eid)
+        }
+        Err(err) => {
+            let msg = format!("Cross-network P2P transport startup failed: {err}");
+            *p2p_mesh.write().await = None;
+            *p2p_mesh_error.write().await = Some(msg.clone());
+            let _ = app_handle.emit(
+                "devchat://p2p-status",
+                P2pStatusEvent {
+                    ready: false,
+                    endpoint_id: None,
+                    direct_addrs: Vec::new(),
+                    relay_urls: Vec::new(),
+                    error: Some(msg.clone()),
+                },
+            );
+            Err(msg)
+        }
+    }
+}
+
 #[tauri::command]
 async fn connect_and_send_p2p_packet(
     state: State<'_, AppState>,
@@ -496,14 +695,12 @@ async fn connect_and_send_p2p_packet(
         TrafficLane::Control => validate_outbound_lan_json(&packet_json)?,
         TrafficLane::Bulk => validate_outbound_bulk_tcp_json(&packet_json)?,
     };
-    let mut parsed_addrs = Vec::new();
-    for raw in direct_addrs.iter().take(8) {
-        if let Ok(sa) = raw.trim().parse::<SocketAddr>() {
-            if sa.port() > 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast() {
-                parsed_addrs.push(sa);
-            }
-        }
-    }
+    let parsed_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .take(16)
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
     let addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
         .map_err(|e| e.to_string())?;
     let guard = state.p2p_mesh.read().await;
@@ -513,7 +710,11 @@ async fn connect_and_send_p2p_packet(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Cross-network P2P transport is initializing or unavailable.".to_string())
+        let vault_err = state.vault_error.lock().ok().and_then(|g| g.clone());
+        let p2p_err = state.p2p_mesh_error.read().await.clone();
+        Err(vault_err.or(p2p_err).unwrap_or_else(|| {
+            "Cross-network P2P transport is initializing or unavailable.".to_string()
+        }))
     }
 }
 
@@ -540,6 +741,7 @@ async fn configure_p2p_relay(
     relay_config: RelayConfig,
 ) -> Result<Option<String>, String> {
     validate_relay_config(&relay_config)?;
+    let key_copy = copy_unlocked_p2p_secret(&state)?;
     {
         let mut cfg_guard = state.p2p_relay_config.write().await;
         *cfg_guard = relay_config.clone();
@@ -548,29 +750,16 @@ async fn configure_p2p_relay(
         old.close().await;
     }
     let reg = Arc::clone(&state.connection_registry);
-    let emitter = app.clone();
-    let new_handle = IrohMeshHandle::start(
-        Some(state.p2p_secret_key),
-        relay_config,
+    let eid = start_p2p_mesh_with_key(
+        app,
+        Arc::clone(&state.p2p_mesh),
+        Arc::clone(&state.p2p_mesh_error),
         reg,
-        move |pkt| {
-            let _ = emitter.emit(
-                "devchat://p2p-packet",
-                IncomingP2pEvent {
-                    packet_json: pkt.packet_json,
-                    sender_endpoint_id: pkt.sender_endpoint_id,
-                    lane: pkt.lane,
-                    path_kind: pkt.path_kind,
-                    source_addr: pkt.source_addr,
-                },
-            );
-        },
+        relay_config,
+        key_copy,
     )
-    .await
-    .map_err(|e| e.to_string())?;
-    let eid = Some(new_handle.endpoint_id_string());
-    *state.p2p_mesh.write().await = Some(new_handle);
-    Ok(eid)
+    .await?;
+    Ok(Some(eid))
 }
 
 #[tauri::command]
@@ -650,6 +839,154 @@ async fn validate_localhost_share(
             "No local development server responded on 127.0.0.1:{port}."
         )),
     }
+}
+
+fn validate_rendezvous_server_input(server_addr: &str) -> Result<String, String> {
+    let trimmed = server_addr.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err("Rendezvous server address length is out of bounds.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err("Rendezvous server must be a clean host:port address.".to_string());
+    }
+    if !trimmed.contains(':') {
+        return Err("Rendezvous server address must include a TCP port (host:port).".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn resolve_rendezvous_addr(server_addr: &str) -> Result<SocketAddr, String> {
+    let clean = validate_rendezvous_server_input(server_addr)?;
+    if let Ok(sock) = clean.parse::<SocketAddr>() {
+        if sock.port() == 0 || sock.ip().is_unspecified() || sock.ip().is_multicast() {
+            return Err(
+                "Refusing unspecified, multicast, or zero-port rendezvous address.".to_string(),
+            );
+        }
+        return Ok(sock);
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host(&clean),
+    )
+    .await
+    .map_err(|_| "Rendezvous DNS lookup timed out.".to_string())?
+    .map_err(|e| format!("Rendezvous DNS lookup failed: {e}"))?
+    .find(|addr| addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast());
+    resolved.ok_or_else(|| "Unable to resolve a usable rendezvous host address.".to_string())
+}
+
+#[tauri::command]
+async fn announce_rendezvous(
+    state: State<'_, AppState>,
+    server_addr: String,
+    author_id: String,
+    direct_addrs: Vec<String>,
+    room_tags: Vec<String>,
+    ttl_ms: Option<u64>,
+) -> Result<SignedPeerAnnouncement, String> {
+    validate_identifier(&author_id, "Author ID")?;
+    let resolved = resolve_rendezvous_addr(&server_addr).await?;
+    let (live_addrs, live_relays) = {
+        let guard = state.p2p_mesh.read().await;
+        if let Some(handle) = guard.as_ref() {
+            (handle.local_direct_addrs(), handle.local_relay_urls())
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    };
+    let combined_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .chain(live_addrs.iter())
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let sanitized_addrs: Vec<String> = collect_valid_direct_addrs(combined_raw)
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
+    let relay_url = {
+        let cfg = state.p2p_relay_config.read().await;
+        match cfg.mode {
+            RelayConfigMode::Disabled => None,
+            RelayConfigMode::Custom => cfg
+                .custom_relay_urls
+                .first()
+                .cloned()
+                .or_else(|| live_relays.into_iter().next()),
+            RelayConfigMode::DefaultPublic => live_relays.into_iter().next(),
+        }
+    };
+    let mut p2p_seed = copy_unlocked_p2p_secret(&state)?;
+    let mut rnd = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let nonce = hex::encode(rnd);
+    let issued_at = unix_now_ms().max(0) as u64;
+    let sign_res = SignedPeerAnnouncement::sign_new_with_seed(
+        &p2p_seed,
+        author_id,
+        relay_url,
+        sanitized_addrs,
+        room_tags.into_iter().take(16).collect(),
+        issued_at,
+        ttl_ms.unwrap_or(180_000),
+        nonce,
+    );
+    p2p_seed.zeroize();
+    let ann = sign_res.map_err(|e| e.to_string())?;
+    RendezvousClient::new(resolved)
+        .announce(&ann)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ann)
+}
+
+#[tauri::command]
+async fn lookup_rendezvous_peer(
+    server_addr: String,
+    endpoint_id: String,
+) -> Result<Option<SignedPeerAnnouncement>, String> {
+    let resolved = resolve_rendezvous_addr(&server_addr).await?;
+    RendezvousClient::new(resolved)
+        .lookup_peer(endpoint_id.trim())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn lookup_rendezvous_room(
+    server_addr: String,
+    room_tag: String,
+) -> Result<Vec<SignedPeerAnnouncement>, String> {
+    let resolved = resolve_rendezvous_addr(&server_addr).await?;
+    RendezvousClient::new(resolved)
+        .lookup_room_tag(room_tag.trim())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn notify_network_changed(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let (direct_addrs, relay_urls) = if let Some(handle) = state.p2p_mesh.read().await.as_ref() {
+        handle.reset_paths_on_network_change().await;
+        (handle.local_direct_addrs(), handle.local_relay_urls())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let _ = app.emit(
+        "devchat://network-changed",
+        serde_json::json!({
+            "interfaces": enumerate_lan_interfaces(),
+            "directAddrs": direct_addrs,
+            "relayUrls": relay_urls,
+        }),
+    );
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -803,7 +1140,13 @@ async fn run_authenticated_cli_bridge(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path = default_db_path();
-    let p2p_secret_key = load_or_create_p2p_secret_key(&db_path);
+    let (p2p_key_opt, p2p_key_copy, initial_vault_error) = match load_or_create_p2p_secret_key(&db_path) {
+        Ok(secret) => {
+            let copy = secret.0;
+            (Some(secret), Some(copy), None)
+        }
+        Err(err) => (None, None, Some(err)),
+    };
     let store = LocalStore::open(&db_path)
         .map_err(|e| format!("Failed to open protected local database: {e}"));
 
@@ -815,6 +1158,8 @@ pub fn run() {
     let bulk_tcp_setup = Arc::clone(&bulk_tcp);
     let p2p_mesh = Arc::new(RwLock::new(None));
     let p2p_mesh_setup = Arc::clone(&p2p_mesh);
+    let p2p_mesh_error = Arc::new(RwLock::new(None));
+    let p2p_mesh_error_setup = Arc::clone(&p2p_mesh_error);
     let p2p_relay_config = Arc::new(RwLock::new(RelayConfig::default()));
     let peer_relay = Arc::new(PeerRelayService::new(false, cfg!(target_os = "android")));
     let connection_registry = Arc::new(ConnectionRegistry::default());
@@ -827,11 +1172,13 @@ pub fn run() {
         .manage(AppState {
             store: Mutex::new(store),
             db_path,
+            vault_error: Mutex::new(initial_vault_error.clone()),
             lan_mesh,
             lan_mesh_error,
             bulk_tcp,
             p2p_mesh,
-            p2p_secret_key,
+            p2p_mesh_error,
+            p2p_secret_key: Mutex::new(p2p_key_opt),
             p2p_relay_config,
             peer_relay,
             connection_registry,
@@ -839,31 +1186,29 @@ pub fn run() {
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
-            let p2p_app_handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(handle) = IrohMeshHandle::start(
-                    Some(p2p_secret_key),
-                    RelayConfig::default(),
-                    reg_setup,
-                    move |pkt| {
-                        let _ = p2p_app_handle.emit(
-                            "devchat://p2p-packet",
-                            IncomingP2pEvent {
-                                packet_json: pkt.packet_json,
-                                sender_endpoint_id: pkt.sender_endpoint_id,
-                                lane: pkt.lane,
-                                path_kind: pkt.path_kind,
-                                source_addr: pkt.source_addr,
-                            },
-                        );
-                    },
-                )
-                .await
-                {
-                    let mut guard = p2p_mesh_setup.write().await;
-                    *guard = Some(handle);
-                }
-            });
+            if let Some(key_bytes) = p2p_key_copy {
+                let p2p_app_handle = app_handle.clone();
+                let p2p_err_handle = Arc::clone(&p2p_mesh_error_setup);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = start_p2p_mesh_with_key(
+                        p2p_app_handle,
+                        p2p_mesh_setup,
+                        p2p_err_handle.clone(),
+                        reg_setup,
+                        RelayConfig::default(),
+                        key_bytes,
+                    )
+                    .await
+                    {
+                        *p2p_err_handle.write().await = Some(err);
+                    }
+                });
+            } else if let Some(vault_err) = initial_vault_error {
+                let p2p_err_handle = Arc::clone(&p2p_mesh_error_setup);
+                tauri::async_runtime::spawn(async move {
+                    *p2p_err_handle.write().await = Some(vault_err);
+                });
+            }
             #[cfg(not(target_os = "android"))]
             {
                 let cli_app_handle = app_handle.clone();
@@ -935,7 +1280,11 @@ pub fn run() {
             configure_p2p_relay,
             sync_peer_relay_room_members,
             take_cli_staged_file,
-            validate_localhost_share
+            validate_localhost_share,
+            announce_rendezvous,
+            lookup_rendezvous_peer,
+            lookup_rendezvous_room,
+            notify_network_changed
         ])
         .run(tauri::generate_context!())
         .expect("error while running DevChat Windows desktop application");
@@ -1022,5 +1371,64 @@ mod tests {
         assert!(validate_lan_udp_target("192.168.1.42:0").is_err());
         assert!(validate_outbound_bulk_tcp_json(r#"{"type":"file_chunk","chunkIndex":1}"#).is_ok());
         assert!(validate_outbound_bulk_tcp_json(r#"{"type":"data","body":"hi"}"#).is_err());
+    }
+
+    #[test]
+    fn validates_rendezvous_server_input_and_relay_config() {
+        assert_eq!(
+            validate_rendezvous_server_input("192.168.1.10:8787").unwrap(),
+            "192.168.1.10:8787"
+        );
+        assert!(validate_rendezvous_server_input("rendezvous.devchat.example:8787").is_ok());
+        assert!(validate_rendezvous_server_input("no-port").is_err());
+        assert!(validate_rendezvous_server_input("https://host:8787/path").is_err());
+        assert!(validate_rendezvous_server_input("bad\nhost:8787").is_err());
+
+        assert!(validate_relay_config(&RelayConfig::default()).is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_err());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec!["https://relay.example.com".to_string()],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn preserves_corrupted_p2p_key_and_roundtrips_valid_dpapi_key() {
+        let unique = format!(
+            "devchat-win-p2p-key-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let db_path = dir.join("devchat.db");
+        let key_path = dir.join("devchat_p2p.key");
+        let sentinel = b"corrupted-or-unsealable-key-bytes".to_vec();
+        std::fs::write(&key_path, &sentinel).expect("write sentinel sealed key");
+
+        let res = load_or_create_p2p_secret_key(&db_path);
+        assert!(res.is_err(), "corrupted key must fail instead of returning ephemeral key");
+        assert_eq!(
+            std::fs::read(&key_path).expect("sealed key file preserved"),
+            sentinel
+        );
+        assert!(!dir.join("devchat_p2p.key.tmp").exists());
+
+        if platform_default_vault().is_os_backed() {
+            let clean_dir = dir.join("clean");
+            let clean_db = clean_dir.join("devchat.db");
+            let created = load_or_create_p2p_secret_key(&clean_db).expect("creates sealed key");
+            let reloaded = load_or_create_p2p_secret_key(&clean_db).expect("reloads sealed key");
+            assert_eq!(created.0, reloaded.0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

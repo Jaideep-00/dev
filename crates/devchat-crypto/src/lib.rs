@@ -306,6 +306,12 @@ pub fn sign_ed25519_bytes(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     signing.sign(message).to_bytes()
 }
 
+pub fn ed25519_public_key_from_seed(secret_key: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(secret_key)
+        .verifying_key()
+        .to_bytes()
+}
+
 pub fn verify_ed25519_bytes(
     public_key: &[u8; 32],
     message: &[u8],

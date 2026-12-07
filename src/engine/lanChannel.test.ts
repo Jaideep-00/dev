@@ -762,4 +762,60 @@ describe('lanChannel - Bug 2 BrowserLanMesh transport accuracy', () => {
       expect(afterClose.transports).toEqual({ broadcastChannel: false });
     }
   });
+
+  it('validates hello directAddrs bounds and propagates directAddrs through sendP2p', async () => {
+    const baseHello = {
+      type: 'hello' as const,
+      senderId: 'author1',
+      displayName: 'Alice',
+      roomIds: ['room1'],
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      endpointId: 'a'.repeat(64),
+      relayUrl: 'https://relay.devchat.example',
+    };
+    expect(
+      validateLanWirePacket({
+        ...baseHello,
+        directAddrs: ['203.0.113.10:41739', '192.168.1.42:41739'],
+      }),
+    ).toBe(true);
+    expect(
+      validateLanWirePacket({
+        ...baseHello,
+        directAddrs: Array.from({ length: 9 }, (_, i) => `192.168.1.${i + 1}:41739`),
+      }),
+    ).toBe(false);
+    expect(
+      validateLanWirePacket({
+        ...baseHello,
+        directAddrs: ['192.168.1.42:41739\nbad'],
+      }),
+    ).toBe(false);
+
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(true);
+    vi.spyOn(tauriBridge, 'subscribeNativeLanPackets').mockResolvedValue(null);
+    const sendNativeSpy = vi
+      .spyOn(tauriBridge, 'sendNativeP2pPacket')
+      .mockResolvedValue({ ok: true, pathKind: 'direct_ipv4' });
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.sendP2p({
+      authorId: 'peer1',
+      endpointId: 'b'.repeat(64),
+      directAddrs: ['203.0.113.15:41739', '192.168.1.55:41739'],
+      relayUrl: 'https://relay.devchat.example',
+      lane: 'control',
+      packet: validPacket,
+    });
+    mesh.close();
+
+    expect(res.ok).toBe(true);
+    expect(sendNativeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        endpointId: 'b'.repeat(64),
+        directAddrs: ['203.0.113.15:41739', '192.168.1.55:41739'],
+        relayUrl: 'https://relay.devchat.example',
+      }),
+    );
+  });
 });

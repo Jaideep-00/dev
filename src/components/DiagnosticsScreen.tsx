@@ -69,8 +69,11 @@ interface DiagnosticsScreenProps {
   allPeersOffline: boolean;
   resourceProfile?: ResourceProfile;
   peerSnapshots?: PeerTransportSnapshot[];
+  rendezvousServer?: string;
+  rendezvousStatus?: string | null;
   onChangeResourceProfile?: (next: ResourceProfile) => void;
   onConfigureRelay?: (cfg: RelayConfig) => Promise<string | null>;
+  onConfigureRendezvous?: (serverHostPort: string) => Promise<{ ok: boolean; error?: string }>;
   onBack: () => void;
   onRestoreIdentity: (identity: LocalIdentity) => void;
   onCycleDiscoveryStage: () => void;
@@ -93,8 +96,11 @@ export function DiagnosticsScreen({
   allPeersOffline,
   resourceProfile = 'good_network',
   peerSnapshots = [],
+  rendezvousServer = '',
+  rendezvousStatus = null,
   onChangeResourceProfile,
   onConfigureRelay,
+  onConfigureRendezvous,
   onRestoreIdentity,
   onCycleDiscoveryStage,
   onToggleAllPeersOffline,
@@ -113,9 +119,15 @@ export function DiagnosticsScreen({
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [importPassphrase, setImportPassphrase] = useState('');
   const [customRelayUrl, setCustomRelayUrl] = useState('');
-  const [relayModeInput, setRelayModeInput] = useState<RelayConfigMode>('disabled');
+  const [relayModeInput, setRelayModeInput] = useState<RelayConfigMode>('default_public');
   const [savingRelay, setSavingRelay] = useState(false);
+  const [rendezvousInput, setRendezvousInput] = useState(rendezvousServer);
+  const [savingRendezvous, setSavingRendezvous] = useState(false);
   const backupFileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setRendezvousInput(rendezvousServer);
+  }, [rendezvousServer]);
 
   useEffect(() => {
     let cancelled = false;
@@ -765,11 +777,25 @@ export function DiagnosticsScreen({
                           };
                           void onConfigureRelay(cfg)
                             .then((eid) => {
+                              setLastNotice(
+                                eid
+                                  ? {
+                                      kind: 'ok',
+                                      text: `Updated P2P relay mode (${relayModeInput}).`,
+                                    }
+                                  : {
+                                      kind: 'err',
+                                      text: `Failed to apply P2P relay mode (${relayModeInput}). Check custom HTTPS relay URL.`,
+                                    },
+                              );
+                            })
+                            .catch((err) => {
                               setLastNotice({
-                                kind: 'ok',
-                                text: eid
-                                  ? `Updated P2P relay mode (${relayModeInput}).`
-                                  : `Relay mode updated (${relayModeInput}).`,
+                                kind: 'err',
+                                text:
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to configure P2P relay.',
                               });
                             })
                             .finally(() => setSavingRelay(false));
@@ -779,6 +805,62 @@ export function DiagnosticsScreen({
                       >
                         {savingRelay ? 'Applying…' : 'Apply relay'}
                       </button>
+                    </div>
+                  )}
+                  {nativeInfo?.p2pError && (
+                    <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
+                      P2P error: {nativeInfo.p2pError}
+                    </div>
+                  )}
+                  {nativeInfo?.directAddrs && nativeInfo.directAddrs.length > 0 && (
+                    <div className="text-[11px] font-mono break-all" style={{ color: 'var(--muted)' }}>
+                      Direct endpoints: {nativeInfo.directAddrs.join(', ')}
+                    </div>
+                  )}
+                  {onConfigureRendezvous && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        aria-label="Rendezvous server host:port"
+                        value={rendezvousInput}
+                        onChange={(e) => setRendezvousInput(e.target.value)}
+                        placeholder="rendezvous.example.com:8787 (optional)"
+                        className="flex-1 min-w-[200px] h-8 px-2.5 rounded-[6px] border font-mono text-xs"
+                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                      />
+                      <button
+                        type="button"
+                        disabled={savingRendezvous}
+                        onClick={() => {
+                          setSavingRendezvous(true);
+                          void onConfigureRendezvous(rendezvousInput.trim())
+                            .then((res) => {
+                              setLastNotice(
+                                res.ok
+                                  ? {
+                                      kind: 'ok',
+                                      text: rendezvousInput.trim()
+                                        ? `Rendezvous directory configured (${rendezvousInput.trim()}).`
+                                        : 'Cleared rendezvous directory address.',
+                                    }
+                                  : {
+                                      kind: 'err',
+                                      text: res.error ?? 'Invalid rendezvous server host:port.',
+                                    },
+                              );
+                            })
+                            .finally(() => setSavingRendezvous(false));
+                        }}
+                        className="h-8 px-3 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                      >
+                        {savingRendezvous ? 'Saving…' : 'Save directory'}
+                      </button>
+                    </div>
+                  )}
+                  {rendezvousStatus && (
+                    <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                      Rendezvous: {rendezvousStatus}
                     </div>
                   )}
                 </div>

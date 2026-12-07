@@ -1,11 +1,23 @@
-import { parsePublicKeyFingerprint } from './crypto';
+import {
+  computePublicKeyFingerprint,
+  parsePublicKeyFingerprint,
+  signPayload,
+  verifyPayload,
+} from './crypto';
 import { formatGroupedCode, parseJoinCode } from './joinCode';
+
+export const QR_INVITE_DEFAULT_TTL_MS = 15 * 60_000;
+export const QR_INVITE_MAX_TTL_MS = 7 * 24 * 60 * 60_000;
+const MAX_QR_INVITE_URI_LEN = 900;
 
 export interface RoomInvitePayload {
   uri: string;
+  protocolVersion?: 1 | 2;
   canonicalCode: string;
   groupedCode: string;
   hostFingerprint: string;
+  inviterName?: string;
+  expiresAtMs?: number;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
@@ -13,9 +25,14 @@ export interface RoomInvitePayload {
 }
 
 export interface ParsedRoomInvite {
+  protocolVersion: 1 | 2;
   canonicalCode: string;
   groupedCode: string;
   hostFingerprint: string | null;
+  inviterName?: string;
+  expiresAtMs?: number;
+  signatureValid?: boolean;
+  inviterPublicKeyJwk?: JsonWebKey;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
@@ -24,6 +41,67 @@ export interface ParsedRoomInvite {
 }
 
 const FORBIDDEN_SECRET_FIELDS = ['keyBase64', 'roomKey', 'privateKeyJwk', '"keys"', '&keys='];
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(b64u: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]{4,512}$/.test(b64u)) return null;
+  try {
+    const pad = b64u.length % 4 === 0 ? '' : '='.repeat(4 - (b64u.length % 4));
+    const bin = atob(b64u.replace(/-/g, '+').replace(/_/g, '/') + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function canonicalSignedQrPayload(params: {
+  protocolVersion: 2;
+  canonicalCode: string;
+  hostFingerprint: string;
+  inviterName: string;
+  expiresAtMs: number;
+  roomName?: string;
+  hostAddr?: string;
+  hostEndpointId?: string;
+  hostRelayUrl?: string;
+}): string {
+  return `devchat:qr-invite:v2:${JSON.stringify([
+    params.protocolVersion,
+    params.canonicalCode,
+    params.hostFingerprint,
+    params.inviterName,
+    params.expiresAtMs,
+    params.roomName ?? '',
+    params.hostAddr ?? '',
+    params.hostEndpointId ?? '',
+    params.hostRelayUrl ?? '',
+  ])}`;
+}
 
 function cleanSafeText(raw: string | null, maxLen: number): string | undefined {
   if (!raw) return undefined;
@@ -108,6 +186,7 @@ export function createRoomInviteUri(params: {
 
   return {
     uri: `devchat://join?${query.toString()}`,
+    protocolVersion: 1,
     canonicalCode: parsedCode.canonical,
     groupedCode: parsedCode.grouped,
     hostFingerprint: fp,
@@ -119,17 +198,103 @@ export function createRoomInviteUri(params: {
 }
 
 /**
- * Parses and strictly validates an invite QR URI (`devchat://join?...`) or plain join code.
- * Rejects URLs containing plaintext key fields, unsupported schemes, or invalid codes/fingerprints.
+ * Builds a signed v2 `devchat://join?...` invitation URI containing the join code,
+ * protocol version, expiry timestamp, inviter identity, host SHA-256 fingerprint,
+ * and ECDSA P-256 signature. Never embeds plaintext room keys or private keys.
  */
-export function parseRoomInviteInput(rawInput: string):
-  | { ok: true; invite: ParsedRoomInvite }
-  | { ok: false; error: string } {
+export async function createSignedRoomInviteUri(params: {
+  joinCode: string;
+  hostFingerprint: string;
+  hostPublicKeyJwk: JsonWebKey;
+  hostPrivateKeyJwk: JsonWebKey;
+  inviterName: string;
+  expiresAtMs?: number;
+  roomName?: string;
+  hostAddr?: string;
+  hostEndpointId?: string;
+  hostRelayUrl?: string;
+}): Promise<RoomInvitePayload & { protocolVersion: 2; inviterName: string; expiresAtMs: number }> {
+  const parsedCode = parseJoinCode(params.joinCode);
+  if (!parsedCode.ok) {
+    throw new Error(parsedCode.error);
+  }
+  const fp = parsePublicKeyFingerprint(params.hostFingerprint);
+  if (!fp) {
+    throw new Error('Valid 64-character host public-key fingerprint is required.');
+  }
+  const computedFp = await computePublicKeyFingerprint(params.hostPublicKeyJwk);
+  if (computedFp !== fp) {
+    throw new Error('Host public key does not match host fingerprint.');
+  }
+  const inviterName = cleanSafeText(params.inviterName, 24) ?? 'Host';
+  const now = Date.now();
+  const rawExp = params.expiresAtMs ?? now + QR_INVITE_DEFAULT_TTL_MS;
+  if (!Number.isSafeInteger(rawExp) || rawExp <= now || rawExp - now > QR_INVITE_MAX_TTL_MS) {
+    throw new Error('QR invite expiry timestamp is out of bounds.');
+  }
+
+  const safeName = cleanSafeText(params.roomName ?? null, 24);
+  const safeAddr = validateSafeHostAddr(params.hostAddr ?? null);
+  const safeEid = validateSafeEndpointId(params.hostEndpointId);
+  const safeRelay = validateSafeRelayUrl(params.hostRelayUrl);
+
+  const canonical = canonicalSignedQrPayload({
+    protocolVersion: 2,
+    canonicalCode: parsedCode.canonical,
+    hostFingerprint: fp,
+    inviterName,
+    expiresAtMs: rawExp,
+    roomName: safeName,
+    hostAddr: safeAddr,
+    hostEndpointId: safeEid,
+    hostRelayUrl: safeRelay,
+  });
+  const sigHex = await signPayload(params.hostPrivateKeyJwk, canonical);
+  const sigB64u = bytesToBase64Url(hexToBytes(sigHex));
+
+  const query = new URLSearchParams();
+  query.set('v', '2');
+  query.set('code', parsedCode.grouped);
+  query.set('fp', fp);
+  query.set('inv', inviterName);
+  query.set('exp', String(rawExp));
+  query.set('px', params.hostPublicKeyJwk.x!);
+  query.set('py', params.hostPublicKeyJwk.y!);
+  query.set('sig', sigB64u);
+  if (safeName) query.set('name', safeName);
+  if (safeAddr) query.set('addr', safeAddr);
+  if (safeEid) query.set('eid', safeEid);
+  if (safeRelay) query.set('relay', safeRelay);
+
+  return {
+    uri: `devchat://join?${query.toString()}`,
+    protocolVersion: 2,
+    canonicalCode: parsedCode.canonical,
+    groupedCode: parsedCode.grouped,
+    hostFingerprint: fp,
+    inviterName,
+    expiresAtMs: rawExp,
+    ...(safeName ? { roomName: safeName } : {}),
+    ...(safeAddr ? { hostAddr: safeAddr } : {}),
+    ...(safeEid ? { hostEndpointId: safeEid } : {}),
+    ...(safeRelay ? { hostRelayUrl: safeRelay } : {}),
+  };
+}
+
+/**
+ * Parses and strictly validates an invite QR URI (`devchat://join?...`) or plain join code.
+ * Rejects URLs containing plaintext key fields, unsupported versions/schemes, expired invites,
+ * or invalid codes/fingerprints.
+ */
+export function parseRoomInviteInput(
+  rawInput: string,
+  nowMs: number = Date.now(),
+): { ok: true; invite: ParsedRoomInvite } | { ok: false; error: string } {
   if (typeof rawInput !== 'string') {
     return { ok: false, error: 'Invite payload must be text.' };
   }
   const trimmed = rawInput.trim();
-  if (!trimmed || trimmed.length > 512) {
+  if (!trimmed || trimmed.length > MAX_QR_INVITE_URI_LEN) {
     return { ok: false, error: 'Invite payload is empty or exceeds maximum length.' };
   }
 
@@ -153,6 +318,12 @@ export function parseRoomInviteInput(rawInput: string):
     if (target !== 'join' && target !== 'join/') {
       return { ok: false, error: 'Unsupported devchat:// invite path; expected devchat://join.' };
     }
+    const rawVersion = url.searchParams.get('v');
+    if (rawVersion !== null && rawVersion !== '1' && rawVersion !== '2') {
+      return { ok: false, error: `Unsupported DevChat QR invitation version (${rawVersion}).` };
+    }
+    const protocolVersion: 1 | 2 = rawVersion === '2' ? 2 : 1;
+
     const rawCode = url.searchParams.get('code') ?? '';
     const parsedCode = parseJoinCode(rawCode);
     if (!parsedCode.ok) {
@@ -171,12 +342,57 @@ export function parseRoomInviteInput(rawInput: string):
       }
     }
 
+    const inviterName = cleanSafeText(url.searchParams.get('inv'), 48);
+    const rawExp = url.searchParams.get('exp');
+    let expiresAtMs: number | undefined;
+    if (rawExp !== null && rawExp.trim() !== '') {
+      const parsedExp = Number(rawExp);
+      if (!Number.isSafeInteger(parsedExp) || parsedExp <= 0) {
+        return { ok: false, error: 'Malformed expiry timestamp in QR invite.' };
+      }
+      if (parsedExp <= nowMs) {
+        return { ok: false, error: 'QR invitation has expired. Ask the host for a fresh invite.' };
+      }
+      if (parsedExp - nowMs > QR_INVITE_MAX_TTL_MS) {
+        return { ok: false, error: 'QR invitation expiry exceeds allowed maximum lifetime.' };
+      }
+      expiresAtMs = parsedExp;
+    }
+
+    let inviterPublicKeyJwk: JsonWebKey | undefined;
+    if (protocolVersion === 2) {
+      if (!fp) {
+        return { ok: false, error: 'Signed v2 QR invite is missing host fingerprint.' };
+      }
+      if (!inviterName) {
+        return { ok: false, error: 'Signed v2 QR invite is missing inviter identity.' };
+      }
+      if (expiresAtMs === undefined) {
+        return { ok: false, error: 'Signed v2 QR invite is missing expiry timestamp.' };
+      }
+      const px = url.searchParams.get('px') ?? '';
+      const py = url.searchParams.get('py') ?? '';
+      const sig = url.searchParams.get('sig') ?? '';
+      if (!/^[A-Za-z0-9_-]{40,48}$/.test(px) || !/^[A-Za-z0-9_-]{40,48}$/.test(py)) {
+        return { ok: false, error: 'Signed v2 QR invite has malformed host public key coordinates.' };
+      }
+      const sigBytes = base64UrlToBytes(sig);
+      if (!sigBytes || sigBytes.length !== 64) {
+        return { ok: false, error: 'Signed v2 QR invite is missing a valid 64-byte ECDSA signature.' };
+      }
+      inviterPublicKeyJwk = { kty: 'EC', crv: 'P-256', x: px, y: py };
+    }
+
     return {
       ok: true,
       invite: {
+        protocolVersion,
         canonicalCode: parsedCode.canonical,
         groupedCode: parsedCode.grouped,
         hostFingerprint: fp,
+        inviterName,
+        expiresAtMs,
+        ...(inviterPublicKeyJwk ? { inviterPublicKeyJwk } : {}),
         roomName: cleanSafeText(url.searchParams.get('name'), 48),
         hostAddr: validateSafeHostAddr(url.searchParams.get('addr')),
         hostEndpointId: validateSafeEndpointId(url.searchParams.get('eid')),
@@ -197,10 +413,70 @@ export function parseRoomInviteInput(rawInput: string):
   return {
     ok: true,
     invite: {
+      protocolVersion: 1,
       canonicalCode: codeOnly.canonical,
       groupedCode: formatGroupedCode(codeOnly.canonical),
       hostFingerprint: null,
       fromQrUri: false,
+    },
+  };
+}
+
+/**
+ * Full async validation of a QR invite URI or join code: validates syntax, version,
+ * expiry, host key fingerprint consistency, and ECDSA P-256 signature for v2 invites.
+ */
+export async function verifyAndParseRoomInviteInput(
+  rawInput: string,
+  nowMs: number = Date.now(),
+): Promise<{ ok: true; invite: ParsedRoomInvite } | { ok: false; error: string }> {
+  const parsed = parseRoomInviteInput(rawInput, nowMs);
+  if (!parsed.ok) return parsed;
+  if (parsed.invite.protocolVersion !== 2) {
+    return parsed;
+  }
+
+  const inv = parsed.invite;
+  if (!inv.inviterPublicKeyJwk || !inv.hostFingerprint || !inv.inviterName || !inv.expiresAtMs) {
+    return { ok: false, error: 'Incomplete signed v2 QR invitation fields.' };
+  }
+
+  let computedFp: string;
+  try {
+    computedFp = await computePublicKeyFingerprint(inv.inviterPublicKeyJwk);
+  } catch {
+    return { ok: false, error: 'Invalid inviter public key in QR invitation.' };
+  }
+  if (computedFp !== inv.hostFingerprint) {
+    return { ok: false, error: 'Forged QR invite: inviter key does not match host fingerprint.' };
+  }
+
+  const url = new URL(rawInput.trim());
+  const sigBytes = base64UrlToBytes(url.searchParams.get('sig') ?? '');
+  if (!sigBytes || sigBytes.length !== 64) {
+    return { ok: false, error: 'Malformed QR invitation signature.' };
+  }
+  const canonical = canonicalSignedQrPayload({
+    protocolVersion: 2,
+    canonicalCode: inv.canonicalCode,
+    hostFingerprint: inv.hostFingerprint,
+    inviterName: inv.inviterName,
+    expiresAtMs: inv.expiresAtMs,
+    roomName: inv.roomName,
+    hostAddr: inv.hostAddr,
+    hostEndpointId: inv.hostEndpointId,
+    hostRelayUrl: inv.hostRelayUrl,
+  });
+  const sigOk = await verifyPayload(inv.inviterPublicKeyJwk, canonical, bytesToHex(sigBytes));
+  if (!sigOk) {
+    return { ok: false, error: 'Forged QR invite: signature verification failed.' };
+  }
+
+  return {
+    ok: true,
+    invite: {
+      ...inv,
+      signatureValid: true,
     },
   };
 }
@@ -233,6 +509,12 @@ const QR_M_SPECS: QrVersionSpec[] = [
   { version: 12, maxBytes: 287, ecPerBlock: 22, blocks: [[6, 36], [2, 37]], alignment: [6, 32, 58] },
   { version: 13, maxBytes: 331, ecPerBlock: 22, blocks: [[8, 37], [1, 38]], alignment: [6, 34, 62] },
   { version: 14, maxBytes: 362, ecPerBlock: 24, blocks: [[4, 40], [5, 41]], alignment: [6, 26, 46, 66] },
+  { version: 15, maxBytes: 412, ecPerBlock: 24, blocks: [[5, 41], [5, 42]], alignment: [6, 26, 48, 70] },
+  { version: 16, maxBytes: 450, ecPerBlock: 28, blocks: [[7, 45], [3, 46]], alignment: [6, 26, 50, 74] },
+  { version: 17, maxBytes: 504, ecPerBlock: 28, blocks: [[10, 46], [1, 47]], alignment: [6, 30, 54, 78] },
+  { version: 18, maxBytes: 560, ecPerBlock: 26, blocks: [[9, 43], [4, 44]], alignment: [6, 30, 56, 82] },
+  { version: 19, maxBytes: 624, ecPerBlock: 26, blocks: [[3, 44], [11, 45]], alignment: [6, 30, 58, 86] },
+  { version: 20, maxBytes: 666, ecPerBlock: 26, blocks: [[3, 41], [13, 42]], alignment: [6, 34, 62, 90] },
 ];
 
 const GF_EXP = new Uint8Array(512);

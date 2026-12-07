@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -18,12 +19,13 @@ import {
   type TransferProgressView,
 } from '../engine/fileTransfer';
 import { isValidGitHubRepoUrl } from '../engine/lanChannel';
-import { createRoomInviteUri } from '../engine/qrInvite';
+import { createRoomInviteUri, createSignedRoomInviteUri } from '../engine/qrInvite';
 import { formatBytes, formatEta, formatTransferSpeed, sanitizeWindowsFilename } from '../engine/safety';
 import { inspectGitDiffOrPatch, scanForSensitiveSecrets } from '../engine/standoutFeatures';
 import {
   FILE_CHUNK_RAW_BYTES,
   type AuthorId,
+  type LocalIdentity,
   type Member,
   type Message,
   type RoomData,
@@ -44,6 +46,7 @@ interface RightContextPanelProps {
   tab: 'info' | 'pins' | 'files';
   room: RoomData;
   selfId: AuthorId;
+  selfIdentity?: LocalIdentity | null;
   selfListenAddr: string;
   selfListenStatus?: string;
   selfEndpointId?: string | null;
@@ -80,6 +83,7 @@ export function RightContextPanel({
   tab,
   room,
   selfId,
+  selfIdentity = null,
   selfListenAddr,
   selfListenStatus,
   selfEndpointId,
@@ -113,6 +117,45 @@ export function RightContextPanel({
 }: RightContextPanelProps) {
   const members = Object.values(room.members);
   const activeMembersList = members.filter((m) => m.status === 'active');
+  const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (!room.inviteActive || inviteSecondsRemaining <= 0 || !hostFingerprint || !selfIdentity) {
+      setSignedQrUri(null);
+      return;
+    }
+    void createSignedRoomInviteUri({
+      joinCode: room.joinCode,
+      hostFingerprint,
+      hostPublicKeyJwk: selfIdentity.publicKeyJwk,
+      hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
+      inviterName: selfIdentity.displayName,
+      expiresAtMs: Date.now() + Math.max(60_000, inviteSecondsRemaining * 1000),
+      roomName: room.name,
+      hostAddr: selfListenAddr,
+      hostEndpointId: selfEndpointId ?? undefined,
+      hostRelayUrl: selfRelayUrl ?? undefined,
+    })
+      .then((res) => {
+        if (!cancelled) setSignedQrUri(res.uri);
+      })
+      .catch(() => {
+        if (!cancelled) setSignedQrUri(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    room.inviteActive,
+    room.joinCode,
+    room.name,
+    hostFingerprint,
+    selfIdentity,
+    selfListenAddr,
+    selfEndpointId,
+    selfRelayUrl,
+    inviteSecondsRemaining,
+  ]);
   const roomTasks = pinnedTasks.filter((t) => t.roomId === room.roomId);
   const fileMessages = orderedMessages.filter((m) => m.kind.type === 'file_offer').reverse();
   const selectedFileMsg = selectedFileId
@@ -582,17 +625,19 @@ export function RightContextPanel({
                   </div>
                   {hostFingerprint && (() => {
                     try {
-                      const qr = createRoomInviteUri({
-                        joinCode: room.joinCode,
-                        hostFingerprint,
-                        roomName: room.name,
-                        hostAddr: selfListenAddr,
-                        hostEndpointId: selfEndpointId ?? undefined,
-                        hostRelayUrl: selfRelayUrl ?? undefined,
-                      });
+                      const qrUri =
+                        signedQrUri ??
+                        createRoomInviteUri({
+                          joinCode: room.joinCode,
+                          hostFingerprint,
+                          roomName: room.name,
+                          hostAddr: selfListenAddr,
+                          hostEndpointId: selfEndpointId ?? undefined,
+                          hostRelayUrl: selfRelayUrl ?? undefined,
+                        }).uri;
                       return (
                         <div className="flex justify-center pt-1">
-                          <InviteQrCode value={qr.uri} sizePx={128} />
+                          <InviteQrCode value={qrUri} sizePx={128} />
                         </div>
                       );
                     } catch {

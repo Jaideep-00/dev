@@ -156,6 +156,7 @@ import {
 } from './engine/seed';
 import {
   announceNativeRendezvous,
+  checkNativeRendezvousHealth,
   clearNativeWorkspace,
   configureNativeP2pRelay,
   deleteNativeRoomFts,
@@ -191,6 +192,7 @@ import {
   PeerEndpointDirectory,
   RENDEZVOUS_DEFAULT_TTL_MS,
   deriveBlindedRoomTag,
+  getConfiguredDefaultRendezvousEndpoint,
   sanitizeDirectSocketAddrs,
   validateRendezvousServerHostPort,
 } from './engine/rendezvous';
@@ -835,7 +837,8 @@ export default function App() {
             void configureNativeP2pRelay(restoredRelay);
           }
           const restoredRendezvous =
-            validateRendezvousServerHostPort(reconciled.workspace.rendezvousServer ?? '') ?? '';
+            validateRendezvousServerHostPort(reconciled.workspace.rendezvousServer ?? '') ??
+            getConfiguredDefaultRendezvousEndpoint();
           setRendezvousServer(restoredRendezvous);
           setIdentity({
             ...reconciled.workspace.identity,
@@ -1178,7 +1181,15 @@ export default function App() {
       getNativeRuntimeInfo(),
       listNativeWindowsAdapters(),
     ]);
-    if (info) setNativeRuntimeInfo(info);
+    if (info) {
+      setNativeRuntimeInfo(info);
+      if (!stateRef.current.rendezvousServer && info.defaultRendezvousServer) {
+        const validated = validateRendezvousServerHostPort(info.defaultRendezvousServer);
+        if (validated) {
+          setRendezvousServer(validated);
+        }
+      }
+    }
     if (adapters) {
       setNativeAdapters(adapters);
       const sig = `${info?.lanIp ?? ''}|${adapters.map((a) => `${a.name}:${a.ipv4}:${a.isUp}`).join(',')}`;
@@ -1293,6 +1304,32 @@ export default function App() {
     runRendezvousAnnounce,
     runRendezvousRoomDiscovery,
   ]);
+
+  // Announce immediately whenever endpoint becomes ready, directAddrs/relays change, or active rooms change.
+  useEffect(() => {
+    if (!ready || !identity || allPeersOffline || !isTauriRuntime()) return;
+    if (!nativeRuntimeInfo?.endpointId || !rendezvousServer) return;
+    void runRendezvousAnnounce(false);
+  }, [
+    ready,
+    identity,
+    allPeersOffline,
+    rendezvousServer,
+    nativeRuntimeInfo?.endpointId,
+    nativeRuntimeInfo?.directAddrs,
+    nativeRuntimeInfo?.relayUrls,
+    rooms,
+    runRendezvousAnnounce,
+  ]);
+
+  // Look up active room members immediately when opening or switching to a room.
+  useEffect(() => {
+    if (!ready || !identity || !activeRoomId || allPeersOffline || !isTauriRuntime()) return;
+    if (!rendezvousServer) return;
+    const active = stateRef.current.rooms[activeRoomId];
+    if (!active || active.members[identity.authorId]?.status !== 'active') return;
+    void runRendezvousRoomDiscovery([active], true);
+  }, [ready, identity, activeRoomId, allPeersOffline, rendezvousServer, runRendezvousRoomDiscovery]);
 
   useEffect(() => {
     if (
@@ -5712,8 +5749,25 @@ export default function App() {
               allPeersOffline={allPeersOffline}
               resourceProfile={resourceProfile}
               peerSnapshots={peerTransportSnapshots}
+              relayConfig={relayConfigState}
               rendezvousServer={rendezvousServer}
               rendezvousStatus={rendezvousStatus}
+              onCheckRendezvousHealth={async (serverHostPort: string) => {
+                const validated = validateRendezvousServerHostPort(serverHostPort);
+                if (!validated) {
+                  return {
+                    ok: false,
+                    error: 'Invalid TLS rendezvous host:port. Use https://host[:port] or host:port.',
+                  };
+                }
+                const res = await checkNativeRendezvousHealth(validated);
+                if (res.ok) {
+                  setRendezvousStatus(`TLS 1.2/1.3 verified (${validated})`);
+                } else {
+                  setRendezvousStatus(`TLS health check failed (${res.error})`);
+                }
+                return res;
+              }}
               onChangeResourceProfile={(nextProfile) => {
                 setResourceProfile(nextProfile);
                 if (isTauriRuntime()) {
@@ -5739,7 +5793,7 @@ export default function App() {
                 if (!validated) {
                   return {
                     ok: false,
-                    error: 'Invalid rendezvous host:port. Avoid schemes, paths, whitespace, or ports outside 1..65535.',
+                    error: 'Invalid TLS rendezvous endpoint. Use https://host[:port] or host:port (no http:// or paths).',
                   };
                 }
                 setRendezvousServer(validated);

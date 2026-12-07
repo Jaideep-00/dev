@@ -13,6 +13,8 @@ export interface PeerP2pCandidate {
   roomIds: string[];
   source: 'hello' | 'invite' | 'rendezvous';
   updatedAtMs: number;
+  lastIssuedAtMs?: number;
+  lastNonce?: string;
   expiresAtMs?: number;
 }
 
@@ -142,26 +144,80 @@ export function sanitizeDirectSocketAddrs(
   return [...publicAddrs, ...privateAddrs].slice(0, maxCount);
 }
 
-/** Validates an explicit rendezvous `host:port` setting matching Rust SSRF/input bounds. */
+/**
+ * Validates an explicit TLS rendezvous endpoint (`https://host[:port]` defaulting to 443,
+ * or `host:port` / `[ipv6]:port`), rejecting `http://`, paths, query strings, credentials,
+ * unspecified/multicast IPs, and invalid ports.
+ */
 export function validateRendezvousServerHostPort(raw: string): string | null {
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
   if (!trimmed || trimmed.length > 255) return null;
-  if (/[\s\x00-\x1f\x7f\\/?#@]/.test(trimmed) || trimmed.includes('://')) {
+  if (/[\s\x00-\x1f\x7f\\?#@]/.test(trimmed)) {
     return null;
   }
-  const colonIdx = trimmed.lastIndexOf(':');
-  if (colonIdx <= 0 || colonIdx === trimmed.length - 1) return null;
-  let host = trimmed.slice(0, colonIdx);
-  const portStr = trimmed.slice(colonIdx + 1);
-  if (host.startsWith('[') && host.endsWith(']')) {
-    host = host.slice(1, -1);
-  } else if (host.includes(':')) {
+
+  let hadHttps = false;
+  if (trimmed.startsWith('https://')) {
+    hadHttps = true;
+    trimmed = trimmed.slice('https://'.length).replace(/\/+$/, '');
+  } else if (trimmed.includes('://')) {
     return null;
   }
+
+  if (!trimmed || trimmed.includes('/')) return null;
+
+  let host = '';
+  let portStr = '';
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx <= 1) return null;
+    host = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest) {
+      if (!hadHttps) return null;
+      portStr = '443';
+    } else if (rest.startsWith(':')) {
+      portStr = rest.slice(1);
+    } else {
+      return null;
+    }
+    if (!host || host.includes('%')) return null;
+    const lower = host.toLowerCase();
+    if (lower === '::' || /^0+:0+:0+:0+:0+:0+:0+:0+$/.test(lower) || /^ff[0-9a-f]{2}:/i.test(lower)) {
+      return null;
+    }
+  } else {
+    const colonIdx = trimmed.lastIndexOf(':');
+    if (colonIdx === -1) {
+      if (!hadHttps) return null;
+      host = trimmed;
+      portStr = '443';
+    } else {
+      if (colonIdx === 0 || colonIdx === trimmed.length - 1 || trimmed.indexOf(':') !== colonIdx) {
+        return null;
+      }
+      host = trimmed.slice(0, colonIdx);
+      portStr = trimmed.slice(colonIdx + 1);
+    }
+    if (host === '0.0.0.0' || host.startsWith('224.') || host.startsWith('239.')) {
+      return null;
+    }
+  }
+
   if (!host || !/^\d{1,5}$/.test(portStr)) return null;
   const port = Number(portStr);
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) return null;
-  return trimmed;
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+/** Reads an explicit build-time rendezvous endpoint if supplied (never invents localhost/default). */
+export function getConfiguredDefaultRendezvousEndpoint(): string {
+  const raw =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_DEVCHAT_RENDEZVOUS_SERVER as string | undefined)
+      : undefined;
+  if (!raw) return '';
+  return validateRendezvousServerHostPort(raw) ?? '';
 }
 
 /**
@@ -171,6 +227,15 @@ export function validateRendezvousServerHostPort(raw: string): string | null {
  */
 export class PeerEndpointDirectory {
   private readonly peers = new Map<string, PeerP2pCandidate>();
+  private readonly seenNonces = new Map<string, { issuedAtMs: number; expiresAtMs: number }>();
+
+  private pruneNonces(nowMs: number): void {
+    for (const [key, meta] of this.seenNonces.entries()) {
+      if (meta.expiresAtMs <= nowMs) {
+        this.seenNonces.delete(key);
+      }
+    }
+  }
 
   upsertDirectPeer(input: {
     authorId: string;
@@ -233,6 +298,9 @@ export class PeerEndpointDirectory {
     if (!Number.isSafeInteger(ann.expiresAtMs) || ann.expiresAtMs <= nowMs) {
       return { accepted: false, reason: 'expired' };
     }
+    if (!Number.isSafeInteger(ann.issuedAtMs) || !ann.nonce || ann.nonce.length > 64) {
+      return { accepted: false, reason: 'invalid_metadata' };
+    }
     if (params.authorizedAuthors && !params.authorizedAuthors.has(ann.authorId)) {
       return { accepted: false, reason: 'unauthorized_member' };
     }
@@ -246,6 +314,28 @@ export class PeerEndpointDirectory {
       return { accepted: false, reason: 'invalid_relay_url' };
     }
 
+    this.pruneNonces(nowMs);
+    const existing = this.peers.get(ann.authorId);
+    if (
+      existing &&
+      existing.lastIssuedAtMs !== undefined &&
+      existing.endpointId === endpointId &&
+      ann.issuedAtMs < existing.lastIssuedAtMs
+    ) {
+      return { accepted: false, reason: 'stale_announcement' };
+    }
+
+    const nonceKey = `${endpointId}:${ann.nonce}`;
+    const priorNonce = this.seenNonces.get(nonceKey);
+    const isExactCachedLookup =
+      existing &&
+      existing.endpointId === endpointId &&
+      existing.lastIssuedAtMs === ann.issuedAtMs &&
+      existing.lastNonce === ann.nonce;
+    if (priorNonce && !isExactCachedLookup) {
+      return { accepted: false, reason: 'replayed_nonce' };
+    }
+
     const directAddrs = sanitizeDirectSocketAddrs(ann.directAddrs);
     const resolvedRoomIds: string[] = [];
     if (params.roomTagToRoomId && Array.isArray(ann.roomTags)) {
@@ -255,23 +345,13 @@ export class PeerEndpointDirectory {
       }
     }
 
-    const existing = this.peers.get(ann.authorId);
-    if (
-      existing &&
-      existing.source === 'rendezvous' &&
-      ann.issuedAtMs < existing.updatedAtMs &&
-      existing.endpointId === endpointId
-    ) {
-      return { accepted: false, reason: 'stale_announcement' };
-    }
-
     const sameEndpoint = existing?.endpointId === endpointId;
-    const mergedAddrs =
-      directAddrs.length > 0
-        ? directAddrs
-        : sameEndpoint && (!existing.expiresAtMs || existing.expiresAtMs > nowMs)
-          ? existing.directAddrs
-          : [];
+    const mergedAddrs = directAddrs;
+
+    this.seenNonces.set(nonceKey, {
+      issuedAtMs: ann.issuedAtMs,
+      expiresAtMs: ann.expiresAtMs,
+    });
 
     const candidate: PeerP2pCandidate = {
       authorId: ann.authorId,
@@ -283,6 +363,8 @@ export class PeerEndpointDirectory {
       ),
       source: 'rendezvous',
       updatedAtMs: Math.max(nowMs, ann.issuedAtMs),
+      lastIssuedAtMs: ann.issuedAtMs,
+      lastNonce: ann.nonce,
       expiresAtMs: ann.expiresAtMs,
     };
     this.peers.set(ann.authorId, candidate);

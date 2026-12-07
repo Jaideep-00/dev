@@ -34,7 +34,9 @@ export interface NativeRuntimeInfo {
   relayUrls?: string[];
   lanListening?: boolean;
   lanError?: string | null;
+  p2pReady?: boolean;
   p2pError?: string | null;
+  defaultRendezvousServer?: string | null;
 }
 
 interface IncomingLanEvent {
@@ -529,6 +531,23 @@ export async function lookupNativeRendezvousRoom(
     });
   } catch {
     return [];
+  }
+}
+
+export async function checkNativeRendezvousHealth(
+  serverAddr: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Tauri runtime is unavailable' };
+  }
+  try {
+    await invoke('check_rendezvous_health', { serverAddr });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

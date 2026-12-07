@@ -23,10 +23,12 @@ Path transitions use anti-flapping hysteresis (`PATH_HYSTERESIS_DWELL_MS = 15_00
 
 ---
 
-## 2. Stateless Rendezvous Signaling & Invites
+## 2. Stateless TLS Rendezvous Signaling & Invites
 
-- **`crates/devchat-net/src/signaling.rs`**: Implements `SignedPeerAnnouncement` (Ed25519 signed over canonical `(authorId, endpointId, relayUrl, directAddrs, roomTags, issuedAtMs, expiresAtMs, nonce)`), bounded TTL-only `RendezvousDirectory` (in-memory, max `2,048` peers, TTL `<= 10 min`, replay & stale-sequence protection), and a lightweight async HTTP/1.1 service (`PUT /v1/announce`, `GET /v1/peer/{eid}`, `GET /v1/room/{tag}`).
-- **QR Invite URIs (`src/engine/qrInvite.ts`)**: `devchat://join?code=...&fp=...&eid=...&relay=...&addr=...` encoded in ISO/IEC 18004 QR Version 1..14 EC-M (up to 362 UTF-8 bytes), strictly rejecting `http://` relay URLs or plaintext key fields.
+- **`crates/devchat-net/src/signaling.rs`**: Implements `SignedPeerAnnouncement` (Ed25519 signed over canonical `(authorId, endpointId, relayUrl, directAddrs, roomTags, issuedAtMs, expiresAtMs, nonce)`), bounded TTL-only `RendezvousDirectory` (in-memory, max `2,048` peers, TTL `<= 10 min`, expiry-aware nonce replay & stale-sequence protection), TLS 1.2/1.3 server serving (`RendezvousServerHandle::start_tls`), and strict certificate/hostname-verified `RendezvousClient` (`rustls` + `webpki-roots` + `rustls-native-certs`).
+- **Deployable Service (`crates/devchat-net/src/bin/devchat-rendezvous.rs`)**: Standalone ephemeral signaling binary. Run with native TLS (`cargo run -p devchat-net --bin devchat-rendezvous -- --bind 0.0.0.0:8443 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem`) or behind a TLS-terminating reverse proxy (`--bind 127.0.0.1:8787 --allow-reverse-proxy-http`).
+- **Desktop Configuration**: Configure the production hostname and port (for example `https://rendezvous.your-domain.example` or `rendezvous.your-domain.example:8443`) in **Security & Diagnostics -> Rendezvous directory**, or supply a deployment default at build/launch time via `DEVCHAT_RENDEZVOUS_SERVER` / `VITE_DEVCHAT_RENDEZVOUS_SERVER`. No rendezvous address is hardcoded in source.
+- **QR Invite URIs (`src/engine/qrInvite.ts`)**: Version 1 & Ed25519/ECDSA-signed Version 2 `devchat://join?...` URIs carrying `eid` and optional `relay` hints, rejecting `http://` relay URLs or plaintext key fields.
 
 ---
 

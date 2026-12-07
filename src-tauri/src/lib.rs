@@ -17,9 +17,9 @@ use devchat_crypto::dpapi::is_dpapi_active;
 use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
     build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
-    selected_lan_interface, validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame,
-    BulkTcpHandle, ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService,
-    RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
+    parse_rendezvous_endpoint, selected_lan_interface, validate_bulk_tcp_frame_with_type,
+    validate_inbound_udp_frame, BulkTcpHandle, ConnectionRegistry, IrohMeshHandle, LanMeshHandle,
+    PeerRelayService, RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
     MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
@@ -268,6 +268,7 @@ struct RuntimeInfo {
     lan_listening: bool,
     lan_error: Option<String>,
     p2p_error: Option<String>,
+    default_rendezvous_server: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -430,6 +431,11 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
     };
     let vault = platform_default_vault();
     let vault_error = state.vault_error.lock().ok().and_then(|g| g.clone());
+    let default_rendezvous_server = std::env::var("DEVCHAT_RENDEZVOUS_SERVER")
+        .ok()
+        .or_else(|| option_env!("DEVCHAT_RENDEZVOUS_SERVER").map(|s| s.to_string()))
+        .and_then(|raw| parse_rendezvous_endpoint(&raw).ok())
+        .map(|ep| ep.canonical());
 
     Ok(RuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -455,6 +461,7 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         lan_listening,
         lan_error,
         p2p_error: state.p2p_mesh_error.read().await.clone(),
+        default_rendezvous_server,
     })
 }
 
@@ -841,42 +848,11 @@ async fn validate_localhost_share(
     }
 }
 
+#[cfg(test)]
 fn validate_rendezvous_server_input(server_addr: &str) -> Result<String, String> {
-    let trimmed = server_addr.trim();
-    if trimmed.is_empty() || trimmed.len() > 255 {
-        return Err("Rendezvous server address length is out of bounds.".to_string());
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
-    {
-        return Err("Rendezvous server must be a clean host:port address.".to_string());
-    }
-    if !trimmed.contains(':') {
-        return Err("Rendezvous server address must include a TCP port (host:port).".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-async fn resolve_rendezvous_addr(server_addr: &str) -> Result<SocketAddr, String> {
-    let clean = validate_rendezvous_server_input(server_addr)?;
-    if let Ok(sock) = clean.parse::<SocketAddr>() {
-        if sock.port() == 0 || sock.ip().is_unspecified() || sock.ip().is_multicast() {
-            return Err(
-                "Refusing unspecified, multicast, or zero-port rendezvous address.".to_string(),
-            );
-        }
-        return Ok(sock);
-    }
-    let resolved = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host(&clean),
-    )
-    .await
-    .map_err(|_| "Rendezvous DNS lookup timed out.".to_string())?
-    .map_err(|e| format!("Rendezvous DNS lookup failed: {e}"))?
-    .find(|addr| addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast());
-    resolved.ok_or_else(|| "Unable to resolve a usable rendezvous host address.".to_string())
+    parse_rendezvous_endpoint(server_addr)
+        .map(|ep| ep.canonical())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -889,7 +865,7 @@ async fn announce_rendezvous(
     ttl_ms: Option<u64>,
 ) -> Result<SignedPeerAnnouncement, String> {
     validate_identifier(&author_id, "Author ID")?;
-    let resolved = resolve_rendezvous_addr(&server_addr).await?;
+    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
     let (live_addrs, live_relays) = {
         let guard = state.p2p_mesh.read().await;
         if let Some(handle) = guard.as_ref() {
@@ -936,10 +912,7 @@ async fn announce_rendezvous(
     );
     p2p_seed.zeroize();
     let ann = sign_res.map_err(|e| e.to_string())?;
-    RendezvousClient::new(resolved)
-        .announce(&ann)
-        .await
-        .map_err(|e| e.to_string())?;
+    client.announce(&ann).await.map_err(|e| e.to_string())?;
     Ok(ann)
 }
 
@@ -948,8 +921,8 @@ async fn lookup_rendezvous_peer(
     server_addr: String,
     endpoint_id: String,
 ) -> Result<Option<SignedPeerAnnouncement>, String> {
-    let resolved = resolve_rendezvous_addr(&server_addr).await?;
-    RendezvousClient::new(resolved)
+    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+    client
         .lookup_peer(endpoint_id.trim())
         .await
         .map_err(|e| e.to_string())
@@ -960,11 +933,17 @@ async fn lookup_rendezvous_room(
     server_addr: String,
     room_tag: String,
 ) -> Result<Vec<SignedPeerAnnouncement>, String> {
-    let resolved = resolve_rendezvous_addr(&server_addr).await?;
-    RendezvousClient::new(resolved)
+    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+    client
         .lookup_room_tag(room_tag.trim())
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_rendezvous_health(server_addr: String) -> Result<(), String> {
+    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+    client.healthcheck().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1284,6 +1263,7 @@ pub fn run() {
             announce_rendezvous,
             lookup_rendezvous_peer,
             lookup_rendezvous_room,
+            check_rendezvous_health,
             notify_network_changed
         ])
         .run(tauri::generate_context!())
@@ -1379,8 +1359,13 @@ mod tests {
             validate_rendezvous_server_input("192.168.1.10:8787").unwrap(),
             "192.168.1.10:8787"
         );
+        assert_eq!(
+            validate_rendezvous_server_input("https://rendezvous.devchat.example").unwrap(),
+            "rendezvous.devchat.example:443"
+        );
         assert!(validate_rendezvous_server_input("rendezvous.devchat.example:8787").is_ok());
         assert!(validate_rendezvous_server_input("no-port").is_err());
+        assert!(validate_rendezvous_server_input("http://rendezvous.devchat.example:8787").is_err());
         assert!(validate_rendezvous_server_input("https://host:8787/path").is_err());
         assert!(validate_rendezvous_server_input("bad\nhost:8787").is_err());
 

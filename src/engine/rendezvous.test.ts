@@ -71,10 +71,17 @@ describe('rendezvous - blinded tags, address sanitization, and peer directory se
       'rendezvous.example.com:8443',
     );
     expect(validateRendezvousServerHostPort('[2001:db8::1]:8443')).toBe('[2001:db8::1]:8443');
-    expect(validateRendezvousServerHostPort('https://rendezvous.example.com:8443')).toBeNull();
+    expect(validateRendezvousServerHostPort('https://rendezvous.example.com')).toBe(
+      'rendezvous.example.com:443',
+    );
+    expect(validateRendezvousServerHostPort('https://rendezvous.example.com:8443/')).toBe(
+      'rendezvous.example.com:8443',
+    );
+    expect(validateRendezvousServerHostPort('http://rendezvous.example.com:8443')).toBeNull();
     expect(validateRendezvousServerHostPort('rendezvous.example.com/v1')).toBeNull();
     expect(validateRendezvousServerHostPort('user@rendezvous.example.com:8443')).toBeNull();
     expect(validateRendezvousServerHostPort('rendezvous.example.com:0')).toBeNull();
+    expect(validateRendezvousServerHostPort('0.0.0.0:8443')).toBeNull();
   });
 
   it('accepts authorized announcements, rejects spoofed/expired/stale records, and expires stale entries', () => {
@@ -141,6 +148,37 @@ describe('rendezvous - blinded tags, address sanitization, and peer directory se
         nowMs: now,
       }),
     ).toEqual({ accepted: false, reason: 'stale_announcement' });
+
+    // Rejects replayed nonce with altered timestamp within TTL
+    expect(
+      dir.upsertRendezvousAnnouncement({
+        announcement: makeAnnouncement({
+          issuedAtMs: now + 1_000,
+          expiresAtMs: now + 180_000,
+          nonce: 'nonce-1',
+        }),
+        authorizedAuthors,
+        expectedEndpointByAuthor,
+        roomTagToRoomId,
+        nowMs: now + 1_000,
+      }),
+    ).toEqual({ accepted: false, reason: 'replayed_nonce' });
+
+    // Newer announcement removes obsolete direct addresses cleanly
+    const refreshed = dir.upsertRendezvousAnnouncement({
+      announcement: makeAnnouncement({
+        issuedAtMs: now + 10_000,
+        expiresAtMs: now + 180_000,
+        nonce: 'nonce-2',
+        directAddrs: ['198.51.100.77:41739'],
+      }),
+      authorizedAuthors,
+      expectedEndpointByAuthor,
+      roomTagToRoomId,
+      nowMs: now + 10_000,
+    });
+    expect(refreshed.accepted).toBe(true);
+    expect(refreshed.candidate?.directAddrs).toEqual(['198.51.100.77:41739']);
 
     // Needs refresh before expiry lead window, and disappears once expired
     expect(dir.needsRefresh('peer-a', now + 10_000)).toBe(false);

@@ -1,13 +1,16 @@
 use devchat_crypto::{ed25519_public_key_from_seed, sign_ed25519_bytes, verify_ed25519_bytes};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub const MAX_SIGNALING_TTL_MS: u64 = 10 * 60_000;
 pub const MIN_SIGNALING_TTL_MS: u64 = 5_000;
@@ -17,7 +20,8 @@ pub const MAX_DIRECT_ADDRS: usize = 8;
 pub const MAX_ROOM_TAGS: usize = 16;
 pub const MAX_RELAY_URL_LEN: usize = 256;
 pub const MAX_SIGNALING_HTTP_BYTES: usize = 16 * 1024;
-const SIGNALING_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const SIGNALING_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SIGNALING_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum SignalingError {
@@ -31,7 +35,7 @@ pub enum SignalingError {
     StaleReplay,
     #[error("signaling transport error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("signaling HTTP protocol error: {0}")]
+    #[error("signaling TLS/HTTP protocol error: {0}")]
     Protocol(String),
 }
 
@@ -232,7 +236,7 @@ impl SignedPeerAnnouncement {
 #[derive(Default)]
 pub struct RendezvousDirectory {
     entries: HashMap<String, SignedPeerAnnouncement>,
-    seen_nonces: HashSet<String>,
+    seen_nonces: HashMap<String, u64>,
 }
 
 impl RendezvousDirectory {
@@ -242,8 +246,20 @@ impl RendezvousDirectory {
 
     pub fn evict_expired(&mut self, now_ms: u64) {
         self.entries.retain(|_, ann| ann.expires_at_ms > now_ms);
+        self.seen_nonces.retain(|_, expires_at| *expires_at > now_ms);
         if self.seen_nonces.len() > MAX_DIRECTORY_PEERS * 4 {
-            self.seen_nonces.clear();
+            while self.seen_nonces.len() > MAX_DIRECTORY_PEERS * 4 {
+                if let Some(oldest_key) = self
+                    .seen_nonces
+                    .iter()
+                    .min_by_key(|(_, exp)| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.seen_nonces.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -252,7 +268,7 @@ impl RendezvousDirectory {
         self.evict_expired(now_ms);
 
         let nonce_key = format!("{}:{}", ann.endpoint_id, ann.nonce);
-        if self.seen_nonces.contains(&nonce_key) {
+        if self.seen_nonces.contains_key(&nonce_key) {
             return Err(SignalingError::StaleReplay);
         }
 
@@ -273,7 +289,7 @@ impl RendezvousDirectory {
             }
         }
 
-        self.seen_nonces.insert(nonce_key);
+        self.seen_nonces.insert(nonce_key, ann.expires_at_ms);
         self.entries.insert(ann.endpoint_id.clone(), ann);
         Ok(())
     }
@@ -329,13 +345,198 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Parsed and validated DevChat rendezvous server endpoint supporting TLS (`host:port` or `https://host[:port]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RendezvousEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+impl RendezvousEndpoint {
+    pub fn canonical(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn host_header(&self) -> String {
+        let host_disp = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == 443 {
+            host_disp
+        } else {
+            format!("{host_disp}:{}", self.port)
+        }
+    }
+}
+
+pub fn parse_rendezvous_endpoint(raw: &str) -> Result<RendezvousEndpoint, SignalingError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err(SignalingError::InvalidFormat("rendezvous endpoint length out of bounds"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\'))
+    {
+        return Err(SignalingError::InvalidFormat("rendezvous endpoint contains forbidden characters"));
+    }
+
+    let (without_scheme, had_https) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (rest.trim_end_matches('/'), true)
+    } else if trimmed.contains("://") {
+        return Err(SignalingError::InvalidFormat("only https:// or host:port TLS rendezvous endpoints are supported"));
+    } else {
+        (trimmed, false)
+    };
+
+    if without_scheme.is_empty() || without_scheme.contains('/') {
+        return Err(SignalingError::InvalidFormat("rendezvous endpoint must not include a URL path"));
+    }
+
+    let (host, port) = if let Some(after_open) = without_scheme.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(SignalingError::InvalidFormat("unclosed IPv6 bracket in rendezvous endpoint"));
+        };
+        let ip_part = &after_open[..close_idx];
+        let rest = &after_open[close_idx + 1..];
+        let port = if rest.is_empty() {
+            if had_https {
+                443
+            } else {
+                return Err(SignalingError::InvalidFormat("rendezvous endpoint requires explicit port or https:// scheme"));
+            }
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or(SignalingError::InvalidFormat("invalid rendezvous port"))?
+        } else {
+            return Err(SignalingError::InvalidFormat("malformed IPv6 rendezvous endpoint"));
+        };
+        (ip_part.to_string(), port)
+    } else if let Some((h, p_str)) = without_scheme.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(SignalingError::InvalidFormat("unbracketed IPv6 host in rendezvous endpoint"));
+        }
+        let port = p_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or(SignalingError::InvalidFormat("invalid rendezvous port"))?;
+        (h.to_string(), port)
+    } else if had_https {
+        (without_scheme.to_string(), 443)
+    } else {
+        return Err(SignalingError::InvalidFormat("rendezvous endpoint requires host:port or https://host"));
+    };
+
+    if host.is_empty() {
+        return Err(SignalingError::InvalidFormat("empty rendezvous host"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_unspecified() || ip.is_multicast() {
+            return Err(SignalingError::InvalidFormat("unspecified or multicast rendezvous IP rejected"));
+        }
+    }
+    ServerName::try_from(host.as_str())
+        .map_err(|_| SignalingError::InvalidFormat("invalid rendezvous DNS hostname or IP"))?;
+
+    Ok(RendezvousEndpoint { host, port })
+}
+
+/// Builds the default production `RootCertStore` from bundled WebPKI CAs and OS trust store certificates.
+pub fn build_default_root_store() -> RootCertStore {
+    let mut store = RootCertStore::empty();
+    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = store.add(cert);
+    }
+    store
+}
+
+pub fn load_tls_identity_from_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), SignalingError> {
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| SignalingError::Protocol(format!("invalid TLS certificate PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(SignalingError::Protocol("no certificates found in TLS PEM".into()));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| SignalingError::Protocol(format!("invalid TLS private key PEM: {e}")))?;
+    Ok((certs, key))
+}
+
+fn build_tls_client_config(root_store: RootCertStore) -> Result<Arc<ClientConfig>, SignalingError> {
+    let cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| SignalingError::Protocol(format!("TLS protocol version config failed: {e}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 /// Lightweight self-hostable HTTP/1.1 rendezvous service backed exclusively by [`RendezvousDirectory`].
+/// Supports native TLS 1.2/1.3 serving (`start_tls`) or loopback reverse-proxy termination (`start`).
 pub struct RendezvousServerHandle {
     pub local_addr: SocketAddr,
     directory: Arc<RwLock<RendezvousDirectory>>,
 }
 
 impl RendezvousServerHandle {
+    pub async fn start_tls(
+        bind_addr: &str,
+        cert_chain: Vec<CertificateDer<'static>>,
+        private_key: PrivateKeyDer<'static>,
+    ) -> Result<Self, SignalingError> {
+        let server_cfg = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| SignalingError::Protocol(format!("TLS server version config failed: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, private_key)
+        .map_err(|e| SignalingError::Protocol(format!("TLS server cert setup failed: {e}")))?;
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let directory = Arc::new(RwLock::new(RendezvousDirectory::new()));
+        let dir_clone = Arc::clone(&directory);
+
+        tokio::spawn(async move {
+            while let Ok((tcp_stream, _src)) = listener.accept().await {
+                let dir = Arc::clone(&dir_clone);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(SIGNALING_HTTP_TIMEOUT, async move {
+                        if let Ok(mut tls_stream) = acceptor.accept(tcp_stream).await {
+                            let _ = handle_rendezvous_http_stream(&mut tls_stream, dir).await;
+                            let _ = tls_stream.shutdown().await;
+                        }
+                    })
+                    .await;
+                });
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            directory,
+        })
+    }
+
     pub async fn start(bind_addr: &str) -> Result<Self, SignalingError> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
@@ -343,12 +544,12 @@ impl RendezvousServerHandle {
         let dir_clone = Arc::clone(&directory);
 
         tokio::spawn(async move {
-            while let Ok((stream, _src)) = listener.accept().await {
+            while let Ok((mut stream, _src)) = listener.accept().await {
                 let dir = Arc::clone(&dir_clone);
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(
                         SIGNALING_HTTP_TIMEOUT,
-                        handle_rendezvous_http(stream, dir),
+                        handle_rendezvous_http_stream(&mut stream, dir),
                     )
                     .await;
                 });
@@ -366,13 +567,21 @@ impl RendezvousServerHandle {
     }
 }
 
-async fn handle_rendezvous_http(
-    mut stream: TcpStream,
+async fn handle_rendezvous_http_stream<S>(
+    stream: &mut S,
     dir: Arc<RwLock<RendezvousDirectory>>,
-) -> Result<(), SignalingError> {
-    let mut buf_reader = BufReader::new(&mut stream);
+) -> Result<(), SignalingError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buf_reader = BufReader::new(stream);
     let mut request_line = String::new();
     if buf_reader.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+    if request_line.len() > 2048 {
+        let inner = buf_reader.into_inner();
+        write_http_json(inner, 400, r#"{"error":"request line too long"}"#).await?;
         return Ok(());
     }
     let mut parts = request_line.split_whitespace();
@@ -380,9 +589,16 @@ async fn handle_rendezvous_http(
     let path = parts.next().unwrap_or("");
 
     let mut content_len = 0usize;
+    let mut header_bytes = 0usize;
     loop {
         let mut header_line = String::new();
         let n = buf_reader.read_line(&mut header_line).await?;
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_SIGNALING_HTTP_BYTES {
+            let inner = buf_reader.into_inner();
+            write_http_json(inner, 413, r#"{"error":"headers too large"}"#).await?;
+            return Ok(());
+        }
         if n == 0 || header_line == "\r\n" || header_line == "\n" {
             break;
         }
@@ -394,24 +610,29 @@ async fn handle_rendezvous_http(
     }
 
     if content_len > MAX_SIGNALING_HTTP_BYTES {
-        write_http_json(&mut stream, 413, r#"{"error":"payload too large"}"#).await?;
+        let inner = buf_reader.into_inner();
+        write_http_json(inner, 413, r#"{"error":"payload too large"}"#).await?;
         return Ok(());
     }
+
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        buf_reader.read_exact(&mut body).await?;
+    }
+    let inner = buf_reader.into_inner();
 
     let now_ms = unix_now_ms();
     match (method, path) {
         ("GET", "/healthz") => {
-            write_http_json(&mut stream, 200, r#"{"ok":true}"#).await?;
+            write_http_json(inner, 200, r#"{"ok":true}"#).await?;
         }
         ("PUT", "/v1/announce") | ("POST", "/v1/announce") => {
-            let mut body = vec![0u8; content_len];
-            buf_reader.read_exact(&mut body).await?;
             // Reject unexpected message/file/private-key fields explicitly so the server
             // can never accidentally act as a message or secret store.
             let raw_val: serde_json::Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(_) => {
-                    write_http_json(&mut stream, 400, r#"{"error":"invalid json"}"#).await?;
+                    write_http_json(inner, 400, r#"{"error":"invalid json"}"#).await?;
                     return Ok(());
                 }
             };
@@ -420,18 +641,18 @@ async fn handle_rendezvous_http(
                 || raw_val.get("privateKeyJwk").is_some()
                 || raw_val.get("keys").is_some()
             {
-                write_http_json(&mut stream, 400, r#"{"error":"forbidden message or secret field"}"#).await?;
+                write_http_json(inner, 400, r#"{"error":"forbidden message or secret field"}"#).await?;
                 return Ok(());
             }
             let Ok(ann) = serde_json::from_value::<SignedPeerAnnouncement>(raw_val) else {
-                write_http_json(&mut stream, 400, r#"{"error":"malformed announcement"}"#).await?;
+                write_http_json(inner, 400, r#"{"error":"malformed announcement"}"#).await?;
                 return Ok(());
             };
             match dir.write().await.upsert(ann, now_ms) {
-                Ok(()) => write_http_json(&mut stream, 200, r#"{"ok":true}"#).await?,
+                Ok(()) => write_http_json(inner, 200, r#"{"ok":true}"#).await?,
                 Err(err) => {
-                    let body = serde_json::json!({ "error": err.to_string() }).to_string();
-                    write_http_json(&mut stream, 400, &body).await?;
+                    let err_body = serde_json::json!({ "error": err.to_string() }).to_string();
+                    write_http_json(inner, 400, &err_body).await?;
                 }
             }
         }
@@ -441,23 +662,26 @@ async fn handle_rendezvous_http(
             match found {
                 Some(ann) => {
                     let json = serde_json::to_string(&ann).unwrap_or_else(|_| "{}".to_string());
-                    write_http_json(&mut stream, 200, &json).await?;
+                    write_http_json(inner, 200, &json).await?;
                 }
-                None => write_http_json(&mut stream, 404, r#"{"error":"peer offline or expired"}"#).await?,
+                None => write_http_json(inner, 404, r#"{"error":"peer offline or expired"}"#).await?,
             }
         }
         ("GET", p) if p.starts_with("/v1/room/") => {
             let tag = p.trim_start_matches("/v1/room/");
             let peers = dir.write().await.lookup_room_tag(tag, now_ms);
             let json = serde_json::to_string(&peers).unwrap_or_else(|_| "[]".to_string());
-            write_http_json(&mut stream, 200, &json).await?;
+            write_http_json(inner, 200, &json).await?;
         }
-        _ => write_http_json(&mut stream, 404, r#"{"error":"not found"}"#).await?,
+        _ => write_http_json(inner, 404, r#"{"error":"not found"}"#).await?,
     }
     Ok(())
 }
 
-async fn write_http_json(stream: &mut TcpStream, status: u16, json_body: &str) -> Result<(), SignalingError> {
+async fn write_http_json<S>(stream: &mut S, status: u16, json_body: &str) -> Result<(), SignalingError>
+where
+    S: AsyncWrite + Unpin,
+{
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -475,36 +699,77 @@ async fn write_http_json(stream: &mut TcpStream, status: u16, json_body: &str) -
     Ok(())
 }
 
-/// Asynchronous rendezvous HTTP client connecting to a configured DevChat rendezvous host (`host:port`).
+/// Authenticated TLS 1.2/1.3 HTTPS rendezvous client connecting to a configured DevChat endpoint.
+/// Enforces server certificate chain validity, expiration checks, and X.509 SAN hostname/IP verification.
 pub struct RendezvousClient {
-    server_addr: SocketAddr,
+    endpoint: RendezvousEndpoint,
+    connect_override: Option<SocketAddr>,
+    tls_connector: TlsConnector,
 }
 
 impl RendezvousClient {
-    pub fn new(server_addr: SocketAddr) -> Self {
-        Self { server_addr }
+    pub fn from_endpoint(raw_endpoint: &str) -> Result<Self, SignalingError> {
+        let endpoint = parse_rendezvous_endpoint(raw_endpoint)?;
+        let root_store = build_default_root_store();
+        Self::with_root_store(endpoint, root_store, None)
+    }
+
+    pub fn with_root_store(
+        endpoint: RendezvousEndpoint,
+        root_store: RootCertStore,
+        connect_override: Option<SocketAddr>,
+    ) -> Result<Self, SignalingError> {
+        let client_cfg = build_tls_client_config(root_store)?;
+        Ok(Self {
+            endpoint,
+            connect_override,
+            tls_connector: TlsConnector::from(client_cfg),
+        })
+    }
+
+    pub async fn healthcheck(&self) -> Result<(), SignalingError> {
+        let (status, _, _) = self.request_with_meta("GET", "/healthz", None).await?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(SignalingError::Protocol(format!(
+                "rendezvous healthcheck returned status {status}"
+            )))
+        }
     }
 
     pub async fn announce(&self, ann: &SignedPeerAnnouncement) -> Result<(), SignalingError> {
         let body = serde_json::to_string(ann).map_err(|e| SignalingError::Protocol(e.to_string()))?;
-        let (status, _) = self.request("PUT", "/v1/announce", Some(&body)).await?;
+        if body.len() > MAX_SIGNALING_HTTP_BYTES {
+            return Err(SignalingError::InvalidFormat("announcement exceeds size limit"));
+        }
+        let (status, _, _) = self.request_with_meta("PUT", "/v1/announce", Some(&body)).await?;
         if status == 200 {
             Ok(())
         } else {
-            Err(SignalingError::Protocol(format!("announce rejected with status {status}")))
+            Err(SignalingError::Protocol(format!(
+                "announce rejected with status {status}"
+            )))
         }
     }
 
-    pub async fn lookup_peer(&self, endpoint_id: &str) -> Result<Option<SignedPeerAnnouncement>, SignalingError> {
+    pub async fn lookup_peer(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Option<SignedPeerAnnouncement>, SignalingError> {
         if !is_valid_hex_len(endpoint_id, 32) {
             return Err(SignalingError::InvalidFormat("invalid endpointId"));
         }
-        let (status, body) = self.request("GET", &format!("/v1/peer/{endpoint_id}"), None).await?;
+        let (status, body, _) = self
+            .request_with_meta("GET", &format!("/v1/peer/{endpoint_id}"), None)
+            .await?;
         if status == 404 {
             return Ok(None);
         }
         if status != 200 {
-            return Err(SignalingError::Protocol(format!("lookup failed with status {status}")));
+            return Err(SignalingError::Protocol(format!(
+                "lookup failed with status {status}"
+            )));
         }
         let ann: SignedPeerAnnouncement =
             serde_json::from_str(&body).map_err(|e| SignalingError::Protocol(e.to_string()))?;
@@ -512,13 +777,20 @@ impl RendezvousClient {
         Ok(Some(ann))
     }
 
-    pub async fn lookup_room_tag(&self, room_tag: &str) -> Result<Vec<SignedPeerAnnouncement>, SignalingError> {
+    pub async fn lookup_room_tag(
+        &self,
+        room_tag: &str,
+    ) -> Result<Vec<SignedPeerAnnouncement>, SignalingError> {
         if !is_valid_room_tag(room_tag) {
             return Err(SignalingError::InvalidFormat("invalid room tag"));
         }
-        let (status, body) = self.request("GET", &format!("/v1/room/{room_tag}"), None).await?;
+        let (status, body, _) = self
+            .request_with_meta("GET", &format!("/v1/room/{room_tag}"), None)
+            .await?;
         if status != 200 {
-            return Err(SignalingError::Protocol(format!("room lookup failed with status {status}")));
+            return Err(SignalingError::Protocol(format!(
+                "room lookup failed with status {status}"
+            )));
         }
         let list: Vec<SignedPeerAnnouncement> =
             serde_json::from_str(&body).map_err(|e| SignalingError::Protocol(e.to_string()))?;
@@ -526,47 +798,139 @@ impl RendezvousClient {
         Ok(list.into_iter().filter(|a| a.verify(now).is_ok()).collect())
     }
 
-    async fn request(
+    async fn resolve_target_socket(&self) -> Result<SocketAddr, SignalingError> {
+        if let Some(sock) = self.connect_override {
+            return Ok(sock);
+        }
+        let target_str = self.endpoint.canonical();
+        let resolved = tokio::time::timeout(
+            SIGNALING_CONNECT_TIMEOUT,
+            tokio::net::lookup_host(&target_str),
+        )
+        .await
+        .map_err(|_| SignalingError::Protocol("rendezvous DNS lookup timed out".into()))?
+        .map_err(|e| SignalingError::Protocol(format!("rendezvous DNS lookup failed: {e}")))?
+        .find(|addr| addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast());
+        resolved.ok_or_else(|| {
+            SignalingError::Protocol("unable to resolve usable rendezvous IP address".into())
+        })
+    }
+
+    async fn request_with_meta(
         &self,
         method: &str,
         path: &str,
         body: Option<&str>,
-    ) -> Result<(u16, String), SignalingError> {
-        let mut stream = tokio::time::timeout(SIGNALING_HTTP_TIMEOUT, TcpStream::connect(self.server_addr))
-            .await
-            .map_err(|_| SignalingError::Protocol("rendezvous connect timeout".into()))??;
+    ) -> Result<(u16, String, Option<rustls::ProtocolVersion>), SignalingError> {
         let payload = body.unwrap_or("");
+        if payload.len() > MAX_SIGNALING_HTTP_BYTES {
+            return Err(SignalingError::Protocol("outbound rendezvous payload too large".into()));
+        }
+
+        let target_sock = self.resolve_target_socket().await?;
+        let tcp_stream = tokio::time::timeout(SIGNALING_CONNECT_TIMEOUT, TcpStream::connect(target_sock))
+            .await
+            .map_err(|_| SignalingError::Protocol("rendezvous TCP connect timeout".into()))??;
+
+        let server_name = ServerName::try_from(self.endpoint.host.clone())
+            .map_err(|_| SignalingError::InvalidFormat("invalid rendezvous TLS server name"))?;
+        let mut tls_stream = tokio::time::timeout(
+            SIGNALING_CONNECT_TIMEOUT,
+            self.tls_connector.connect(server_name, tcp_stream),
+        )
+        .await
+        .map_err(|_| SignalingError::Protocol("rendezvous TLS handshake timeout".into()))?
+        .map_err(|e| SignalingError::Protocol(format!("rendezvous TLS verification failed: {e}")))?;
+
+        let negotiated_version = tls_stream.get_ref().1.protocol_version();
+        let host_header = self.endpoint.host_header();
         let req = if body.is_some() {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                self.server_addr,
+                "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                 payload.len(),
-                payload
             )
         } else {
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                self.server_addr
-            )
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n")
         };
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
+
+        tokio::time::timeout(SIGNALING_HTTP_TIMEOUT, async {
+            tls_stream.write_all(req.as_bytes()).await?;
+            tls_stream.flush().await
+        })
+        .await
+        .map_err(|_| SignalingError::Protocol("rendezvous TLS write timeout".into()))??;
 
         let mut raw = Vec::new();
-        tokio::time::timeout(SIGNALING_HTTP_TIMEOUT, stream.take(MAX_SIGNALING_HTTP_BYTES as u64).read_to_end(&mut raw))
-            .await
-            .map_err(|_| SignalingError::Protocol("rendezvous read timeout".into()))??;
-        let text = String::from_utf8(raw).map_err(|_| SignalingError::Protocol("non-utf8 response".into()))?;
+        let read_res = tokio::time::timeout(SIGNALING_HTTP_TIMEOUT, async {
+            let mut limited = tls_stream.take((MAX_SIGNALING_HTTP_BYTES + 1) as u64);
+            limited.read_to_end(&mut raw).await
+        })
+        .await
+        .map_err(|_| SignalingError::Protocol("rendezvous TLS read timeout".into()))?;
+
+        if let Err(err) = read_res {
+            if err.kind() != std::io::ErrorKind::UnexpectedEof || raw.is_empty() {
+                return Err(SignalingError::Io(err));
+            }
+        }
+        if raw.len() > MAX_SIGNALING_HTTP_BYTES {
+            return Err(SignalingError::Protocol(
+                "rendezvous response exceeded size limit".into(),
+            ));
+        }
+
+        let text = String::from_utf8(raw)
+            .map_err(|_| SignalingError::Protocol("non-utf8 response".into()))?;
         let (head, body_part) = text
             .split_once("\r\n\r\n")
             .ok_or_else(|| SignalingError::Protocol("malformed HTTP response".into()))?;
         let status_line = head.lines().next().unwrap_or("");
+        if !status_line.starts_with("HTTP/1.") {
+            return Err(SignalingError::Protocol("invalid HTTP response version".into()));
+        }
         let status = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or_else(|| SignalingError::Protocol("missing HTTP status".into()))?;
-        Ok((status, body_part.to_string()))
+
+        let mut declared_content_len: Option<usize> = None;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    return Err(SignalingError::Protocol(
+                        "unsupported chunked transfer encoding".into(),
+                    ));
+                }
+                if k.eq_ignore_ascii_case("content-length") {
+                    let parsed = v.trim().parse::<usize>().map_err(|_| {
+                        SignalingError::Protocol("malformed Content-Length header".into())
+                    })?;
+                    declared_content_len = Some(parsed);
+                }
+            }
+        }
+        if let Some(expected_len) = declared_content_len {
+            if expected_len > MAX_SIGNALING_HTTP_BYTES {
+                return Err(SignalingError::Protocol(
+                    "declared Content-Length exceeds limit".into(),
+                ));
+            }
+            if body_part.len() < expected_len {
+                return Err(SignalingError::Protocol(
+                    "truncated HTTP response body".into(),
+                ));
+            }
+            return Ok((
+                status,
+                body_part[..expected_len].to_string(),
+                negotiated_version,
+            ));
+        }
+
+        Ok((status, body_part.to_string(), negotiated_version))
     }
 }
 
@@ -634,12 +998,68 @@ mod tests {
         assert_eq!(dir.active_count(now + 61_000), 0);
     }
 
+    fn build_test_tls_cert(
+        san: &str,
+        expired: bool,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let mut params = rcgen::CertificateParams::new(vec![san.to_string()]).unwrap();
+        if expired {
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        }
+        let signing_key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&signing_key).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            signing_key.serialize_der(),
+        ));
+        (cert_der, key_der)
+    }
+
+    #[test]
+    fn parses_rendezvous_endpoints_strictly() {
+        let ep1 = parse_rendezvous_endpoint("https://rendezvous.devchat.example").unwrap();
+        assert_eq!(ep1.host, "rendezvous.devchat.example");
+        assert_eq!(ep1.port, 443);
+
+        let ep2 = parse_rendezvous_endpoint("rendezvous.devchat.example:8443").unwrap();
+        assert_eq!(ep2.host, "rendezvous.devchat.example");
+        assert_eq!(ep2.port, 8443);
+
+        let ep3 = parse_rendezvous_endpoint("https://[2001:db8::1]:9443/").unwrap();
+        assert_eq!(ep3.host, "2001:db8::1");
+        assert_eq!(ep3.port, 9443);
+
+        for bad in [
+            "http://rendezvous.example.com:8787",
+            "ws://rendezvous.example.com:8787",
+            "https://rendezvous.example.com/v1",
+            "https://user@rendezvous.example.com",
+            "rendezvous.example.com",
+            "0.0.0.0:8443",
+            "bad\nhost:8443",
+        ] {
+            assert!(parse_rendezvous_endpoint(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
     #[tokio::test]
-    async fn rendezvous_http_service_exchanges_ephemeral_candidates_over_loopback() {
-        let srv = RendezvousServerHandle::start("127.0.0.1:0")
+    async fn rendezvous_tls_service_verifies_cert_and_exchanges_signed_announcements() {
+        let (cert_der, key_der) = build_test_tls_cert("rendezvous.devchat.test", false);
+        let srv = RendezvousServerHandle::start_tls("127.0.0.1:0", vec![cert_der.clone()], key_der)
             .await
-            .expect("rendezvous server binds loopback");
-        let client = RendezvousClient::new(srv.local_addr);
+            .expect("TLS rendezvous server binds loopback");
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let ep = RendezvousEndpoint {
+            host: "rendezvous.devchat.test".to_string(),
+            port: srv.local_addr.port(),
+        };
+        let client = RendezvousClient::with_root_store(ep, roots, Some(srv.local_addr))
+            .expect("TLS client builds");
+
+        client.healthcheck().await.expect("TLS healthz passes");
 
         let (sk, pk) = test_ed25519_pair();
         let now = unix_now_ms();
@@ -656,11 +1076,11 @@ mod tests {
         )
         .unwrap();
 
-        client.announce(&ann).await.expect("announce accepted");
+        client.announce(&ann).await.expect("TLS announce accepted");
         let fetched = client
             .lookup_peer(&ann.endpoint_id)
             .await
-            .expect("lookup succeeds")
+            .expect("TLS lookup succeeds")
             .expect("peer present");
         assert_eq!(fetched.author_id, "bob-author-5678");
         assert_eq!(fetched.direct_addrs, vec!["198.51.100.44:41740"]);
@@ -670,6 +1090,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(room_peers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rendezvous_tls_rejects_wrong_hostname_untrusted_expired_and_plaintext() {
+        // 1. Mismatched hostname certificate must fail SAN verification
+        let (cert_der, key_der) = build_test_tls_cert("wrong-host.devchat.test", false);
+        let srv_wrong_name =
+            RendezvousServerHandle::start_tls("127.0.0.1:0", vec![cert_der.clone()], key_der)
+                .await
+                .unwrap();
+        let mut trusted_roots = RootCertStore::empty();
+        trusted_roots.add(cert_der).unwrap();
+        let wrong_name_client = RendezvousClient::with_root_store(
+            RendezvousEndpoint {
+                host: "rendezvous.devchat.test".to_string(),
+                port: srv_wrong_name.local_addr.port(),
+            },
+            trusted_roots,
+            Some(srv_wrong_name.local_addr),
+        )
+        .unwrap();
+        let err_mismatch = wrong_name_client.healthcheck().await.unwrap_err();
+        assert!(err_mismatch.to_string().contains("TLS"));
+
+        // 2. Untrusted self-signed cert must fail certificate validation
+        let (untrusted_cert, untrusted_key) = build_test_tls_cert("rendezvous.devchat.test", false);
+        let srv_untrusted =
+            RendezvousServerHandle::start_tls("127.0.0.1:0", vec![untrusted_cert], untrusted_key)
+                .await
+                .unwrap();
+        let untrusted_client = RendezvousClient::with_root_store(
+            RendezvousEndpoint {
+                host: "rendezvous.devchat.test".to_string(),
+                port: srv_untrusted.local_addr.port(),
+            },
+            build_default_root_store(),
+            Some(srv_untrusted.local_addr),
+        )
+        .unwrap();
+        assert!(untrusted_client.healthcheck().await.is_err());
+
+        // 3. Expired certificate must fail even when explicitly trusted in RootCertStore
+        let (expired_cert, expired_key) = build_test_tls_cert("rendezvous.devchat.test", true);
+        let srv_expired = RendezvousServerHandle::start_tls(
+            "127.0.0.1:0",
+            vec![expired_cert.clone()],
+            expired_key,
+        )
+        .await
+        .unwrap();
+        let mut exp_roots = RootCertStore::empty();
+        exp_roots.add(expired_cert).unwrap();
+        let expired_client = RendezvousClient::with_root_store(
+            RendezvousEndpoint {
+                host: "rendezvous.devchat.test".to_string(),
+                port: srv_expired.local_addr.port(),
+            },
+            exp_roots,
+            Some(srv_expired.local_addr),
+        )
+        .unwrap();
+        assert!(expired_client.healthcheck().await.is_err());
+
+        // 4. Plaintext TCP server must fail TLS handshake instead of downgrading
+        let srv_plain = RendezvousServerHandle::start("127.0.0.1:0").await.unwrap();
+        let tls_only_client = RendezvousClient::with_root_store(
+            RendezvousEndpoint {
+                host: "rendezvous.devchat.test".to_string(),
+                port: srv_plain.local_addr.port(),
+            },
+            build_default_root_store(),
+            Some(srv_plain.local_addr),
+        )
+        .unwrap();
+        assert!(tls_only_client.healthcheck().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rendezvous_tls_rejects_oversized_and_malformed_responses() {
+        let (cert_der, key_der) = build_test_tls_cert("rendezvous.devchat.test", false);
+        let server_cfg = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                if let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acceptor.accept(tcp).await {
+                            let mut buf = [0u8; 512];
+                            let _ = tls.read(&mut buf).await;
+                            let resp = if idx == 0 {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    MAX_SIGNALING_HTTP_BYTES + 256,
+                                    "x".repeat(MAX_SIGNALING_HTTP_BYTES + 256)
+                                )
+                            } else {
+                                "NOT_HTTP_RESPONSE\r\n\r\nbad".to_string()
+                            };
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.shutdown().await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client = RendezvousClient::with_root_store(
+            RendezvousEndpoint {
+                host: "rendezvous.devchat.test".to_string(),
+                port: addr.port(),
+            },
+            roots,
+            Some(addr),
+        )
+        .unwrap();
+
+        assert!(client.healthcheck().await.is_err());
+        assert!(client.healthcheck().await.is_err());
     }
 
     #[test]

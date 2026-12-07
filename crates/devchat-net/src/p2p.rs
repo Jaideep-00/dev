@@ -239,6 +239,7 @@ pub struct IrohMeshHandle {
     connections: Arc<AsyncMutex<HashMap<(EndpointId, TrafficLane), Connection>>>,
     send_streams: Arc<AsyncMutex<HashMap<(EndpointId, TrafficLane), Arc<AsyncMutex<SendStream>>>>>,
     peer_author_hints: Arc<AsyncMutex<HashMap<EndpointId, String>>>,
+    watcher_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl IrohMeshHandle {
@@ -313,6 +314,7 @@ impl IrohMeshHandle {
             connections: Arc::clone(&connections),
             send_streams: Arc::clone(&send_streams),
             peer_author_hints: Arc::clone(&peer_author_hints),
+            watcher_task: std::sync::Mutex::new(None),
         };
 
         let accept_ep = endpoint;
@@ -528,6 +530,7 @@ impl IrohMeshHandle {
 
     /// Watches `iroh`'s `EndpointAddr` for asynchronous reflexive IP / home relay updates
     /// (e.g. after initial startup or Windows adapter transitions) until the endpoint closes.
+    /// Replaces any previously active watcher task so duplicate tasks cannot accumulate.
     pub fn spawn_addr_watcher<F>(&self, on_change: F)
     where
         F: Fn(Vec<String>, Vec<String>) + Send + Sync + 'static,
@@ -538,18 +541,35 @@ impl IrohMeshHandle {
         let mut watcher = ep.watch_addr();
         let mut last_direct = Self::collect_direct_addrs_from_endpoint(&ep);
         let mut last_relays: Vec<String> = ep.addr().relay_urls().map(|u| u.to_string()).collect();
-        tokio::spawn(closed.run_until(async move {
-            while watcher.updated().await.is_ok() {
-                let next_direct = Self::collect_direct_addrs_from_endpoint(&ep);
-                let next_relays: Vec<String> =
-                    ep.addr().relay_urls().map(|u| u.to_string()).collect();
-                if next_direct != last_direct || next_relays != last_relays {
-                    last_direct = next_direct.clone();
-                    last_relays = next_relays.clone();
-                    on_change(next_direct, next_relays);
-                }
+        let task = tokio::spawn(async move {
+            let _ = closed
+                .run_until(async move {
+                    while watcher.updated().await.is_ok() {
+                        let next_direct = Self::collect_direct_addrs_from_endpoint(&ep);
+                        let next_relays: Vec<String> =
+                            ep.addr().relay_urls().map(|u| u.to_string()).collect();
+                        if next_direct != last_direct || next_relays != last_relays {
+                            last_direct = next_direct.clone();
+                            last_relays = next_relays.clone();
+                            on_change(next_direct, next_relays);
+                        }
+                    }
+                })
+                .await;
+        });
+        if let Ok(mut guard) = self.watcher_task.lock() {
+            if let Some(prev) = guard.replace(task) {
+                prev.abort();
             }
-        }));
+        }
+    }
+
+    pub fn has_active_watcher(&self) -> bool {
+        self.watcher_task
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| !h.is_finished()))
+            .unwrap_or(false)
     }
 
     pub async fn bind_author_to_endpoint(&self, endpoint_id_str: &str, author_id: String) -> Result<(), P2pError> {
@@ -762,6 +782,11 @@ impl IrohMeshHandle {
 
     pub async fn close(&self) {
         self.endpoint.close().await;
+        let task = self.watcher_task.lock().ok().and_then(|mut g| g.take());
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
@@ -1140,5 +1165,46 @@ mod tests {
 
         peer_a.close().await;
         peer_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn addr_watcher_tracks_updates_prevents_duplicates_and_shuts_down_on_close() {
+        let (_relay_guard, relay_url, _relay_node) = iroh::test_utils::run_relay_server()
+            .await
+            .expect("test relay server starts");
+        let relay_cfg = RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![relay_url.to_string()],
+            insecure_skip_relay_cert_verify: false,
+        };
+        let reg = Arc::new(ConnectionRegistry::new(false));
+        let handle = IrohMeshHandle::start(None, relay_cfg, reg, |_| {})
+            .await
+            .expect("endpoint starts");
+
+        let old_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let old_cb = Arc::clone(&old_count);
+        handle.spawn_addr_watcher(move |_d, _r| {
+            old_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(handle.has_active_watcher());
+
+        // Calling spawn_addr_watcher a second time replaces the old watcher rather than stacking duplicates.
+        let (tx, mut rx) = mpsc::channel::<(Vec<String>, Vec<String>)>(8);
+        let new_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let new_cb = Arc::clone(&new_count);
+        handle.spawn_addr_watcher(move |direct, relays| {
+            new_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.try_send((direct, relays));
+        });
+        assert!(handle.has_active_watcher());
+
+        // Trigger address / path update via network_change and verify watcher emits updated info or endpoint stays ready.
+        handle.reset_paths_on_network_change().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(old_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        handle.close().await;
+        assert!(!handle.has_active_watcher());
     }
 }

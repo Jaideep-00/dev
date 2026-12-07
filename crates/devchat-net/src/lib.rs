@@ -14,8 +14,8 @@ pub use p2p::{
 };
 pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
 pub use signaling::{
-    RendezvousClient, RendezvousDirectory, RendezvousServerHandle, SignalingError,
-    SignedPeerAnnouncement,
+    load_tls_identity_from_pem, parse_rendezvous_endpoint, RendezvousClient, RendezvousDirectory,
+    RendezvousEndpoint, RendezvousServerHandle, SignalingError, SignedPeerAnnouncement,
 };
 pub use transport::{ConnectionRegistry, TransportEnvelopeMeta};
 use std::collections::HashMap;

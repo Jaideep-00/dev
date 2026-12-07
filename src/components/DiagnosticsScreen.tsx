@@ -69,11 +69,13 @@ interface DiagnosticsScreenProps {
   allPeersOffline: boolean;
   resourceProfile?: ResourceProfile;
   peerSnapshots?: PeerTransportSnapshot[];
+  relayConfig?: RelayConfig;
   rendezvousServer?: string;
   rendezvousStatus?: string | null;
   onChangeResourceProfile?: (next: ResourceProfile) => void;
   onConfigureRelay?: (cfg: RelayConfig) => Promise<string | null>;
   onConfigureRendezvous?: (serverHostPort: string) => Promise<{ ok: boolean; error?: string }>;
+  onCheckRendezvousHealth?: (serverHostPort: string) => Promise<{ ok: boolean; error?: string }>;
   onBack: () => void;
   onRestoreIdentity: (identity: LocalIdentity) => void;
   onCycleDiscoveryStage: () => void;
@@ -96,11 +98,13 @@ export function DiagnosticsScreen({
   allPeersOffline,
   resourceProfile = 'good_network',
   peerSnapshots = [],
+  relayConfig,
   rendezvousServer = '',
   rendezvousStatus = null,
   onChangeResourceProfile,
   onConfigureRelay,
   onConfigureRendezvous,
+  onCheckRendezvousHealth,
   onRestoreIdentity,
   onCycleDiscoveryStage,
   onToggleAllPeersOffline,
@@ -128,6 +132,14 @@ export function DiagnosticsScreen({
   useEffect(() => {
     setRendezvousInput(rendezvousServer);
   }, [rendezvousServer]);
+
+  useEffect(() => {
+    if (!relayConfig) return;
+    setRelayModeInput(relayConfig.mode);
+    if (relayConfig.customRelayUrls[0]) {
+      setCustomRelayUrl(relayConfig.customRelayUrls[0]);
+    }
+  }, [relayConfig]);
 
   useEffect(() => {
     let cancelled = false;
@@ -818,51 +830,86 @@ export function DiagnosticsScreen({
                     </div>
                   )}
                   {onConfigureRendezvous && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <input
-                        type="text"
-                        aria-label="Rendezvous server host:port"
-                        value={rendezvousInput}
-                        onChange={(e) => setRendezvousInput(e.target.value)}
-                        placeholder="rendezvous.example.com:8787 (optional)"
-                        className="flex-1 min-w-[200px] h-8 px-2.5 rounded-[6px] border font-mono text-xs"
-                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                      />
-                      <button
-                        type="button"
-                        disabled={savingRendezvous}
-                        onClick={() => {
-                          setSavingRendezvous(true);
-                          void onConfigureRendezvous(rendezvousInput.trim())
-                            .then((res) => {
-                              setLastNotice(
-                                res.ok
-                                  ? {
-                                      kind: 'ok',
-                                      text: rendezvousInput.trim()
-                                        ? `Rendezvous directory configured (${rendezvousInput.trim()}).`
-                                        : 'Cleared rendezvous directory address.',
-                                    }
-                                  : {
-                                      kind: 'err',
-                                      text: res.error ?? 'Invalid rendezvous server host:port.',
-                                    },
-                              );
-                            })
-                            .finally(() => setSavingRendezvous(false));
-                        }}
-                        className="h-8 px-3 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
-                        style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                      >
-                        {savingRendezvous ? 'Saving…' : 'Save directory'}
-                      </button>
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          aria-label="Rendezvous server TLS host:port"
+                          value={rendezvousInput}
+                          onChange={(e) => setRendezvousInput(e.target.value)}
+                          placeholder="https://rendezvous.example.com or host:8443"
+                          className="flex-1 min-w-[200px] h-8 px-2.5 rounded-[6px] border font-mono text-xs"
+                          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                        />
+                        <button
+                          type="button"
+                          disabled={savingRendezvous}
+                          onClick={() => {
+                            setSavingRendezvous(true);
+                            void onConfigureRendezvous(rendezvousInput.trim())
+                              .then((res) => {
+                                setLastNotice(
+                                  res.ok
+                                    ? {
+                                        kind: 'ok',
+                                        text: rendezvousInput.trim()
+                                          ? `TLS rendezvous directory configured (${rendezvousInput.trim()}).`
+                                          : 'Cleared rendezvous directory address.',
+                                      }
+                                    : {
+                                        kind: 'err',
+                                        text: res.error ?? 'Invalid TLS rendezvous host:port.',
+                                      },
+                                );
+                              })
+                              .finally(() => setSavingRendezvous(false));
+                          }}
+                          className="h-8 px-3 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                        >
+                          {savingRendezvous ? 'Saving…' : 'Save directory'}
+                        </button>
+                        {onCheckRendezvousHealth && (
+                          <button
+                            type="button"
+                            disabled={savingRendezvous || !rendezvousInput.trim()}
+                            onClick={() => {
+                              setSavingRendezvous(true);
+                              void onCheckRendezvousHealth(rendezvousInput.trim())
+                                .then((res) => {
+                                  setLastNotice(
+                                    res.ok
+                                      ? {
+                                          kind: 'ok',
+                                          text: `Verified TLS 1.2/1.3 rendezvous certificate and health endpoint at ${rendezvousInput.trim()}.`,
+                                        }
+                                      : {
+                                          kind: 'err',
+                                          text: res.error ?? 'TLS rendezvous health check failed.',
+                                        },
+                                  );
+                                })
+                                .finally(() => setSavingRendezvous(false));
+                            }}
+                            className="h-8 px-3 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                          >
+                            Verify TLS
+                          </button>
+                        )}
+                      </div>
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        Uses TLS 1.2/1.3 with strict certificate and hostname validation. Only blinded room tags and signed endpoint hints are shared; optional for LAN.
+                      </div>
                     </div>
                   )}
-                  {rendezvousStatus && (
-                    <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                      Rendezvous: {rendezvousStatus}
-                    </div>
-                  )}
+                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    Rendezvous:{' '}
+                    {rendezvousStatus ??
+                      (rendezvousServer
+                        ? `Configured (${rendezvousServer}) — awaiting next signed announce`
+                        : 'Not configured (LAN messaging and QR direct P2P active)')}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">

@@ -305,6 +305,13 @@ export type LanWirePacket =
        * is never transmitted in any LAN packet.
        */
       proofHex: string;
+      /**
+       * Optional requester P2P routing hints so a host that received this
+       * request over LAN can still reply to a cross-network joiner.
+       */
+      endpointId?: string;
+      relayUrl?: string;
+      directAddrs?: string[];
     }
   | {
       type: 'join_accept';
@@ -921,6 +928,33 @@ export class BrowserLanMesh {
   }
 }
 
+/** Validates optional P2P routing hints (`endpointId`, `relayUrl`, `directAddrs`). */
+function hasValidEndpointHintFields(pkt: {
+  endpointId?: unknown;
+  relayUrl?: unknown;
+  directAddrs?: unknown;
+}): boolean {
+  const endpointOk =
+    pkt.endpointId === undefined ||
+    (typeof pkt.endpointId === 'string' &&
+      validateSafeEndpointId(pkt.endpointId) !== undefined);
+  const relayOk =
+    pkt.relayUrl === undefined ||
+    (typeof pkt.relayUrl === 'string' && validateSafeRelayUrl(pkt.relayUrl) !== undefined);
+  const addrsOk =
+    pkt.directAddrs === undefined ||
+    (Array.isArray(pkt.directAddrs) &&
+      pkt.directAddrs.length <= 8 &&
+      pkt.directAddrs.every(
+        (a) =>
+          typeof a === 'string' &&
+          a.length >= 3 &&
+          a.length <= 128 &&
+          !/[\x00-\x1f\x7f]/.test(a),
+      ));
+  return endpointOk && relayOk && addrsOk;
+}
+
 /**
  * Validates a LAN wire packet structure and enforces size/range bounds to
  * prevent malformed, oversized, or resource-exhausting packets from being processed.
@@ -959,18 +993,7 @@ export function validateLanWirePacket(
           (Number.isSafeInteger(pkt.bulkTcpPort) &&
             pkt.bulkTcpPort > 0 &&
             pkt.bulkTcpPort <= 65_535)) &&
-        (pkt.endpointId === undefined || validateSafeEndpointId(pkt.endpointId) !== undefined) &&
-        (pkt.relayUrl === undefined || validateSafeRelayUrl(pkt.relayUrl) !== undefined) &&
-        (pkt.directAddrs === undefined ||
-          (Array.isArray(pkt.directAddrs) &&
-            pkt.directAddrs.length <= 8 &&
-            pkt.directAddrs.every(
-              (a) =>
-                typeof a === 'string' &&
-                a.length >= 3 &&
-                a.length <= 128 &&
-                !/[\x00-\x1f\x7f]/.test(a),
-            )))
+        hasValidEndpointHintFields(pkt)
       );
     case 'join_request':
       return (
@@ -980,7 +1003,8 @@ export function validateLanWirePacket(
         isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
         Number.isSafeInteger(pkt.timestampMs) &&
         pkt.timestampMs > 0 &&
-        isValidHmacProofHex(pkt.proofHex)
+        isValidHmacProofHex(pkt.proofHex) &&
+        hasValidEndpointHintFields(pkt)
       );
     case 'join_accept':
       return (

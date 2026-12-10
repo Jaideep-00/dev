@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { deriveBlindedJoinCodeTag } from './joinCode';
 import {
   PeerEndpointDirectory,
+  buildRendezvousRoomTags,
   deriveBlindedRoomTag,
+  isJoinAcceptDelivered,
   sanitizeDirectSocketAddrs,
+  selectHostAnnouncement,
+  selectRoomsForRendezvousDiscovery,
+  validateCustomCaPemInput,
   validateDirectSocketAddr,
   validateRendezvousServerHostPort,
 } from './rendezvous';
@@ -212,5 +218,144 @@ describe('rendezvous - blinded tags, address sanitization, and peer directory se
     });
     expect(second?.directAddrs).toEqual(['192.168.1.40:41739']);
     expect(second?.roomIds).toEqual(['room-1', 'room-2']);
+  });
+
+  it('prioritizes blinded join-code tags for owned rooms with an open invite', async () => {
+    const now = 1_700_000_000_000;
+    const rooms = [
+      {
+        roomId: 'room-open',
+        ownerId: 'host',
+        joinCode: 'ABCD-EFGH-JKLM',
+        inviteActive: true,
+        inviteExpiresAtMs: now + 60_000,
+      },
+      {
+        roomId: 'room-closed',
+        ownerId: 'host',
+        joinCode: '2345-6789-LMNP',
+        inviteActive: false,
+        inviteExpiresAtMs: null,
+      },
+      {
+        roomId: 'room-expired',
+        ownerId: 'host',
+        joinCode: 'QRST-UVWX-YZ23',
+        inviteActive: true,
+        inviteExpiresAtMs: now - 1,
+      },
+      {
+        roomId: 'room-other-owner',
+        ownerId: 'someone-else',
+        joinCode: '2345-6789-LMNP',
+        inviteActive: true,
+        inviteExpiresAtMs: now + 60_000,
+      },
+    ];
+
+    const tags = await buildRendezvousRoomTags({ rooms, selfAuthorId: 'host', nowMs: now });
+    const openCodeTag = await deriveBlindedJoinCodeTag('ABCDEFGHJKLM');
+    expect(tags[0]).toBe(openCodeTag);
+    expect(tags).toHaveLength(rooms.length + 1);
+    expect(new Set(tags).size).toBe(tags.length);
+    expect(tags).toContain(await deriveBlindedRoomTag('room-open'));
+    expect(tags).not.toContain(await deriveBlindedJoinCodeTag('23456789LMNP'));
+    expect(tags).not.toContain(await deriveBlindedJoinCodeTag('QRSTUVWXYZ23'));
+  });
+
+  it('caps announced tags at the signaling server limit', async () => {
+    const now = 1_700_000_000_000;
+    const rooms = Array.from({ length: 24 }, (_, index) => ({
+      roomId: `room-${index}`,
+      ownerId: 'host',
+      joinCode: 'ABCD-EFGH-JKLM',
+      inviteActive: true,
+      inviteExpiresAtMs: now + 60_000,
+    }));
+    const tags = await buildRendezvousRoomTags({
+      rooms,
+      selfAuthorId: 'host',
+      nowMs: now,
+      maxTags: 16,
+    });
+    expect(tags).toHaveLength(16);
+  });
+
+  it('requires P2P delivery for remote joins but accepts either path for LAN joins', () => {
+    expect(isJoinAcceptDelivered({ isRemote: true, lanOk: true, p2pDelivered: 0 })).toBe(false);
+    expect(isJoinAcceptDelivered({ isRemote: true, lanOk: false, p2pDelivered: 1 })).toBe(true);
+    expect(isJoinAcceptDelivered({ isRemote: false, lanOk: true, p2pDelivered: 0 })).toBe(true);
+    expect(isJoinAcceptDelivered({ isRemote: false, lanOk: false, p2pDelivered: 1 })).toBe(true);
+    expect(isJoinAcceptDelivered({ isRemote: false, lanOk: false, p2pDelivered: 0 })).toBe(false);
+  });
+
+  it('selects only a fresh, non-self, well-formed host announcement', () => {
+    const now = 1_700_000_000_000;
+    const stale = makeAnnouncement({
+      authorId: 'host',
+      endpointId: EID_A,
+      issuedAtMs: now - 10_000,
+      expiresAtMs: now + 60_000,
+    });
+    const fresh = makeAnnouncement({
+      authorId: 'host',
+      endpointId: EID_B,
+      issuedAtMs: now,
+      expiresAtMs: now + 120_000,
+    });
+
+    expect(
+      selectHostAnnouncement({ announcements: [stale, fresh], selfAuthorId: 'joiner', nowMs: now }),
+    ).toBe(fresh);
+    expect(
+      selectHostAnnouncement({
+        announcements: [makeAnnouncement({ authorId: 'joiner' })],
+        selfAuthorId: 'joiner',
+        nowMs: now,
+      }),
+    ).toBeNull();
+    expect(
+      selectHostAnnouncement({
+        announcements: [makeAnnouncement({ expiresAtMs: now - 1 })],
+        selfAuthorId: 'joiner',
+        nowMs: now,
+      }),
+    ).toBeNull();
+    expect(
+      selectHostAnnouncement({
+        announcements: [makeAnnouncement({ endpointId: 'not-hex' })],
+        selfAuthorId: 'joiner',
+        nowMs: now,
+      }),
+    ).toBeNull();
+  });
+
+  it('validates custom root CA PEM bundles safely without allowing arbitrary text', () => {
+    expect(validateCustomCaPemInput('')).toEqual({ ok: true, pem: '' });
+    const sample = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+    expect(validateCustomCaPemInput(`  ${sample}  `)).toEqual({ ok: true, pem: sample });
+    expect(validateCustomCaPemInput('not-a-cert').ok).toBe(false);
+    expect(
+      validateCustomCaPemInput(
+        `-----BEGIN CERTIFICATE-----\n${'A'.repeat(65 * 1024)}\n-----END CERTIFICATE-----`,
+      ).ok,
+    ).toBe(false);
+  });
+
+  it('rotates discovery across many rooms while always prioritizing activeRoomId', () => {
+    const rooms = Array.from({ length: 8 }, (_, idx) => ({ roomId: `r-${idx}` }));
+    const first = selectRoomsForRendezvousDiscovery(rooms, 'r-6', 0, 4);
+    expect(first.batch.map((r) => r.roomId)).toEqual(['r-6', 'r-0', 'r-1', 'r-2']);
+
+    const second = selectRoomsForRendezvousDiscovery(rooms, 'r-6', first.nextCursor, 4);
+    expect(second.batch.map((r) => r.roomId)).toEqual(['r-6', 'r-3', 'r-4', 'r-5']);
+
+    const dir = new PeerEndpointDirectory();
+    const now = 1_700_000_000_000;
+    dir.upsertRendezvousAnnouncement({
+      announcement: makeAnnouncement({ issuedAtMs: now, expiresAtMs: now + 10_000 }),
+      nowMs: now,
+    });
+    expect(dir.pruneExpiredAuthors(now + 10_001)).toEqual(['peer-a']);
   });
 });

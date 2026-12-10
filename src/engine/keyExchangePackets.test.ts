@@ -227,6 +227,46 @@ describe('keyExchangePackets - join flow integration', () => {
     }
   });
 
+  it('carries optional requester P2P hints without altering the join proof', async () => {
+    const endpointId = 'a'.repeat(64);
+    const withHints = await createJoinRequest({
+      identity: bob,
+      canonicalCode: joinCode,
+      requestId: 'req-hints',
+      timestampMs: NOW,
+      endpointId,
+      relayUrl: 'https://relay.example.com',
+      directAddrs: ['203.0.113.10:41739', '192.168.1.50:41739'],
+    });
+    expect(withHints.endpointId).toBe(endpointId);
+    expect(withHints.relayUrl).toBe('https://relay.example.com');
+    expect(withHints.directAddrs).toEqual(['203.0.113.10:41739', '192.168.1.50:41739']);
+    expect(validateLanWirePacket(withHints)).toBe(true);
+
+    const match = await matchJoinRequest({
+      rooms: { [room.roomId]: room },
+      hostId: host.authorId,
+      senderId: withHints.senderId,
+      displayName: withHints.displayName,
+      requestId: withHints.requestId,
+      timestampMs: withHints.timestampMs,
+      proofHex: withHints.proofHex,
+      nowMs: NOW,
+    });
+    expect(match.status).toBe('ok');
+
+    const withoutHints = await createJoinRequest({
+      identity: bob,
+      canonicalCode: joinCode,
+      requestId: 'req-no-hints',
+      timestampMs: NOW,
+    });
+    expect(withoutHints.endpointId).toBeUndefined();
+    expect(withoutHints.relayUrl).toBeUndefined();
+    expect(withoutHints.directAddrs).toBeUndefined();
+    expect(validateLanWirePacket(withoutHints)).toBe(true);
+  });
+
   it('rejects an accept addressed to a different recipient', async () => {
     const { request, accept } = await buildAccept('req-wrong-recipient');
     await expect(

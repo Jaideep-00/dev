@@ -409,6 +409,43 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
     expect(JSON.stringify(pkt)).not.toContain(joinCode);
   });
 
+  it('accepts join_request carrying valid P2P routing hints', () => {
+    const pkt = {
+      type: 'join_request' as const,
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      requestId: 'req-1',
+      timestampMs: 1000,
+      proofHex: VALID_PROOF,
+      endpointId: 'a'.repeat(64),
+      relayUrl: 'https://relay.example.com',
+      directAddrs: ['203.0.113.10:41739', '[2001:db8::2]:41739'],
+    };
+    expect(validateLanWirePacket(pkt)).toBe(true);
+  });
+
+  it('rejects join_request with malformed P2P routing hints', () => {
+    const base = {
+      type: 'join_request' as const,
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      requestId: 'req-1',
+      timestampMs: 1000,
+      proofHex: VALID_PROOF,
+    };
+    expect(validateLanWirePacket({ ...base, endpointId: 'not-hex' })).toBe(false);
+    expect(validateLanWirePacket({ ...base, relayUrl: 'http://relay.example.com' })).toBe(false);
+    expect(validateLanWirePacket({ ...base, directAddrs: ['x'.repeat(129)] })).toBe(false);
+    expect(
+      validateLanWirePacket({
+        ...base,
+        directAddrs: Array.from({ length: 9 }, (_, i) => `203.0.113.${i}:41739`),
+      }),
+    ).toBe(false);
+  });
+
   it('rejects legacy join_request that carries a plaintext join code', () => {
     const legacy = {
       type: 'join_request',

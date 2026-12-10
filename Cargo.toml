@@ -6,6 +6,8 @@ members = [
   "crates/devchat-store",
   "crates/devchat-net",
   "crates/devchat-cli",
+  "crates/devchat-identity",
+  "crates/devchat-quinn",
   "src-tauri",
 ]
 

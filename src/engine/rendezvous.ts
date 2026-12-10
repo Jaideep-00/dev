@@ -1,9 +1,156 @@
+import { deriveBlindedJoinCodeTag, parseJoinCode } from './joinCode';
 import { validateSafeEndpointId, validateSafeRelayUrl } from './qrInvite';
 import type { SignedPeerAnnouncement } from './tauriBridge';
 
 export const MAX_DIRECT_ADDRS = 8;
+export const MAX_RENDEZVOUS_ROOM_TAGS = 16;
 export const RENDEZVOUS_REFRESH_LEAD_MS = 45_000;
 export const RENDEZVOUS_DEFAULT_TTL_MS = 180_000;
+export const MAX_CUSTOM_CA_PEM_BYTES = 64 * 1024;
+
+/**
+ * Validates an optional custom Root CA PEM bundle for self-hosted TLS rendezvous
+ * deployments without weakening X.509 chain or SAN hostname verification.
+ */
+export function validateCustomCaPemInput(
+  raw: string,
+): { ok: true; pem: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, pem: '' };
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_CUSTOM_CA_PEM_BYTES) {
+    return { ok: false, error: 'Custom root CA PEM exceeds 64 KiB limit.' };
+  }
+  const hasBegin = trimmed.includes('-----BEGIN CERTIFICATE-----');
+  const hasEnd = trimmed.includes('-----END CERTIFICATE-----');
+  if (!hasBegin || !hasEnd) {
+    return {
+      ok: false,
+      error: 'Custom root CA must contain PEM-encoded X.509 certificate(s).',
+    };
+  }
+  return { ok: true, pem: trimmed };
+}
+
+/**
+ * Selects a bounded discovery batch per tick, always prioritizing the active
+ * room first and round-robin rotating through any additional active rooms so
+ * rooms beyond index 4 never starve.
+ */
+export function selectRoomsForRendezvousDiscovery<T extends { roomId: string }>(
+  activeRooms: ReadonlyArray<T>,
+  activeRoomId: string | null,
+  cursor: number,
+  maxRooms: number = 6,
+): { batch: T[]; nextCursor: number } {
+  if (activeRooms.length === 0 || maxRooms <= 0) {
+    return { batch: [], nextCursor: 0 };
+  }
+  if (activeRooms.length <= maxRooms) {
+    const activeIdx = activeRoomId
+      ? activeRooms.findIndex((r) => r.roomId === activeRoomId)
+      : -1;
+    if (activeIdx <= 0) {
+      return { batch: [...activeRooms], nextCursor: 0 };
+    }
+    const active = activeRooms[activeIdx];
+    const rest = activeRooms.filter((_, idx) => idx !== activeIdx);
+    return { batch: [active, ...rest], nextCursor: 0 };
+  }
+
+  const batch: T[] = [];
+  const included = new Set<string>();
+  const active = activeRoomId ? activeRooms.find((r) => r.roomId === activeRoomId) : undefined;
+  if (active) {
+    batch.push(active);
+    included.add(active.roomId);
+  }
+  const remaining = activeRooms.filter((r) => !included.has(r.roomId));
+  const safeCursor = remaining.length > 0 ? Math.abs(cursor) % remaining.length : 0;
+  const slotsLeft = maxRooms - batch.length;
+  for (let i = 0; i < Math.min(slotsLeft, remaining.length); i += 1) {
+    batch.push(remaining[(safeCursor + i) % remaining.length]);
+  }
+  const nextCursor = remaining.length > 0 ? (safeCursor + slotsLeft) % remaining.length : 0;
+  return { batch, nextCursor };
+}
+
+export interface RendezvousRoomSummary {
+  roomId: string;
+  ownerId: string;
+  joinCode: string;
+  inviteActive?: boolean;
+  inviteExpiresAtMs?: number | null;
+}
+
+/**
+ * Builds the bounded list of blinded tags a host announces: a join-code tag for
+ * every owned room with an open invite (so a joiner holding the typed code can
+ * locate the host), followed by the ordinary per-room tags. The server accepts
+ * at most `MAX_RENDEZVOUS_ROOM_TAGS` tags, so code tags are prioritized.
+ */
+export async function buildRendezvousRoomTags(params: {
+  rooms: ReadonlyArray<RendezvousRoomSummary>;
+  selfAuthorId: string;
+  nowMs?: number;
+  maxTags?: number;
+}): Promise<string[]> {
+  const nowMs = params.nowMs ?? Date.now();
+  const maxTags = Math.max(1, params.maxTags ?? MAX_RENDEZVOUS_ROOM_TAGS);
+  const codeTags: string[] = [];
+  for (const room of params.rooms) {
+    if (room.ownerId !== params.selfAuthorId) continue;
+    if (!room.inviteActive) continue;
+    if (room.inviteExpiresAtMs != null && room.inviteExpiresAtMs <= nowMs) continue;
+    const parsed = parseJoinCode(room.joinCode);
+    if (!parsed.ok) continue;
+    codeTags.push(await deriveBlindedJoinCodeTag(parsed.canonical));
+  }
+  const roomTags = await Promise.all(params.rooms.map((room) => deriveBlindedRoomTag(room.roomId)));
+  return Array.from(new Set([...codeTags, ...roomTags])).slice(0, maxTags);
+}
+
+/**
+ * Delivery policy for a host's `join_accept`. A request that originated over
+ * P2P (cross-network) must be answered over P2P; a LAN request may be answered
+ * over either transport. A LAN broadcast "success" is never treated as proof
+ * that a different-network joiner received the reply.
+ */
+export function isJoinAcceptDelivered(params: {
+  isRemote: boolean;
+  lanOk: boolean;
+  p2pDelivered: number;
+}): boolean {
+  if (params.p2pDelivered > 0) return true;
+  return !params.isRemote && params.lanOk;
+}
+
+/**
+ * Picks the freshest valid host announcement returned by a join-code tag lookup.
+ * The native client already verifies each Ed25519 announcement signature; this
+ * additionally rejects expired, self, and malformed endpoint entries.
+ */
+export function selectHostAnnouncement(params: {
+  announcements: ReadonlyArray<SignedPeerAnnouncement>;
+  selfAuthorId: string;
+  nowMs?: number;
+}): SignedPeerAnnouncement | null {
+  const nowMs = params.nowMs ?? Date.now();
+  const candidates = params.announcements
+    .filter((ann) => {
+      if (!ann || typeof ann !== 'object') return false;
+      if (!ann.authorId || ann.authorId === params.selfAuthorId) return false;
+      if (
+        typeof ann.endpointId !== 'string' ||
+        validateSafeEndpointId(ann.endpointId) !== ann.endpointId
+      ) {
+        return false;
+      }
+      if (!Number.isSafeInteger(ann.expiresAtMs) || ann.expiresAtMs <= nowMs) return false;
+      return true;
+    })
+    .sort((a, b) => (b.issuedAtMs ?? 0) - (a.issuedAtMs ?? 0));
+  return candidates[0] ?? null;
+}
 
 export interface PeerP2pCandidate {
   authorId: string;
@@ -393,15 +540,19 @@ export class PeerEndpointDirectory {
     return false;
   }
 
-  pruneExpired(nowMs: number = Date.now()): number {
-    let removed = 0;
+  pruneExpiredAuthors(nowMs: number = Date.now()): string[] {
+    const removed: string[] = [];
     for (const [authorId, entry] of this.peers.entries()) {
       if (entry.expiresAtMs !== undefined && entry.expiresAtMs <= nowMs) {
         this.peers.delete(authorId);
-        removed += 1;
+        removed.push(authorId);
       }
     }
     return removed;
+  }
+
+  pruneExpired(nowMs: number = Date.now()): number {
+    return this.pruneExpiredAuthors(nowMs).length;
   }
 
   delete(authorId: string): void {

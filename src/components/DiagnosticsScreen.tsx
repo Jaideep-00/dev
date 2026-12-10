@@ -40,6 +40,7 @@ import {
   type PeerTransportSnapshot,
   type ResourceProfile,
 } from '../engine/transport';
+import { validateCustomCaPemInput } from '../engine/rendezvous';
 import type {
   DiagnosticsCounters,
   DiscoveryStage,
@@ -71,11 +72,18 @@ interface DiagnosticsScreenProps {
   peerSnapshots?: PeerTransportSnapshot[];
   relayConfig?: RelayConfig;
   rendezvousServer?: string;
+  rendezvousCustomCaPem?: string;
   rendezvousStatus?: string | null;
   onChangeResourceProfile?: (next: ResourceProfile) => void;
   onConfigureRelay?: (cfg: RelayConfig) => Promise<string | null>;
-  onConfigureRendezvous?: (serverHostPort: string) => Promise<{ ok: boolean; error?: string }>;
-  onCheckRendezvousHealth?: (serverHostPort: string) => Promise<{ ok: boolean; error?: string }>;
+  onConfigureRendezvous?: (
+    serverHostPort: string,
+    customCaPem?: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onCheckRendezvousHealth?: (
+    serverHostPort: string,
+    customCaPem?: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   onBack: () => void;
   onRestoreIdentity: (identity: LocalIdentity) => void;
   onCycleDiscoveryStage: () => void;
@@ -100,6 +108,7 @@ export function DiagnosticsScreen({
   peerSnapshots = [],
   relayConfig,
   rendezvousServer = '',
+  rendezvousCustomCaPem = '',
   rendezvousStatus = null,
   onChangeResourceProfile,
   onConfigureRelay,
@@ -126,12 +135,21 @@ export function DiagnosticsScreen({
   const [relayModeInput, setRelayModeInput] = useState<RelayConfigMode>('default_public');
   const [savingRelay, setSavingRelay] = useState(false);
   const [rendezvousInput, setRendezvousInput] = useState(rendezvousServer);
+  const [customCaPemInput, setCustomCaPemInput] = useState(rendezvousCustomCaPem);
+  const [showCustomCaField, setShowCustomCaField] = useState(Boolean(rendezvousCustomCaPem));
   const [savingRendezvous, setSavingRendezvous] = useState(false);
   const backupFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setRendezvousInput(rendezvousServer);
   }, [rendezvousServer]);
+
+  useEffect(() => {
+    setCustomCaPemInput(rendezvousCustomCaPem);
+    if (rendezvousCustomCaPem) {
+      setShowCustomCaField(true);
+    }
+  }, [rendezvousCustomCaPem]);
 
   useEffect(() => {
     if (!relayConfig) return;
@@ -845,8 +863,13 @@ export function DiagnosticsScreen({
                           type="button"
                           disabled={savingRendezvous}
                           onClick={() => {
+                            const caCheck = validateCustomCaPemInput(customCaPemInput);
+                            if (!caCheck.ok) {
+                              setLastNotice({ kind: 'err', text: caCheck.error });
+                              return;
+                            }
                             setSavingRendezvous(true);
-                            void onConfigureRendezvous(rendezvousInput.trim())
+                            void onConfigureRendezvous(rendezvousInput.trim(), caCheck.pem)
                               .then((res) => {
                                 setLastNotice(
                                   res.ok
@@ -874,8 +897,13 @@ export function DiagnosticsScreen({
                             type="button"
                             disabled={savingRendezvous || !rendezvousInput.trim()}
                             onClick={() => {
+                              const caCheck = validateCustomCaPemInput(customCaPemInput);
+                              if (!caCheck.ok) {
+                                setLastNotice({ kind: 'err', text: caCheck.error });
+                                return;
+                              }
                               setSavingRendezvous(true);
-                              void onCheckRendezvousHealth(rendezvousInput.trim())
+                              void onCheckRendezvousHealth(rendezvousInput.trim(), caCheck.pem)
                                 .then((res) => {
                                   setLastNotice(
                                     res.ok
@@ -896,6 +924,29 @@ export function DiagnosticsScreen({
                           >
                             Verify TLS
                           </button>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomCaField((prev) => !prev)}
+                          className="text-[11px] font-semibold underline cursor-pointer"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          {showCustomCaField
+                            ? 'Hide custom Root CA PEM'
+                            : 'Configure optional private Root CA PEM (self-hosted TLS)'}
+                        </button>
+                        {showCustomCaField && (
+                          <textarea
+                            aria-label="Optional custom Root CA PEM"
+                            value={customCaPemInput}
+                            onChange={(e) => setCustomCaPemInput(e.target.value)}
+                            rows={3}
+                            placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                            className="w-full p-2 rounded-[6px] border font-mono text-[11px]"
+                            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                          />
                         )}
                       </div>
                       <div className="text-[11px]" style={{ color: 'var(--muted)' }}>

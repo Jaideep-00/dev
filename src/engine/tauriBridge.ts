@@ -483,17 +483,20 @@ export async function announceNativeRendezvous(params: {
   directAddrs?: string[];
   roomTags?: string[];
   ttlMs?: number;
+  customCaPem?: string | null;
 }): Promise<{ ok: true; announcement: SignedPeerAnnouncement } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
     return { ok: false, error: 'Tauri runtime is unavailable' };
   }
   try {
+    const cleanCa = params.customCaPem?.trim() || null;
     const announcement = await invoke<SignedPeerAnnouncement>('announce_rendezvous', {
       serverAddr: params.serverAddr,
       authorId: params.authorId,
       directAddrs: params.directAddrs ?? [],
       roomTags: params.roomTags ?? [],
       ttlMs: params.ttlMs ?? null,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
     });
     return { ok: true, announcement };
   } catch (err) {
@@ -507,12 +510,15 @@ export async function announceNativeRendezvous(params: {
 export async function lookupNativeRendezvousPeer(
   serverAddr: string,
   endpointId: string,
+  customCaPem?: string | null,
 ): Promise<SignedPeerAnnouncement | null> {
   if (!isTauriRuntime()) return null;
   try {
+    const cleanCa = customCaPem?.trim() || null;
     return await invoke<SignedPeerAnnouncement | null>('lookup_rendezvous_peer', {
       serverAddr,
       endpointId,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
     });
   } catch {
     return null;
@@ -522,12 +528,15 @@ export async function lookupNativeRendezvousPeer(
 export async function lookupNativeRendezvousRoom(
   serverAddr: string,
   roomTag: string,
+  customCaPem?: string | null,
 ): Promise<SignedPeerAnnouncement[]> {
   if (!isTauriRuntime()) return [];
   try {
+    const cleanCa = customCaPem?.trim() || null;
     return await invoke<SignedPeerAnnouncement[]>('lookup_rendezvous_room', {
       serverAddr,
       roomTag,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
     });
   } catch {
     return [];
@@ -536,12 +545,17 @@ export async function lookupNativeRendezvousRoom(
 
 export async function checkNativeRendezvousHealth(
   serverAddr: string,
+  customCaPem?: string | null,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
     return { ok: false, error: 'Tauri runtime is unavailable' };
   }
   try {
-    await invoke('check_rendezvous_health', { serverAddr });
+    const cleanCa = customCaPem?.trim() || null;
+    await invoke('check_rendezvous_health', {
+      serverAddr,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
+    });
     return { ok: true };
   } catch (err) {
     return {

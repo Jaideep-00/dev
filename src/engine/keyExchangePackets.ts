@@ -214,6 +214,10 @@ export async function createJoinRequest(params: {
   canonicalCode: string;
   requestId: string;
   timestampMs?: number;
+  /** Optional local P2P hints so a host can reply to a cross-network joiner. */
+  endpointId?: string | null;
+  relayUrl?: string | null;
+  directAddrs?: string[];
 }): Promise<JoinRequestPacket> {
   if (!params.requestId) throw new Error('Join request id is required');
   if (!isValidEcP256PublicJwk(params.identity.publicKeyJwk)) {
@@ -233,6 +237,11 @@ export async function createJoinRequest(params: {
     params.requestId,
     timestampMs,
   );
+  const endpointId = params.endpointId?.trim();
+  const relayUrl = params.relayUrl?.trim();
+  const directAddrs = Array.isArray(params.directAddrs)
+    ? params.directAddrs.filter((a) => typeof a === 'string' && a.trim()).slice(0, 8)
+    : [];
   return {
     type: 'join_request',
     senderId: params.identity.authorId,
@@ -241,6 +250,9 @@ export async function createJoinRequest(params: {
     requestId: params.requestId,
     timestampMs,
     proofHex,
+    ...(endpointId ? { endpointId } : {}),
+    ...(relayUrl ? { relayUrl } : {}),
+    ...(directAddrs.length > 0 ? { directAddrs } : {}),
   };
 }
 

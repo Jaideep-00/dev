@@ -462,6 +462,40 @@ pub fn build_default_root_store() -> RootCertStore {
     store
 }
 
+const MAX_CUSTOM_CA_PEM_BYTES: usize = 64 * 1024;
+
+/// Builds the default production `RootCertStore` plus an optional explicit custom Root CA PEM chain.
+/// Never disables TLS certificate validation or SAN hostname/IP verification.
+pub fn build_root_store_with_custom_ca(
+    custom_ca_pem: Option<&str>,
+) -> Result<RootCertStore, SignalingError> {
+    use rustls::pki_types::pem::PemObject;
+    let mut store = build_default_root_store();
+    if let Some(raw_pem) = custom_ca_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_pem.len() > MAX_CUSTOM_CA_PEM_BYTES {
+            return Err(SignalingError::InvalidFormat(
+                "custom CA PEM exceeds size limit",
+            ));
+        }
+        let mut added = 0usize;
+        for cert_res in CertificateDer::pem_slice_iter(raw_pem.as_bytes()) {
+            let cert = cert_res.map_err(|e| {
+                SignalingError::Protocol(format!("invalid custom root CA PEM certificate: {e}"))
+            })?;
+            store
+                .add(cert)
+                .map_err(|e| SignalingError::Protocol(format!("rejected custom root CA cert: {e}")))?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(SignalingError::Protocol(
+                "custom CA PEM contained no valid X.509 certificate".into(),
+            ));
+        }
+    }
+    Ok(store)
+}
+
 pub fn load_tls_identity_from_pem(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -719,8 +753,15 @@ pub struct RendezvousClient {
 
 impl RendezvousClient {
     pub fn from_endpoint(raw_endpoint: &str) -> Result<Self, SignalingError> {
+        Self::from_endpoint_with_ca(raw_endpoint, None)
+    }
+
+    pub fn from_endpoint_with_ca(
+        raw_endpoint: &str,
+        custom_ca_pem: Option<&str>,
+    ) -> Result<Self, SignalingError> {
         let endpoint = parse_rendezvous_endpoint(raw_endpoint)?;
-        let root_store = build_default_root_store();
+        let root_store = build_root_store_with_custom_ca(custom_ca_pem)?;
         Self::with_root_store(endpoint, root_store, None)
     }
 
@@ -1260,12 +1301,13 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "quinn")]
     #[tokio::test]
-    async fn sign_new_with_seed_matches_iroh_endpoint_id() {
+    async fn sign_new_with_seed_matches_transport_endpoint_id() {
         let seed = [7u8; 32];
         let reg = Arc::new(crate::transport::ConnectionRegistry::new(false));
-        let handle = crate::p2p::IrohMeshHandle::start(
-            Some(seed),
+        let handle = crate::QuinnTransport::start(
+            &seed,
             crate::p2p::RelayConfig {
                 mode: crate::p2p::RelayConfigMode::Disabled,
                 custom_relay_urls: vec![],
@@ -1292,5 +1334,33 @@ mod tests {
         assert!(ann.verify(unix_now_ms()).is_ok());
 
         handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn custom_ca_pem_accepts_trusted_root_and_rejects_malformed_pem() {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "rendezvous.devchat.test".to_string(),
+        ])
+        .unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.signing_key.serialize_pem();
+        let (cert_chain, private_key) =
+            load_tls_identity_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+
+        let server = RendezvousServerHandle::start_tls("127.0.0.1:0", cert_chain, private_key)
+            .await
+            .unwrap();
+        let client_trusted = RendezvousClient::from_endpoint_with_ca(
+            &format!("https://rendezvous.devchat.test:{}", server.local_addr.port()),
+            Some(&cert_pem),
+        );
+        // Should construct successfully with valid PEM and reject malformed/oversized inputs.
+        assert!(client_trusted.is_ok());
+        assert!(build_root_store_with_custom_ca(Some("not-a-pem")).is_err());
+        let oversized = "A".repeat(MAX_CUSTOM_CA_PEM_BYTES + 1);
+        assert!(matches!(
+            build_root_store_with_custom_ca(Some(&oversized)),
+            Err(SignalingError::InvalidFormat(_))
+        ));
     }
 }

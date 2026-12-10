@@ -6,13 +6,15 @@ This document records the implemented cross-network P2P architecture across `cra
 
 ## 1. Hybrid Transport Stack & Connection Priority
 
-DevChat preserves existing local LAN communication independently while adding `iroh` (`v1.6.0`, `default-features = false, features = ["tls-ring", "portmapper"]`) for cross-network encrypted QUIC connectivity:
+DevChat preserves existing local LAN communication independently while adding **`devchat-quinn`** (pure-Rust `quinn` QUIC) for cross-network encrypted connectivity. Iroh is retained **only** inside `devchat-identity` for seed/EndpointId derivation and announcement signing — it no longer carries traffic, NAT traversal, discovery, or relay.
 
 1. **`LanDirect` (`UDP 41739` + `TCP 41740`)**: Default route on the same LAN/Wi-Fi subnet (`LanMeshHandle` supporting both broadcast & unicast IPv4/IPv6 + `BulkTcpHandle` for chunked file transfer).
-2. **`DirectIpv6`**: Global/reachable IPv6 QUIC peer link when permitted by firewalls.
-3. **`DirectIpv4`**: NAT-traversed UDP hole-punched QUIC peer link (`IrohMeshHandle`).
-4. **`PeerRelay`** *(Desktop opt-in only)*: Optional 1-hop forwarding of opaque E2E ciphertext via an authorized active desktop room member (`PeerRelayService`).
-5. **`ExternalRelay`**: Encrypted HTTPS/WebSocket (`443`) relay via user-configured `iroh-relay` endpoints (`RelayMode::Custom` / `RelayMode::Default`) when direct NAT traversal fails.
+2. **`DirectIpv6`**: Reported when a QUIC peer is reached over a global IPv6 address (the transport socket is IPv4-only today, so this requires an IPv6 peer address that is already reachable).
+3. **`DirectIpv4`**: Quinn QUIC link over a LAN, STUN-reflexive, or hole-punched peer address.
+4. **`PeerRelay`** *(Desktop opt-in only)*: Optional 1-hop forwarding of opaque E2E ciphertext via an authorized active desktop room member (`PeerRelayService`). This is the only relay fallback implemented; it ships disabled and is not yet wired to the send path.
+5. **`ExternalRelay`**: Not implemented. No TURN client and no WebSocket relay; `RelayConfig::custom_relay_urls` is only surfaced in status/metadata and is not dialed by the transport.
+
+`QuinnTransport` discovers its public candidate with an in-process RFC 5389 STUN Binding Request on the exact UDP port Quinn owns. Peer certificates are self-signed with the device Ed25519 identity key, and the client pins the peer key to the rendezvous EndpointId, so an intercepted rendezvous entry cannot impersonate a peer (mutual TLS also gives the server the client EndpointId).
 
 Path transitions use anti-flapping hysteresis (`PATH_HYSTERESIS_DWELL_MS = 15_000 ms` in `crates/devchat-core/src/transport.rs`): relay connections upgrade immediately once a direct path succeeds, while healthy direct links never thrash unnecessarily.
 
@@ -27,8 +29,9 @@ Path transitions use anti-flapping hysteresis (`PATH_HYSTERESIS_DWELL_MS = 15_00
 
 - **`crates/devchat-net/src/signaling.rs`**: Implements `SignedPeerAnnouncement` (Ed25519 signed over canonical `(authorId, endpointId, relayUrl, directAddrs, roomTags, issuedAtMs, expiresAtMs, nonce)`), bounded TTL-only `RendezvousDirectory` (in-memory, max `2,048` peers, TTL `<= 10 min`, expiry-aware nonce replay & stale-sequence protection), TLS 1.2/1.3 server serving (`RendezvousServerHandle::start_tls`), and strict certificate/hostname-verified `RendezvousClient` (`rustls` + `webpki-roots` + `rustls-native-certs`).
 - **Deployable Service (`crates/devchat-net/src/bin/devchat-rendezvous.rs`)**: Standalone ephemeral signaling binary. Run with native TLS (`cargo run -p devchat-net --bin devchat-rendezvous -- --bind 0.0.0.0:8443 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem`) or behind a TLS-terminating reverse proxy (`--bind 127.0.0.1:8787 --allow-reverse-proxy-http`).
-- **Desktop Configuration**: Configure the production hostname and port (for example `https://rendezvous.your-domain.example` or `rendezvous.your-domain.example:8443`) in **Security & Diagnostics -> Rendezvous directory**, or supply a deployment default at build/launch time via `DEVCHAT_RENDEZVOUS_SERVER` / `VITE_DEVCHAT_RENDEZVOUS_SERVER`. No rendezvous address is hardcoded in source.
+- **Desktop Configuration**: Configure the production hostname and port (for example `https://rendezvous.your-domain.example` or `rendezvous.your-domain.example:8443`) in **Security & Diagnostics -> Rendezvous directory**, optionally attach a PEM-encoded private Root CA (still enforcing full X.509 signature, expiry, and SAN hostname checks — verification is never disabled), or supply a deployment default at build/launch time via `DEVCHAT_RENDEZVOUS_SERVER` / `VITE_DEVCHAT_RENDEZVOUS_SERVER`. No rendezvous address is hardcoded in source.
 - **QR Invite URIs (`src/engine/qrInvite.ts`)**: Version 1 & Ed25519/ECDSA-signed Version 2 `devchat://join?...` URIs carrying `eid` and optional `relay` hints, rejecting `http://` relay URLs or plaintext key fields.
+- **Typed-code discovery (`src/engine/joinCode.ts`, `src/engine/rendezvous.ts`)**: While an invite is open, the owner also announces a blinded `SHA-256("devchat-join-tag:v1:" + canonicalCode)` tag. A joiner who types the 12-character code derives the same tag, resolves the host endpoint through the rendezvous directory, and sends the proof-only `join_request` over Iroh. The code itself is never transmitted; only its blinded tag and the existing HMAC proof appear on the wire. Join requests optionally carry the requester's `endpointId`/`relayUrl`/`directAddrs` so a host that received the request over LAN can still reply over P2P.
 
 ---
 
@@ -64,6 +67,8 @@ Separate ALPN lanes (`devchat/ctrl/1` for chat/acks/sync/join vs. `devchat/bulk/
 ---
 
 ## 5. Cross-Network P2P Test Matrix
+
+> **Historical note:** rows that mention `IrohMeshHandle`, `iroh-relay`, or `iroh::test_utils` describe the pre-Phase-2 transport and are no longer reproducible; the Iroh transport was removed (Iroh is identity-only). The current matrix status is: LAN UDP/TCP and Quinn loopback pass automated tests, STUN discovery and identity pinning have unit tests, and no physical cross-network/WAN run has been performed.
 
 | # | Scenario | Method / Scope | Expected Result | Status & Evidence |
 | :--- | :--- | :--- | :--- | :--- |

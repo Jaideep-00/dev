@@ -18,8 +18,8 @@ use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
     build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
     parse_rendezvous_endpoint, selected_lan_interface, validate_bulk_tcp_frame_with_type,
-    validate_inbound_udp_frame, BulkTcpHandle, ConnectionRegistry, IrohMeshHandle, LanMeshHandle,
-    PeerRelayService, RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
+    validate_inbound_udp_frame, BulkTcpHandle, ConnectionRegistry, LanMeshHandle, PeerRelayService,
+    QuinnTransport, RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
     MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
@@ -80,7 +80,7 @@ struct AppState {
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
     bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
-    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
     p2p_mesh_error: Arc<RwLock<Option<String>>>,
     p2p_secret_key: Mutex<Option<ZeroizedP2pSecret>>,
     p2p_relay_config: Arc<RwLock<RelayConfig>>,
@@ -609,15 +609,15 @@ fn copy_unlocked_p2p_secret(state: &AppState) -> Result<[u8; 32], String> {
 
 async fn start_p2p_mesh_with_key(
     app_handle: tauri::AppHandle,
-    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
     p2p_mesh_error: Arc<RwLock<Option<String>>>,
     reg: Arc<ConnectionRegistry>,
     relay_config: RelayConfig,
     mut key_bytes: [u8; 32],
 ) -> Result<String, String> {
     let emitter = app_handle.clone();
-    let res = IrohMeshHandle::start(
-        Some(key_bytes),
+    let res = QuinnTransport::start(
+        &key_bytes,
         relay_config,
         reg,
         move |pkt| {
@@ -863,9 +863,11 @@ async fn announce_rendezvous(
     direct_addrs: Vec<String>,
     room_tags: Vec<String>,
     ttl_ms: Option<u64>,
+    custom_ca_pem: Option<String>,
 ) -> Result<SignedPeerAnnouncement, String> {
     validate_identifier(&author_id, "Author ID")?;
-    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+    let client = RendezvousClient::from_endpoint_with_ca(&server_addr, custom_ca_pem.as_deref())
+        .map_err(|e| e.to_string())?;
     let (live_addrs, live_relays) = {
         let guard = state.p2p_mesh.read().await;
         if let Some(handle) = guard.as_ref() {
@@ -920,8 +922,10 @@ async fn announce_rendezvous(
 async fn lookup_rendezvous_peer(
     server_addr: String,
     endpoint_id: String,
+    custom_ca_pem: Option<String>,
 ) -> Result<Option<SignedPeerAnnouncement>, String> {
-    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+    let client = RendezvousClient::from_endpoint_with_ca(&server_addr, custom_ca_pem.as_deref())
+        .map_err(|e| e.to_string())?;
     client
         .lookup_peer(endpoint_id.trim())
         .await
@@ -932,8 +936,10 @@ async fn lookup_rendezvous_peer(
 async fn lookup_rendezvous_room(
     server_addr: String,
     room_tag: String,
+    custom_ca_pem: Option<String>,
 ) -> Result<Vec<SignedPeerAnnouncement>, String> {
-    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+    let client = RendezvousClient::from_endpoint_with_ca(&server_addr, custom_ca_pem.as_deref())
+        .map_err(|e| e.to_string())?;
     client
         .lookup_room_tag(room_tag.trim())
         .await
@@ -941,8 +947,12 @@ async fn lookup_rendezvous_room(
 }
 
 #[tauri::command]
-async fn check_rendezvous_health(server_addr: String) -> Result<(), String> {
-    let client = RendezvousClient::from_endpoint(&server_addr).map_err(|e| e.to_string())?;
+async fn check_rendezvous_health(
+    server_addr: String,
+    custom_ca_pem: Option<String>,
+) -> Result<(), String> {
+    let client = RendezvousClient::from_endpoint_with_ca(&server_addr, custom_ca_pem.as_deref())
+        .map_err(|e| e.to_string())?;
     client.healthcheck().await.map_err(|e| e.to_string())
 }
 

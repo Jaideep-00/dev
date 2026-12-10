@@ -10,8 +10,11 @@ use devchat_core::types::NetworkInterfaceCandidate;
 pub use interface::enumerate_lan_interfaces;
 pub use p2p::{
     build_endpoint_addr, collect_valid_direct_addrs, validate_external_direct_addr,
-    IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig, RelayConfigMode,
+    IncomingP2pPacket, P2pError, RelayConfig, RelayConfigMode,
 };
+
+#[cfg(feature = "quinn")]
+pub use devchat_quinn::QuinnTransport;
 pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
 pub use signaling::{
     load_tls_identity_from_pem, parse_rendezvous_endpoint, RendezvousClient, RendezvousDirectory,

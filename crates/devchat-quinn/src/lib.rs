@@ -34,6 +34,11 @@ const MAX_P2P_PEERS: usize = 64;
 /// Maximum size of a bulk (file transfer) packet payload.
 const MAX_BULK_TCP_PACKET_BYTES: usize = 512 * 1024;
 const P2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-candidate budget: a dead address (e.g. a stale LAN IPv6) must not block
+/// the reachable reflexive candidate behind it for the full connect timeout.
+const P2P_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Overall budget across all candidate addresses for one send.
+const P2P_TOTAL_CONNECT_BUDGET: Duration = Duration::from_secs(12);
 const P2P_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Public STUN servers used to discover the NAT reflexive address.
@@ -427,26 +432,44 @@ impl QuinnTransport {
         }
 
         // Try candidate addresses in order (LAN first as advertised) and use the
-        // first connection that completes the identity-pinned handshake.
+        // first connection that completes the identity-pinned handshake. A single
+        // stalled candidate must not consume the whole send, so every attempt is
+        // bounded individually and by the shared budget.
+        let deadline = Instant::now() + P2P_TOTAL_CONNECT_BUDGET;
         let mut last_err = None;
         for target_addr in &endpoint_addr.direct_addrs {
-            match self
-                .get_or_create_connection(
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_err.get_or_insert_with(|| {
+                    QuinnError::Endpoint("P2P connect budget exhausted".to_string())
+                });
+                break;
+            }
+            let attempt_budget = remaining.min(P2P_CANDIDATE_TIMEOUT);
+            match tokio::time::timeout(
+                attempt_budget,
+                self.get_or_create_connection(
                     author_id,
                     &endpoint_addr.endpoint_id,
                     lane,
                     *target_addr,
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(conn) => {
+                Ok(Ok(conn)) => {
                     let (mut send, _recv) = conn.open_bi().await?;
                     send.write_all(packet.as_bytes()).await?;
                     send.finish()?;
                     let (path_kind, _rtt_ms, _relay_url) = detect_conn_path(&conn);
                     return Ok(path_kind);
                 }
-                Err(err) => last_err = Some(err),
+                Ok(Err(err)) => last_err = Some(err),
+                Err(_) => {
+                    last_err = Some(QuinnError::Endpoint(format!(
+                        "P2P connection to {target_addr} timed out"
+                    )))
+                }
             }
         }
 

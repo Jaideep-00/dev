@@ -188,6 +188,7 @@ import {
   type ResourceProfile,
   type TransportPathKind,
 } from './engine/transport';
+import { PendingControlQueue } from './engine/pendingControl';
 import {
   PeerEndpointDirectory,
   RENDEZVOUS_DEFAULT_TTL_MS,
@@ -276,6 +277,8 @@ type ScreenKind =
   | 'settings';
 
 const STORAGE_KEY = 'devchat-workspace-v1';
+/** Minimum gap between rendezvous refreshes for one peer's P2P hint. */
+const PEER_HINT_REFRESH_INTERVAL_MS = 30_000;
 
 interface PersistedWorkspace {
   theme: 'dark' | 'light';
@@ -619,6 +622,11 @@ export default function App() {
   const peerP2pEndpointsRef = useRef<Record<AuthorId, PeerEndpointHint>>({});
   const peerEndpointDirectoryRef = useRef(new PeerEndpointDirectory());
   const pendingJoinEndpointHintsRef = useRef<Record<AuthorId, string>>({});
+  const pendingControlQueueRef = useRef(new PendingControlQueue());
+  const pendingControlFlushTimerRef = useRef<number | null>(null);
+  const peerHintRefreshAtRef = useRef<Record<AuthorId, number>>({});
+  const lastPeerHintDiscoveryAtRef = useRef(0);
+  const requestPeerHintDiscoveryRef = useRef<() => void>(() => {});
   const [relayConfigState, setRelayConfigState] = useState<RelayConfig>({
     mode: 'default_public',
     customRelayUrls: [],
@@ -968,15 +976,139 @@ export default function App() {
     };
   }, []);
 
+  // One rendezvous lookup per peer per interval fills in a hint that is missing
+  // its reachable addresses; without it `connect_and_send` has nothing to dial.
+  const refreshPeerP2pHint = useCallback(
+    async (authorId: AuthorId): Promise<PeerEndpointHint | undefined> => {
+      const current = getP2pHintForPeer(authorId);
+      if (!isTauriRuntime() || !current?.endpointId) return current;
+      if (sanitizeDirectSocketAddrs(current.directAddrs).length > 0) return current;
+      const now = Date.now();
+      if ((peerHintRefreshAtRef.current[authorId] ?? 0) + PEER_HINT_REFRESH_INTERVAL_MS > now) {
+        return current;
+      }
+      peerHintRefreshAtRef.current[authorId] = now;
+      const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+      if (!serverAddr) return current;
+      const ann = await lookupNativeRendezvousPeer(
+        serverAddr,
+        current.endpointId,
+        stateRef.current.rendezvousCustomCaPem,
+      );
+      if (
+        !ann ||
+        ann.authorId !== authorId ||
+        ann.endpointId !== current.endpointId ||
+        ann.expiresAtMs <= Date.now()
+      ) {
+        return current;
+      }
+      const upserted = peerEndpointDirectoryRef.current.upsertRendezvousAnnouncement({
+        announcement: ann,
+        expectedEndpointByAuthor: new Map([[authorId, current.endpointId]]),
+        nowMs: Date.now(),
+      });
+      if (!upserted.accepted || !upserted.candidate) return current;
+      peerP2pEndpointsRef.current[authorId] = {
+        endpointId: upserted.candidate.endpointId,
+        ...(upserted.candidate.relayUrl ? { relayUrl: upserted.candidate.relayUrl } : {}),
+        ...(upserted.candidate.directAddrs.length > 0
+          ? { directAddrs: upserted.candidate.directAddrs }
+          : {}),
+      };
+      return getP2pHintForPeer(authorId);
+    },
+    [getP2pHintForPeer],
+  );
+
+  const schedulePendingControlFlushRef = useRef<(delayMs?: number) => void>(() => {});
+
+  const flushPendingControl = useCallback(async (): Promise<number> => {
+    const mesh = meshRef.current;
+    if (!mesh || !isTauriRuntime() || stateRef.current.allPeersOffline) {
+      // Keep the outbox bounded even while delivery is paused.
+      pendingControlQueueRef.current.pruneExpired(Date.now());
+      return 0;
+    }
+    const due = pendingControlQueueRef.current.due(Date.now());
+    if (due.length === 0) {
+      const nextDueAtMs = pendingControlQueueRef.current.nextDueAtMs();
+      if (nextDueAtMs !== null) {
+        schedulePendingControlFlushRef.current(Math.max(500, nextDueAtMs - Date.now()));
+      }
+      return 0;
+    }
+
+    let delivered = 0;
+    let needsHintDiscovery = false;
+    await Promise.all(
+      due.map(async (entry) => {
+        const hinted = await refreshPeerP2pHint(entry.targetId);
+        const directAddrs = sanitizeDirectSocketAddrs(hinted?.directAddrs);
+        if (!hinted?.endpointId || directAddrs.length === 0) {
+          needsHintDiscovery = true;
+          // No hint/address means no dial was attempted; defer instead of
+          // spending retry budget so a slow rendezvous reply still gets a
+          // fair chance.
+          pendingControlQueueRef.current.defer(entry.key, Date.now());
+          return;
+        }
+        const res = await mesh.sendP2p({
+          authorId: entry.targetId,
+          endpointId: hinted.endpointId,
+          relayUrl: hinted.relayUrl ?? null,
+          directAddrs,
+          lane: 'control',
+          packet: entry.packet,
+        });
+        if (res.ok) {
+          delivered += 1;
+          pendingControlQueueRef.current.remove(entry.key);
+        } else {
+          pendingControlQueueRef.current.markAttempt(entry.key, Date.now());
+        }
+      }),
+    );
+
+    if (needsHintDiscovery) {
+      requestPeerHintDiscoveryRef.current();
+    }
+    const nextDueAtMs = pendingControlQueueRef.current.nextDueAtMs();
+    if (nextDueAtMs !== null) {
+      schedulePendingControlFlushRef.current(Math.max(500, nextDueAtMs - Date.now()));
+    }
+    return delivered;
+  }, [refreshPeerP2pHint]);
+
+  schedulePendingControlFlushRef.current = (delayMs = 2_000) => {
+    if (pendingControlFlushTimerRef.current !== null) return;
+    pendingControlFlushTimerRef.current = window.setTimeout(() => {
+      pendingControlFlushTimerRef.current = null;
+      void flushPendingControl();
+    }, delayMs);
+  };
+
+  const queuePendingControl = useCallback((packet: LanWirePacket, targetId: AuthorId): boolean => {
+    const entry = pendingControlQueueRef.current.enqueue(packet, targetId, Date.now());
+    if (!entry) return false;
+    schedulePendingControlFlushRef.current();
+    return true;
+  }, []);
+
   const fanoutControlP2p = useCallback(
     async (
       mesh: BrowserLanMesh,
       targets: AuthorId[],
       packet: LanWirePacket,
       excludePeerId?: AuthorId,
-    ): Promise<{ attempted: number; delivered: number; lastPathKind?: TransportPathKind }> => {
+    ): Promise<{
+      attempted: number;
+      delivered: number;
+      pending: number;
+      lastPathKind?: TransportPathKind;
+    }> => {
       if (!isTauriRuntime() || stateRef.current.allPeersOffline) {
-        return { attempted: 0, delivered: 0 };
+        return { attempted: 0, delivered: 0, pending: 0 };
       }
       const selfId = stateRef.current.identity?.authorId;
       const uniqueTargets = Array.from(new Set(targets)).filter(
@@ -984,17 +1116,40 @@ export default function App() {
       );
       let attempted = 0;
       let delivered = 0;
+      let pending = 0;
       let lastPathKind: TransportPathKind | undefined;
+      // Without a rendezvous directory a missing hint can never be filled, so
+      // hold-on-to-it queueing would only collect dead entries. LAN delivery
+      // (the preferred path) still happens in that configuration.
+      const canDiscoverHints = Boolean(
+        validateRendezvousServerHostPort(stateRef.current.rendezvousServer),
+      );
       await Promise.all(
         uniqueTargets.map(async (peerId) => {
-          const hint = getP2pHintForPeer(peerId);
-          if (!hint?.endpointId) return;
+          let hint = getP2pHintForPeer(peerId);
+          if (!hint?.endpointId) {
+            if (!canDiscoverHints) return;
+            // Never drop a control packet because the hint has not arrived yet:
+            // keep it queued and ask discovery to fill in the gap.
+            if (queuePendingControl(packet, peerId)) pending += 1;
+            return;
+          }
+          if (sanitizeDirectSocketAddrs(hint.directAddrs).length === 0) {
+            hint = (await refreshPeerP2pHint(peerId)) ?? hint;
+          }
+          const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+          if (directAddrs.length === 0) {
+            // Endpoint known but nothing dialable yet: hold the packet instead
+            // of letting the transport reject it immediately.
+            if (canDiscoverHints && queuePendingControl(packet, peerId)) pending += 1;
+            return;
+          }
           attempted += 1;
           const res = await mesh.sendP2p({
             authorId: peerId,
             endpointId: hint.endpointId,
             relayUrl: hint.relayUrl ?? null,
-            directAddrs: sanitizeDirectSocketAddrs(hint.directAddrs),
+            directAddrs,
             lane: 'control',
             packet,
           });
@@ -1003,12 +1158,17 @@ export default function App() {
             if (res.transports.nativeP2p) {
               lastPathKind = res.transports.nativeP2p;
             }
+          } else {
+            if (queuePendingControl(packet, peerId)) pending += 1;
           }
         }),
       );
-      return { attempted, delivered, lastPathKind };
+      if (pending > 0) {
+        requestPeerHintDiscoveryRef.current();
+      }
+      return { attempted, delivered, pending, lastPathKind };
     },
-    [getP2pHintForPeer],
+    [getP2pHintForPeer, queuePendingControl, refreshPeerP2pHint],
   );
 
   const sendControlEverywhere = useCallback(
@@ -1025,13 +1185,18 @@ export default function App() {
         mesh.send(packet),
         fanoutControlP2p(mesh, targetIds, packet, excludePeerId),
       ]);
-      if (!lanRes.ok && p2pRes.delivered > 0) {
+      // LAN stays the preferred path; only fall through to P2P when the local
+      // broadcast did not succeed. A P2P result is reported only when the
+      // transport returned a real path kind, so queued sends cannot masquerade
+      // as a relayed link.
+      if (lanRes.ok) return lanRes;
+      if (p2pRes.delivered > 0 && p2pRes.lastPathKind) {
         return {
           ok: true,
           serializedBytes: lanRes.serializedBytes ?? 0,
           transports: {
             broadcastChannel: false,
-            nativeP2p: p2pRes.lastPathKind ?? 'external_relay',
+            nativeP2p: p2pRes.lastPathKind,
           },
         };
       }
@@ -1078,6 +1243,15 @@ export default function App() {
     const directAddrs = sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current);
     const relayUrl = nativeRelayUrlRef.current;
     const customCaPem = stateRef.current.rendezvousCustomCaPem;
+
+    // Publishing an announcement with no reachable address only teaches peers an
+    // unusable hint. Wait for the transport watcher (LAN interface or STUN
+    // reflexive candidate) to report at least one dialable address.
+    if (directAddrs.length === 0) {
+      setRendezvousStatus('Waiting for a reachable P2P address before announcing.');
+      return;
+    }
+
     const signature = `${serverAddr}|${customCaPem.length}|${endpointId}|${relayUrl ?? ''}|${directAddrs.join(',')}|${roomTags.join(',')}`;
 
     if (
@@ -1185,12 +1359,29 @@ export default function App() {
                 ? { directAddrs: upserted.candidate.directAddrs }
                 : {}),
             };
+            void flushPendingControl();
           }
         }
       }
     },
-    [],
+    [flushPendingControl],
   );
+
+  // Lets the pending-control flush ask for fresh peer announcements without a
+  // direct reference cycle between the two callbacks. Forced discovery is
+  // throttled so a permanently missing hint cannot hammer the directory.
+  requestPeerHintDiscoveryRef.current = () => {
+    const me = stateRef.current.identity;
+    if (!me) return;
+    const now = Date.now();
+    if (now - lastPeerHintDiscoveryAtRef.current < PEER_HINT_REFRESH_INTERVAL_MS) return;
+    lastPeerHintDiscoveryAtRef.current = now;
+    const activeRooms = Object.values(stateRef.current.rooms).filter(
+      (r) => r.members[me.authorId]?.status === 'active',
+    );
+    if (activeRooms.length === 0) return;
+    void runRendezvousRoomDiscovery(activeRooms, true);
+  };
 
   const markAllRoomsForHandoff = useCallback((meId: AuthorId, nowMs: number) => {
     setRooms((prev) => {
@@ -1251,7 +1442,12 @@ export default function App() {
     void refreshLanAndPeerSnapshots();
     const bootFollowup = window.setTimeout(() => void refreshLanAndPeerSnapshots(), 600);
     const pollIntervalMs = resourceProfile === 'good_network' ? 15_000 : 35_000;
-    const interval = window.setInterval(() => void refreshLanAndPeerSnapshots(), pollIntervalMs);
+    const interval = window.setInterval(() => {
+      void refreshLanAndPeerSnapshots();
+      // Periodic safety net: retry queued control messages even if no status
+      // event fires (e.g. the peer hint arrives from a later rendezvous poll).
+      void flushPendingControl();
+    }, pollIntervalMs);
     const onNetworkChange = () => void refreshLanReachability();
     window.addEventListener('focus', onNetworkChange);
     window.addEventListener('online', onNetworkChange);
@@ -1265,8 +1461,10 @@ export default function App() {
       if (cancelled) return;
       if (status.endpointId) nativeEndpointIdRef.current = status.endpointId;
       if (status.directAddrs) nativeDirectAddrsRef.current = status.directAddrs;
-      if (status.relayUrls && status.relayUrls.length > 0) {
-        nativeRelayUrlRef.current = status.relayUrls[0];
+      // Clear a stale relay hint when the transport stops advertising one;
+      // otherwise hello packets keep publishing an address nobody can dial.
+      if (status.relayUrls !== undefined) {
+        nativeRelayUrlRef.current = status.relayUrls[0] ?? null;
       }
       setNativeRuntimeInfo((prev) =>
         prev
@@ -1282,6 +1480,9 @@ export default function App() {
       );
       if (status.ready) {
         void runRendezvousAnnounce(false);
+        // A ready endpoint (or a refreshed address list) can make queued
+        // control messages deliverable.
+        void flushPendingControl();
       }
     }).then((unlisten) => {
       if (cancelled) unlisten?.();
@@ -1293,8 +1494,8 @@ export default function App() {
       lastNetworkTransitionAtRef.current = Date.now();
       setNativeAdapters(payload.interfaces);
       if (payload.directAddrs) nativeDirectAddrsRef.current = payload.directAddrs;
-      if (payload.relayUrls && payload.relayUrls.length > 0) {
-        nativeRelayUrlRef.current = payload.relayUrls[0];
+      if (payload.relayUrls !== undefined) {
+        nativeRelayUrlRef.current = payload.relayUrls[0] ?? null;
       }
       setNativeRuntimeInfo((prev) =>
         prev
@@ -1310,8 +1511,13 @@ export default function App() {
         const activeRooms = Object.values(stateRef.current.rooms).filter(
           (r) => r.members[me.authorId]?.status === 'active',
         );
+        // Addresses cached before the interface change are likely stale, so
+        // allow an immediate hint refresh and rediscovery for every peer.
+        peerHintRefreshAtRef.current = {};
+        lastPeerHintDiscoveryAtRef.current = 0;
         void runRendezvousAnnounce(true);
         void runRendezvousRoomDiscovery(activeRooms, true);
+        void flushPendingControl();
       }
     }).then((unlisten) => {
       if (cancelled) unlisten?.();
@@ -1334,6 +1540,7 @@ export default function App() {
     resourceProfile,
     runRendezvousAnnounce,
     runRendezvousRoomDiscovery,
+    flushPendingControl,
   ]);
 
   // Announce immediately whenever endpoint becomes ready, directAddrs/relays change, or active rooms change.
@@ -1571,6 +1778,8 @@ export default function App() {
                 ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
                 ...(upserted.directAddrs.length > 0 ? { directAddrs: upserted.directAddrs } : {}),
               };
+              // A fresh hello can make queued control messages deliverable.
+              void flushPendingControl();
             }
           }
         })();
@@ -2074,37 +2283,9 @@ export default function App() {
           const hintedRelayUrl = pkt.relayUrl;
           const hintedAddrs = sanitizeDirectSocketAddrs(pkt.directAddrs ?? []);
 
-          if (verdict.status !== 'ok') {
-            const reason =
-              verdict.status === 'removed'
-                ? 'You were removed from this room.'
-                : verdict.status === 'full'
-                  ? 'This room is full.'
-                  : 'Invite mode is closed for this room.';
-            const reject = await buildJoinRejectPacket({
-              room: verdict.room,
-              senderId: host.authorId,
-              targetId: verdict.requesterId,
-              requestId: pkt.requestId,
-              reason,
-              attemptsRemaining: 0,
-            });
-            mesh.send(reject);
-            if (hintedEndpointId && isTauriRuntime()) {
-              void mesh.sendP2p({
-                authorId: verdict.requesterId,
-                endpointId: hintedEndpointId,
-                relayUrl: hintedRelayUrl ?? null,
-                directAddrs: hintedAddrs,
-                lane: 'control',
-                packet: reject,
-              });
-            }
-            return;
-          }
-
-          // Remember how to reach this joiner so the approval can be routed
-          // back over P2P when they are not on the host's LAN.
+          // Remember how to reach this requester before replying, so both the
+          // approval and the decline can be routed over P2P when they are not
+          // on the host's LAN.
           if (hintedEndpointId) {
             pendingJoinEndpointHintsRef.current[pkt.senderId] = hintedEndpointId;
             const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
@@ -2125,6 +2306,33 @@ export default function App() {
                   : {}),
               };
             }
+          } else {
+            // Either a LAN request or a P2P frame without a reported endpoint:
+            // ask the directory for this author's announcement so the reply is
+            // not stranded when the requester is on another network.
+            requestPeerHintDiscoveryRef.current();
+          }
+
+          if (verdict.status !== 'ok') {
+            const reason =
+              verdict.status === 'removed'
+                ? 'You were removed from this room.'
+                : verdict.status === 'full'
+                  ? 'This room is full.'
+                  : 'Invite mode is closed for this room.';
+            const reject = await buildJoinRejectPacket({
+              room: verdict.room,
+              senderId: host.authorId,
+              targetId: verdict.requesterId,
+              requestId: pkt.requestId,
+              reason,
+              attemptsRemaining: 0,
+            });
+            mesh.send(reject);
+            // Route the decline over P2P as well; fanout keeps it queued when
+            // the requester's endpoint hint has not arrived yet.
+            void fanoutControlP2p(mesh, [verdict.requesterId], reject);
+            return;
           }
           const receivedAtMs = Date.now();
           const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
@@ -3546,7 +3754,7 @@ export default function App() {
       const lanAccept = meshRef.current ? await meshRef.current.send(accept) : null;
       const p2pAccept = meshRef.current
         ? await fanoutControlP2p(meshRef.current, [joiner.id], accept)
-        : { attempted: 0, delivered: 0 };
+        : { attempted: 0, delivered: 0, pending: 0 };
       const acceptDelivered = isJoinAcceptDelivered({
         isRemote: isRemoteJoin,
         lanOk: Boolean(lanAccept?.ok),
@@ -3597,6 +3805,12 @@ export default function App() {
         setComposerNotice(
           `Approved ${item.request.displayName} (${formatPublicKeyFingerprint(item.joinerFingerprint).slice(0, 23)}…) to join ${room.name}.`,
         );
+      } else if (p2pAccept.pending > 0) {
+        // The encrypted accept is queued with bounded retries; say so instead of
+        // reporting a hard failure that the retry loop may still resolve.
+        setComposerNotice(
+          `Approved ${item.request.displayName}. The encrypted join reply is queued over P2P and will be retried in the background while their endpoint is discovered.`,
+        );
       } else {
         setComposerNotice(
           `Approved ${item.request.displayName}, but the encrypted join reply could not be delivered${
@@ -3629,20 +3843,12 @@ export default function App() {
         attemptsRemaining: 3,
       });
       meshRef.current?.send(reject);
-      const pendingHint = getP2pHintForPeer(item.request.senderId);
-      const pendingEndpoint =
-        pendingJoinEndpointHintsRef.current[item.request.senderId] ?? pendingHint?.endpointId;
-      if (pendingEndpoint && isTauriRuntime()) {
-        delete pendingJoinEndpointHintsRef.current[item.request.senderId];
-        void meshRef.current?.sendP2p({
-          authorId: item.request.senderId,
-          endpointId: pendingEndpoint,
-          relayUrl: pendingHint?.relayUrl ?? null,
-          directAddrs: pendingHint?.directAddrs ?? [],
-          lane: 'control',
-          packet: reject,
-        });
+      // Queue the P2P decline instead of dropping it when the hint is missing;
+      // the bounded retry reports failure through the normal delivery paths.
+      if (meshRef.current) {
+        void fanoutControlP2p(meshRef.current, [item.request.senderId], reject);
       }
+      delete pendingJoinEndpointHintsRef.current[item.request.senderId];
       setComposerNotice(`Declined join request from ${item.request.displayName}.`);
     } catch {
       // Best-effort rejection notice.
@@ -4639,7 +4845,10 @@ export default function App() {
       // until the peer's next verified hello refreshes its TCP endpoint.
       delete peerBulkTcpAddrsRef.current[targetPeerId];
     }
-    const p2pTarget = isTauriRuntime() ? getP2pHintForPeer(targetPeerId) : undefined;
+    let p2pTarget = isTauriRuntime() ? getP2pHintForPeer(targetPeerId) : undefined;
+    if (p2pTarget && sanitizeDirectSocketAddrs(p2pTarget.directAddrs).length === 0) {
+      p2pTarget = (await refreshPeerP2pHint(targetPeerId)) ?? p2pTarget;
+    }
     if (p2pTarget) {
       const p2pRes = await mesh.sendP2p({
         authorId: targetPeerId,
@@ -5064,6 +5273,7 @@ export default function App() {
       peerEndpointDirectoryRef.current.delete(targetId);
       delete peerP2pEndpointsRef.current[targetId];
       delete peerBulkTcpAddrsRef.current[targetId];
+      pendingControlQueueRef.current.removeForTarget(targetId);
       const latestRoom = stateRef.current.rooms[roomId];
       if (latestRoom) {
         const activeIds = Object.values(latestRoom.members)

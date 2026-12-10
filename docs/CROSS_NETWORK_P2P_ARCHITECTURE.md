@@ -16,6 +16,13 @@ DevChat preserves existing local LAN communication independently while adding **
 
 `QuinnTransport` discovers its public candidate with an in-process RFC 5389 STUN Binding Request on the exact UDP port Quinn owns. Peer certificates are self-signed with the device Ed25519 identity key, and the client pins the peer key to the rendezvous EndpointId, so an intercepted rendezvous entry cannot impersonate a peer (mutual TLS also gives the server the client EndpointId).
 
+### Connection Coordination & Control Delivery
+- **Announce only dialable endpoints.** A rendezvous announcement is published only once the transport reports at least one direct address (LAN interface or STUN-reflexive candidate). An announcement with an empty address list is skipped and retried when the address watcher reports a change, so peers never learn an unusable hint.
+- **Hint refresh.** When a peer's cached hint has an EndpointId but no dialable address, `refreshPeerP2pHint` performs one rendezvous lookup per peer per 30 s and merges the returned announcement (EndpointId-pinned) into the directory. Network-change events clear the refresh throttle so discovery runs immediately.
+- **Bounded control outbox.** `PendingControlQueue` holds control packets (`have`/`want`/`sync_request`/acks/join accept/reject) that could not be sent yet. Entries are deduplicated per (packet, recipient), capped at 48 entries and 120 s TTL, retried with the shared exponential backoff (max 5 attempts), and replayed when a hello, a rendezvous result, or a `p2p-status` event fills in the hint. Control packets are never dropped just because a hint has not arrived.
+- **Bounded connect.** `connect_and_send` tries candidates with a 4 s per-candidate budget and a 12 s total budget, so a stale LAN address cannot block the reachable reflexive candidate.
+- **Honest path reporting.** A send is reported as P2P only when the transport returned a real `TransportPathKind`; queued or unverified sends are never labelled as relayed.
+
 Path transitions use anti-flapping hysteresis (`PATH_HYSTERESIS_DWELL_MS = 15_000 ms` in `crates/devchat-core/src/transport.rs`): relay connections upgrade immediately once a direct path succeeds, while healthy direct links never thrash unnecessarily.
 
 ### Cryptographic & Trust Boundaries
@@ -31,7 +38,7 @@ Path transitions use anti-flapping hysteresis (`PATH_HYSTERESIS_DWELL_MS = 15_00
 - **Deployable Service (`crates/devchat-net/src/bin/devchat-rendezvous.rs`)**: Standalone ephemeral signaling binary. Run with native TLS (`cargo run -p devchat-net --bin devchat-rendezvous -- --bind 0.0.0.0:8443 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem`) or behind a TLS-terminating reverse proxy (`--bind 127.0.0.1:8787 --allow-reverse-proxy-http`).
 - **Desktop Configuration**: Configure the production hostname and port (for example `https://rendezvous.your-domain.example` or `rendezvous.your-domain.example:8443`) in **Security & Diagnostics -> Rendezvous directory**, optionally attach a PEM-encoded private Root CA (still enforcing full X.509 signature, expiry, and SAN hostname checks — verification is never disabled), or supply a deployment default at build/launch time via `DEVCHAT_RENDEZVOUS_SERVER` / `VITE_DEVCHAT_RENDEZVOUS_SERVER`. No rendezvous address is hardcoded in source.
 - **QR Invite URIs (`src/engine/qrInvite.ts`)**: Version 1 & Ed25519/ECDSA-signed Version 2 `devchat://join?...` URIs carrying `eid` and optional `relay` hints, rejecting `http://` relay URLs or plaintext key fields.
-- **Typed-code discovery (`src/engine/joinCode.ts`, `src/engine/rendezvous.ts`)**: While an invite is open, the owner also announces a blinded `SHA-256("devchat-join-tag:v1:" + canonicalCode)` tag. A joiner who types the 12-character code derives the same tag, resolves the host endpoint through the rendezvous directory, and sends the proof-only `join_request` over Iroh. The code itself is never transmitted; only its blinded tag and the existing HMAC proof appear on the wire. Join requests optionally carry the requester's `endpointId`/`relayUrl`/`directAddrs` so a host that received the request over LAN can still reply over P2P.
+- **Typed-code discovery (`src/engine/joinCode.ts`, `src/engine/rendezvous.ts`)**: While an invite is open, the owner also announces a blinded `SHA-256("devchat-join-tag:v1:" + canonicalCode)` tag. A joiner who types the 12-character code derives the same tag, resolves the host endpoint through the rendezvous directory, and sends the proof-only `join_request` over Quinn. The code itself is never transmitted; only its blinded tag and the existing HMAC proof appear on the wire. Join requests optionally carry the requester's `endpointId`/`relayUrl`/`directAddrs` so a host that received the request over LAN can still reply over P2P.
 
 ---
 
@@ -61,7 +68,7 @@ Separate ALPN lanes (`devchat/ctrl/1` for chat/acks/sync/join vs. `devchat/bulk/
 2. **Network Permissions & Multicast Lock (`AndroidManifest.xml` + Kotlin bridge)**:
    - Manifest permissions: `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, conditional `CHANGE_WIFI_MULTICAST_STATE`, conditional `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_DATA_SYNC`.
    - Acquire `WifiManager.MulticastLock` only while active LAN discovery/invite UI is open; release immediately once connected or backgrounded.
-3. **Lifecycle & Wi-Fi <-> Cellular Handoff**: Register `ConnectivityManager.NetworkCallback` to notify `IrohMeshHandle` on network switches for QUIC path migration without continuous background polling, and pause background LAN sockets during Doze unless an active foreground transfer is running.
+3. **Lifecycle & Wi-Fi <-> Cellular Handoff**: Register `ConnectivityManager.NetworkCallback` to notify `QuinnTransport` on network switches for QUIC path migration without continuous background polling, and pause background LAN sockets during Doze unless an active foreground transfer is running.
 4. **QR Camera Scanner**: Add `tauri-plugin-barcode-scanner` (or CameraX Kotlin helper) feeding `parseRoomInviteInput()` in `JoinRoomModal.tsx`.
 
 ---

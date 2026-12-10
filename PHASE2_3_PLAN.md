@@ -269,7 +269,7 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
 - [x] `devchat-net` no longer depends on Iroh for transport; the `quinn` feature re-exports `QuinnTransport`
 - [x] `lib.rs` starts Quinn transport with identity secret
 - [x] All existing Rust + frontend tests pass
-- [ ] Cross-network join works over STUN reflexive paths (deferred to Phase 3; LAN/direct works)
+- [ ] Cross-network join verified over STUN reflexive paths (STUN discovery has unit tests; no physical WAN run has been performed; LAN/direct works)
 - [x] Rendezvous announce/lookup works with Quinn endpoints (endpoint id = hex Ed25519 pubkey, verified by test)
 
 ### Phase 2 Status (implemented)
@@ -282,8 +282,10 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
 - `devchat-net::p2p` keeps only address-validation helpers and re-exports shared types;
   the legacy Iroh transport implementation was deleted.
 - `src-tauri` starts `QuinnTransport` and keeps the same event/command surface.
-- Remaining for Phase 3: STUN reflexive discovery, TURN relay fallback, ICE
-  candidate nomination/migration, certificate fingerprint pinning, Android verification.
+- Implemented in Phase 3: STUN reflexive discovery, Quinn candidate nomination,
+  identity-pinned mutual TLS, and path classification. Still missing: TURN relay
+  fallback, full ICE, reflexive-candidate refresh on network change, and Android
+  app-shell verification.
 
 **Phase 3 Complete When:**
 - [x] STUN reflexive discovery implemented (RFC 5389, IPv4 + IPv6 XOR-MAPPED-ADDRESS parsing)
@@ -309,6 +311,24 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
 - **Path refresh**: `notify_network_changed` drops pooled connections and
   re-advertises interface + cached reflexive candidates; the address watcher now
   emits `p2p-status` only on change instead of every 5 s.
+
+### Connection Repair (current pass, after Phase 3)
+- **No silent control-message drops**: `fanoutControlP2p` queues a control packet
+  for any peer whose endpoint hint/address is not yet known, instead of returning
+  early. `PendingControlQueue` dedupes per (packet, recipient), caps at 48
+  entries / 120 s TTL, retries with the shared exponential backoff (5 attempts),
+  and is flushed on hello, rendezvous results, `p2p-status`, network changes, and
+  a periodic poll.
+- **Hint refresh**: a peer known only by EndpointId gets one rendezvous lookup per
+  30 s to fill in dialable addresses; a missing address no longer reaches the
+  transport as an immediate rejection.
+- **Accurate status**: a send is only reported as P2P/relayed when the transport
+  returned a real path kind; unknown paths are not labelled `external_relay`.
+- **Readiness gating**: rendezvous announcements are skipped until at least one
+  direct address exists.
+- **Bounded connect**: each candidate gets 4 s and the whole send 12 s.
+- Still not implemented: TURN/WebRTC relay, and runtime STUN refresh on network
+  change (reflexive candidates are cached from startup).
 
 ### Phase 3 Not Done (explicitly out of scope for this pass)
 - TURN allocation/channel data: a real TURN client needs quinn's abstract-UDP-socket

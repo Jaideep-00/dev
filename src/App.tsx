@@ -178,6 +178,7 @@ import {
   syncNativePeerRelayMembers,
   takeCliStagedFile,
   validateNativeLocalhostShare,
+  evaluateNativePeerRelay,
   type NativeRuntimeInfo,
   type RelayConfig,
 } from './engine/tauriBridge';
@@ -2927,6 +2928,58 @@ export default function App() {
             return { ...prev, [pkt.roomId]: applied.room };
           });
           pulseSync(pkt.roomId);
+        })();
+        return;
+      }
+
+      if (pkt.type === 'peer_relay') {
+        // Only process if we are the intended relay peer
+        if (pkt.relayPeerId !== me.authorId) return;
+        // Only process relay packets for rooms we're in
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        // Evaluate and forward the relay envelope
+        void (async () => {
+          const innerJson = await evaluateNativePeerRelay(
+            JSON.stringify({
+              version: 1,
+              room_id: pkt.roomId,
+              sender_id: pkt.senderId,
+              target_id: pkt.targetId,
+              relay_peer_id: pkt.relayPeerId,
+              hop_count: pkt.hopCount,
+              frame_id: pkt.frameId,
+              opaque_payload_json: pkt.opaquePayloadJson,
+            }),
+            me.authorId,
+            stateRef.current.resourceProfile ?? 'good_network',
+          );
+          if (!innerJson) return; // Rejected by relay policy
+          // Parse the inner packet
+          let innerPkt: LanWirePacket;
+          try {
+            innerPkt = JSON.parse(innerJson) as LanWirePacket;
+          } catch {
+            return; // Drop malformed inner packet
+          }
+          // Get P2P hint for the final target
+          const targetHint = getP2pHintForPeer(pkt.targetId);
+          if (!targetHint?.endpointId) {
+            // No hint for target - queue for later delivery
+            queuePendingControl(innerPkt, pkt.targetId);
+            requestPeerHintDiscoveryRef.current();
+            return;
+          }
+          // Send the inner packet directly to the target via P2P
+          // This bypasses the relay and delivers directly to the recipient
+          await mesh.sendP2p({
+            authorId: pkt.targetId,
+            endpointId: targetHint.endpointId,
+            directAddrs: targetHint.directAddrs,
+            relayUrl: targetHint.relayUrl ?? null,
+            lane: 'control',
+            packet: innerPkt,
+          });
         })();
         return;
       }

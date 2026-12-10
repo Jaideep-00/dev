@@ -441,6 +441,23 @@ export async function syncNativePeerRelayMembers(
   }
 }
 
+export async function evaluateNativePeerRelay(
+  envelopeJson: string,
+  localPeerId: string,
+  profile: ResourceProfile,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>('evaluate_peer_relay', {
+      envelopeJson,
+      localPeerId,
+      profile,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function subscribeNativeP2pPackets(
   onPacket: (parsedPacket: unknown, meta: Omit<IncomingP2pEvent, 'packetJson'>) => void,
 ): Promise<UnlistenFn | null> {

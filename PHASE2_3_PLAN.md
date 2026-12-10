@@ -165,6 +165,11 @@ pub fn verify_rendezvous_announcement(
 
 ## Phase 3: Add Quinn/WebRTC Transport
 
+> **Numbering note:** this section uses the original plan numbering (Quinn/STUN build).
+> Under the master-plan numbering, Phase 3 is the transport architecture decision and
+> is recorded in `docs/TRANSPORT_ARCHITECTURE_DECISION.md`. Its next implementation
+> step is Android transport parity, runtime address refresh, and optional relay.
+
 ### Goal
 Full Quinn implementation with ICE/STUN/NAT traversal, plus optional libdatachannel (WebRTC) backend.
 
@@ -283,9 +288,9 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
   the legacy Iroh transport implementation was deleted.
 - `src-tauri` starts `QuinnTransport` and keeps the same event/command surface.
 - Implemented in Phase 3: STUN reflexive discovery, Quinn candidate nomination,
-  identity-pinned mutual TLS, and path classification. Still missing: TURN relay
-  fallback, full ICE, reflexive-candidate refresh on network change, and Android
-  app-shell verification.
+  identity-pinned mutual TLS, and path classification. Reflexive candidates are
+  refreshed on network change (fresh socket + STUN + `Endpoint::rebind`). Still
+  missing: TURN relay fallback, full ICE, and Android app-shell verification.
 
 **Phase 3 Complete When:**
 - [x] STUN reflexive discovery implemented (RFC 5389, IPv4 + IPv6 XOR-MAPPED-ADDRESS parsing)
@@ -308,9 +313,23 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
   client endpoint ID from its certificate. This replaces the previous `NoVerify`
   stub and also fixes inbound `sender_endpoint_id`.
 - **Path classification**: LAN / DirectIpv4 / DirectIpv6 / relay mapping.
-- **Path refresh**: `notify_network_changed` drops pooled connections and
-  re-advertises interface + cached reflexive candidates; the address watcher now
-  emits `p2p-status` only on change instead of every 5 s.
+- **Path refresh**: `notify_network_changed` drops pooled connections, binds a
+  fresh UDP socket, re-runs STUN (3 s budget), and rebinds the Quinn endpoint so
+  the advertised port and reflexive candidate match the new network. The address
+  watcher emits `p2p-status` only on change instead of every 5 s.
+
+### Phase 3 Verification (2026-12-10)
+- `cargo check --workspace`: pass.
+- `cargo test --workspace`: pass — cli 2, core 9, crypto 5, desktop 8, identity 2,
+  net 18, quinn 6, store 9. The new
+  `network_change_rebind_keeps_identity_and_accepts_new_port` test covers the
+  fresh-socket STUN + `Endpoint::rebind` path (identity stable, new port, packet
+  delivered after the rebind).
+- `cargo check -p devchat-quinn -p devchat-core --target aarch64-linux-android`:
+  pass (NDK `30.0.16248370`).
+- `npx tsc --noEmit`: pass; `npm test`: 262/262 pass; `npm run build`: pass.
+- Still not verified: physical Wi-Fi↔cellular handover and any cross-network WAN
+  path; the rebind test is loopback-only.
 
 ### Connection Repair (current pass, after Phase 3)
 - **No silent control-message drops**: `fanoutControlP2p` queues a control packet
@@ -327,8 +346,10 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
 - **Readiness gating**: rendezvous announcements are skipped until at least one
   direct address exists.
 - **Bounded connect**: each candidate gets 4 s and the whole send 12 s.
-- Still not implemented: TURN/WebRTC relay, and runtime STUN refresh on network
-  change (reflexive candidates are cached from startup).
+- **Network-change STUN refresh**: the transport binds a fresh socket, re-runs
+  STUN and rebinds the Quinn endpoint, replacing the previous
+  cached-from-startup behaviour.
+- Still not implemented: TURN/WebRTC relay.
 
 ### Phase 3 Not Done (explicitly out of scope for this pass)
 - TURN allocation/channel data: a real TURN client needs quinn's abstract-UDP-socket
@@ -341,3 +362,82 @@ libdatachannel = "0.20"  # C++ WebRTC via Rust bindings
 - Android parity: `devchat-quinn` + `devchat-core` compile for
   `aarch64-linux-android`, but the Android app shell has not been switched from
   the legacy Iroh transport, so Windows↔Android P2P does not connect yet.
+
+---
+
+## Phase 4: Peer Relay Fallback (completed 2026-12-10, Windows only)
+
+**Scope**: Wire the existing `PeerRelayService` as an opt-in one-hop encrypted relay
+for desktop peers on `GoodNetwork` profile. This is the first relay capability
+and matches the incremental path in `docs/TRANSPORT_ARCHITECTURE_DECISION.md` §7.3.
+
+### What was implemented
+
+| Item | Status | Notes |
+|------|--------|-------|
+| `peer_relay` wire packet type | ✅ | Signed, carries opaque E2E ciphertext only; validated in TS + Rust |
+| `PeerRelayService.set_enabled(profile)` | ✅ | Enabled only on desktop (`!android`) with `GoodNetwork` profile |
+| Rust `evaluate_peer_relay` Tauri command | ✅ | Validates envelope, deduplicates, enforces quotas, returns inner payload |
+| TS `evaluateNativePeerRelay` bridge | ✅ | Invokes the Rust command |
+| Inbound handler in `App.tsx` | ✅ | Processes `peer_relay`, verifies relay policy, forwards inner packet directly to target via P2P |
+| Room membership sync | ✅ | `sync_peer_relay_room_members` already wired; used to authorize relays |
+| Replay protection for relay frames | ✅ | Added to `packetSecurity.ts` with `pr:` prefix |
+| Rate limiting for relay frames | ✅ | Added to `checkSenderRateLimit` as control-class traffic |
+
+### Verification
+
+- `cargo check --workspace`: pass
+- `cargo test --workspace --lib`: 59 tests pass (cli 2, core 9, crypto 5, desktop 8, identity 2, net 18, quinn 6, store 9)
+- `npx tsc --noEmit`: pass
+- `npm test` (262 tests, `maxWorkers=2`): 262/262 pass
+- `npm run build`: pass
+- Android `aarch64-linux-android` check: pass
+
+### Limitations (honest, per project rules)
+
+- **No TURN relay**: This is peer-to-peer relay only (one hop via another room member). `PeerRelayService` cannot bridge symmetric NAT / CGNAT pairs unless a third member has direct connectivity to both.
+- **No relay path advertisement**: The relay does not appear in `TransportPathKind::PeerRelay` for the sender; the final hop is direct P2P to the target. Path kind shown to UI will be whatever the final hop reports (`DirectIpv4` etc.).
+- **Desktop only**: Mobile (`MobileBattery` profile or Android) never relays, per `AdaptiveNetworkBudget`.
+- **Opt-in only**: `ResourceProfile::GoodNetwork` is the default on desktop, but users can switch to `WeakOrMetered` which disables relay eligibility.
+- **No cross-network Windows↔Android test**: Android still runs Iroh transport; this relay path is Windows↔Windows only.
+- **Physical WAN not tested**: All verification is loopback/unit-test level.
+
+---
+
+## Phase 5: TURN Relay (in progress — client module implemented, transport integration pending)
+
+**Scope**: Implement RFC 8656 TURN client behind `RelayConfig::custom_relay_urls` using Quinn's abstract socket seam (`Endpoint::new_with_abstract_socket`). DevChat operates no TURN backend; the user provides server + credentials.
+
+### What was implemented (2026-12-10)
+
+| Item | Status | Notes |
+|------|--------|-------|
+| `crates/devchat-quinn/src/turn.rs` | ✅ | Minimal TURN client: Allocate, Refresh, CreatePermission, ChannelBind, Send/Data indications |
+| STUN/TURN message codec | ✅ | RFC 5389/5766/8656 compliant encoding/decoding with MESSAGE-INTEGRITY + FINGERPRINT |
+| `TurnClient` struct | ✅ | Manages allocation lifecycle, permissions, channels, background refresh |
+| `TurnAllocation` state | ✅ | Tracks relayed/server-reflexive addresses, lifetime, permissions, channel bindings |
+| Dependencies added | ✅ | `bytes`, `rand`, `hmac`, `sha1`, `crc32fast` to `devchat-quinn/Cargo.toml` |
+
+### Pending (transport integration)
+
+- Wire `TurnClient` into `QuinnTransport::start()` when `RelayConfig::mode == Custom` and `custom_relay_urls` non-empty
+- Parse `turn:`/`turns:` URLs from `custom_relay_urls` (format: `turn:host:port?username=...&password=...`)
+- Create TURN socket implementing `AsyncUdpSocket` for Quinn's abstract socket seam
+- In `connect_and_send`, when direct candidates exhausted and relay URL present, use TURN path
+- Advertise `TransportPathKind::ExternalRelay` when TURN relay used
+- Add TURN client test against a live TURN server (coturn/eturnal) — requires user-provided server
+
+### Verification (current)
+
+- `cargo check --workspace`: pass (42 warnings, mostly unused code in turn.rs)
+- `cargo test -p devchat-quinn`: 6/6 pass
+- `npm test`: 262/262 pass
+- Android `aarch64-linux-android` check: pass
+
+### Limitations (honest)
+
+- **Transport integration not complete**: TURN client compiles but is not yet used by the transport
+- **No live TURN test**: Requires user-provided TURN server (coturn/eturnal) with credentials
+- **TURNS (TLS) not implemented**: Only plain UDP TURN (`turn:`) currently
+- **IPv6 not implemented**: TURN client only handles IPv4 addresses
+- **No ICE integration**: TURN is a separate relay path, not part of ICE candidate nomination

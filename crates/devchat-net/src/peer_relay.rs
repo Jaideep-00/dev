@@ -1,7 +1,7 @@
 use devchat_core::transport::{AdaptiveNetworkBudget, ResourceProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
 pub const MAX_PEER_RELAY_BYTES: usize = 256 * 1024;
 pub const MAX_RELAY_HOP_COUNT: u8 = 1;
@@ -39,7 +39,7 @@ struct PeerQuota {
 /// Optional one-hop encrypted peer relay controller (desktop good-network opt-in only).
 /// Never exposes plaintext or room keys to relays and forbids mobile battery devices from relaying.
 pub struct PeerRelayService {
-    enabled: bool,
+    enabled: AtomicBool,
     is_mobile_platform: bool,
     state: Mutex<RelayGuardState>,
 }
@@ -55,15 +55,19 @@ struct RelayGuardState {
 impl PeerRelayService {
     pub fn new(enabled: bool, is_mobile_platform: bool) -> Self {
         Self {
-            enabled,
+            enabled: AtomicBool::new(enabled),
             is_mobile_platform,
             state: Mutex::new(RelayGuardState::default()),
         }
     }
 
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn is_eligible(&self, profile: ResourceProfile) -> bool {
         let budget = AdaptiveNetworkBudget::for_profile(profile, self.is_mobile_platform);
-        self.enabled && !self.is_mobile_platform && budget.peer_relay_eligible
+        self.enabled.load(Ordering::Relaxed) && !self.is_mobile_platform && budget.peer_relay_eligible
     }
 
     pub fn set_room_members(&self, room_id: &str, active_members: &[String]) {

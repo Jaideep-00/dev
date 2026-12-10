@@ -14,13 +14,14 @@ DevChat preserves existing local LAN communication independently while adding **
 4. **`PeerRelay`** *(Desktop opt-in only)*: Optional 1-hop forwarding of opaque E2E ciphertext via an authorized active desktop room member (`PeerRelayService`). This is the only relay fallback implemented; it ships disabled and is not yet wired to the send path.
 5. **`ExternalRelay`**: Not implemented. No TURN client and no WebSocket relay; `RelayConfig::custom_relay_urls` is only surfaced in status/metadata and is not dialed by the transport.
 
-`QuinnTransport` discovers its public candidate with an in-process RFC 5389 STUN Binding Request on the exact UDP port Quinn owns. Peer certificates are self-signed with the device Ed25519 identity key, and the client pins the peer key to the rendezvous EndpointId, so an intercepted rendezvous entry cannot impersonate a peer (mutual TLS also gives the server the client EndpointId).
+`QuinnTransport` discovers its public candidate with an in-process RFC 5389 STUN Binding Request on the exact UDP port Quinn owns. Peer certificates are self-signed with the device Ed25519 identity key, and the client pins the peer key to the rendezvous EndpointId, so an intercepted rendezvous entry cannot impersonate a peer (mutual TLS also gives the server the client EndpointId). On a network change the transport binds a fresh socket, re-runs STUN on it, and rebinds the Quinn endpoint, so a stale pre-change NAT mapping is not advertised indefinitely.
 
 ### Connection Coordination & Control Delivery
 - **Announce only dialable endpoints.** A rendezvous announcement is published only once the transport reports at least one direct address (LAN interface or STUN-reflexive candidate). An announcement with an empty address list is skipped and retried when the address watcher reports a change, so peers never learn an unusable hint.
 - **Hint refresh.** When a peer's cached hint has an EndpointId but no dialable address, `refreshPeerP2pHint` performs one rendezvous lookup per peer per 30 s and merges the returned announcement (EndpointId-pinned) into the directory. Network-change events clear the refresh throttle so discovery runs immediately.
 - **Bounded control outbox.** `PendingControlQueue` holds control packets (`have`/`want`/`sync_request`/acks/join accept/reject) that could not be sent yet. Entries are deduplicated per (packet, recipient), capped at 48 entries and 120 s TTL, retried with the shared exponential backoff (max 5 attempts), and replayed when a hello, a rendezvous result, or a `p2p-status` event fills in the hint. Control packets are never dropped just because a hint has not arrived.
 - **Bounded connect.** `connect_and_send` tries candidates with a 4 s per-candidate budget and a 12 s total budget, so a stale LAN address cannot block the reachable reflexive candidate.
+- **Network-change address refresh.** `reset_paths_on_network_change` drops pooled connections, binds a new UDP socket, re-runs STUN against it (3 s budget), and rebinds the Quinn endpoint before recomputing the candidate list. If STUN or the rebind fails, the previous socket and candidates are kept and only live interface addresses are advertised.
 - **Honest path reporting.** A send is reported as P2P only when the transport returned a real `TransportPathKind`; queued or unverified sends are never labelled as relayed.
 
 Path transitions use anti-flapping hysteresis (`PATH_HYSTERESIS_DWELL_MS = 15_000 ms` in `crates/devchat-core/src/transport.rs`): relay connections upgrade immediately once a direct path succeeds, while healthy direct links never thrash unnecessarily.
@@ -75,7 +76,7 @@ Separate ALPN lanes (`devchat/ctrl/1` for chat/acks/sync/join vs. `devchat/bulk/
 
 ## 5. Cross-Network P2P Test Matrix
 
-> **Historical note:** rows that mention `IrohMeshHandle`, `iroh-relay`, or `iroh::test_utils` describe the pre-Phase-2 transport and are no longer reproducible; the Iroh transport was removed (Iroh is identity-only). The current matrix status is: LAN UDP/TCP and Quinn loopback pass automated tests, STUN discovery and identity pinning have unit tests, and no physical cross-network/WAN run has been performed.
+> **Historical note:** rows that mention `IrohMeshHandle`, `iroh-relay`, or `iroh::test_utils` describe the pre-Phase-2 transport and are no longer reproducible; the Iroh transport was removed (Iroh is identity-only). The current matrix status is: LAN UDP/TCP and Quinn loopback pass automated tests, STUN discovery and identity pinning have unit tests, **peer relay (`PeerRelayService`) has automated unit tests**, and no physical cross-network/WAN run has been performed.
 
 | # | Scenario | Method / Scope | Expected Result | Status & Evidence |
 | :--- | :--- | :--- | :--- | :--- |
@@ -84,7 +85,8 @@ Separate ALPN lanes (`devchat/ctrl/1` for chat/acks/sync/join vs. `devchat/bulk/
 | 3 | Different routers & public IPs | Physical WAN test | NAT hole-punching or relay fallback | **Not run physically**; QUIC & relay verified locally via loopback |
 | 4 | IPv4-only networks | Automated Rust interface/unicast checks + WAN | IPv4 selected cleanly | `is_usable_lan_ipv4` + `send_unicast_json` pass |
 | 5 | IPv6-capable networks | Automated Rust safety/unicast unit tests | Global IPv6 prioritized (`DirectIpv6`), fe80/::1 excluded | `is_usable_global_ipv6` + `[2001:db8::1]:41739` tests pass |
-| 6 | Restrictive / symmetric NAT | Physical dual-NAT test + automated relay-only test | Falls back cleanly to `ExternalRelay` | Loopback relay-only test (`external_relay_fallback_forwards_opaque_packets_without_direct_ips`) passes; physical WAN pending |
+| 6 | Restrictive / symmetric NAT | Physical dual-NAT test + automated relay-only test | Falls back cleanly to `ExternalRelay` or `PeerRelay` | Loopback relay-only test (`external_relay_fallback_forwards_opaque_packets_without_direct_ips`) passes; physical WAN pending |
+| 6b | Peer relay (one-hop) | Automated `PeerRelayService` test + physical 3-device test | Desktop `GoodNetwork` peer relays opaque E2E ciphertext for room members | Unit test `permits_single_hop_authorized_desktop_relay_and_blocks_loops_unauthorized_and_mobile` passes; physical pending |
 | 7 | UDP blocked network | Automated relay-only QUIC test | Traffic routes over WebSocket/HTTPS relay (`:443`) | Loopback custom `iroh-relay` HTTPS relay test passes |
 | 8 | Direct connection unavailable | Automated connect timeout / error state check | Explicit `Offline` state & error returned | Verified in `IrohMeshHandle::connect_and_send_json` & `transport.test.ts` |
 | 9 | External relay fallback | In-process `iroh::test_utils::run_relay_server` | E2E ciphertext relayed without plaintext exposure | `external_relay_fallback_forwards_opaque_packets_without_direct_ips` passes |

@@ -588,7 +588,12 @@ fn set_resource_profile(
     state: State<'_, AppState>,
     profile: ResourceProfile,
 ) -> AdaptiveNetworkBudget {
-    state.connection_registry.set_resource_profile(profile)
+    let budget = state.connection_registry.set_resource_profile(profile);
+    // Peer relay is eligible only on desktop (non-Android) with GoodNetwork profile.
+    let is_mobile = cfg!(target_os = "android");
+    let relay_eligible = !is_mobile && matches!(profile, ResourceProfile::GoodNetwork);
+    state.peer_relay.set_enabled(relay_eligible);
+    budget
 }
 
 fn copy_unlocked_p2p_secret(state: &AppState) -> Result<[u8; 32], String> {
@@ -778,6 +783,35 @@ fn sync_peer_relay_room_members(
     validate_identifier(&room_id, "Room ID")?;
     state.peer_relay.set_room_members(&room_id, &active_member_ids);
     Ok(())
+}
+
+#[tauri::command]
+fn evaluate_peer_relay(
+    state: State<'_, AppState>,
+    envelope_json: String,
+    local_peer_id: String,
+    profile: ResourceProfile,
+) -> Result<Option<String>, String> {
+    use devchat_net::{PeerRelayEnvelope, RelayDecision};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let envelope: PeerRelayEnvelope = serde_json::from_str(&envelope_json)
+        .map_err(|e| format!("invalid relay envelope: {e}"))?;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let decision = state.peer_relay.evaluate_forward(&envelope, &local_peer_id, profile, now_ms);
+
+    match decision {
+        RelayDecision::Forward(forwarded) => {
+            // Return the inner opaque payload for the recipient to process
+            Ok(Some(forwarded.opaque_payload_json))
+        }
+        RelayDecision::Reject(_reason) => Ok(None),
+    }
 }
 
 #[tauri::command]
@@ -1150,7 +1184,14 @@ pub fn run() {
     let p2p_mesh_error = Arc::new(RwLock::new(None));
     let p2p_mesh_error_setup = Arc::clone(&p2p_mesh_error);
     let p2p_relay_config = Arc::new(RwLock::new(RelayConfig::default()));
-    let peer_relay = Arc::new(PeerRelayService::new(false, cfg!(target_os = "android")));
+    let is_mobile = cfg!(target_os = "android");
+    let initial_profile = if is_mobile {
+        ResourceProfile::MobileBattery
+    } else {
+        ResourceProfile::GoodNetwork
+    };
+    let initial_relay_eligible = !is_mobile && matches!(initial_profile, ResourceProfile::GoodNetwork);
+    let peer_relay = Arc::new(PeerRelayService::new(initial_relay_eligible, is_mobile));
     let connection_registry = Arc::new(ConnectionRegistry::default());
     let reg_setup = Arc::clone(&connection_registry);
     let pending_cli_files = Arc::new(Mutex::new(Vec::new()));
@@ -1268,6 +1309,7 @@ pub fn run() {
             disconnect_p2p_peer,
             configure_p2p_relay,
             sync_peer_relay_room_members,
+            evaluate_peer_relay,
             take_cli_staged_file,
             validate_localhost_share,
             announce_rendezvous,

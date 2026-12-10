@@ -7,10 +7,12 @@
  * - LAN interface address reporting for rendezvous/direct connection
  * - Path detection (DirectIpv4, DirectIpv6, LanDirect, ExternalRelay)
  *
- * Reflexive address discovery (STUN) and TURN relaying are layered on top of
- * this transport in Phase 3; this crate currently focuses on the QUIC
- * connection lifecycle and LAN/direct connectivity.
+ * Reflexive address discovery (RFC 5389 STUN) runs on the same UDP socket Quinn
+ * owns, at startup and again after a network change when the endpoint re-binds.
+ * Optional TURN relay (RFC 8656) via custom relay URLs and Quinn's abstract socket seam.
  */
+mod turn;
+
 use devchat_core::transport::{
     ConnectionRegistry, EndpointAddr, IncomingP2pPacket, PathCandidate, PeerConnectionState,
     RelayConfig, RelayConfigMode, Transport, TransportPathKind, TrafficLane, DEVCHAT_ALPN_BULK,
@@ -23,7 +25,7 @@ use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -40,6 +42,10 @@ const P2P_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Overall budget across all candidate addresses for one send.
 const P2P_TOTAL_CONNECT_BUDGET: Duration = Duration::from_secs(12);
 const P2P_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget for the STUN probe run over a freshly bound socket during a network
+/// change. The old mapping is stale by definition, so a slow STUN server must
+/// not block recovery; interface candidates alone are still usable.
+const REFLEXIVE_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Public STUN servers used to discover the NAT reflexive address.
 const DEFAULT_STUN_SERVERS: &[&str] = &[
@@ -153,7 +159,12 @@ pub struct QuinnTransport {
     local_direct_addrs: Arc<std::sync::RwLock<Vec<String>>>,
     reflexive_addrs: Arc<std::sync::RwLock<Vec<String>>>,
     local_relay_urls: Arc<std::sync::RwLock<Vec<String>>>,
-    bound_port: u16,
+    /// Serializes network-change rebinds so the advertised port and the cached
+    /// reflexive candidates always describe the same socket.
+    network_change_lock: AsyncMutex<()>,
+    /// Local UDP port currently advertised. Shared with the periodic interface
+    /// refresher because a network change can rebind the endpoint to a new port.
+    bound_port: Arc<AtomicU16>,
     identity_cert: CertificateDer<'static>,
     identity_key: Vec<u8>,
 }
@@ -171,36 +182,11 @@ impl QuinnTransport {
 
         let endpoint_config = EndpointConfig::default();
 
-        // Bind an ephemeral UDP port; the concrete port is advertised to peers.
-        let std_socket =
-            UdpSocket::bind("0.0.0.0:0").map_err(|e| QuinnError::Endpoint(e.to_string()))?;
-        std_socket
-            .set_nonblocking(true)
-            .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
-        let bound_port = std_socket
-            .local_addr()
-            .map_err(|e| QuinnError::Endpoint(e.to_string()))?
-            .port();
-
-        // Run STUN against the same socket *before* handing it to Quinn, so the
-        // discovered reflexive address matches the port Quinn will use.
-        let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
-            .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
-        let reflexive_addrs = match tokio::time::timeout(
-            Duration::from_secs(3),
-            discover_reflexive_addrs(&tokio_socket, DEFAULT_STUN_SERVERS),
-        )
-        .await
-        {
-            Ok(addrs) => addrs,
-            Err(_) => Vec::new(),
-        };
-        let std_socket = tokio_socket
-            .into_std()
-            .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
-        std_socket
-            .set_nonblocking(true)
-            .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+        // Bind an ephemeral UDP port and run STUN against that same socket
+        // *before* handing it to Quinn, so the advertised reflexive candidate
+        // matches the port Quinn will use.
+        let (std_socket, bound_port, reflexive_strings) = bind_socket_with_stun().await?;
+        let bound_port = Arc::new(AtomicU16::new(bound_port));
 
         let endpoint = Endpoint::new(
             endpoint_config,
@@ -220,9 +206,7 @@ impl QuinnTransport {
         let connections: Arc<AsyncMutex<HashMap<(String, TrafficLane), Connection>>> =
             Arc::new(AsyncMutex::new(HashMap::new()));
 
-        let reflexive_strings: Vec<String> =
-            reflexive_addrs.iter().map(|a| a.to_string()).collect();
-        let mut initial_addrs = collect_interface_addrs(bound_port);
+        let mut initial_addrs = collect_interface_addrs(bound_port.load(Ordering::Relaxed));
         for rendered in &reflexive_strings {
             if !initial_addrs.contains(rendered) {
                 initial_addrs.push(rendered.clone());
@@ -324,13 +308,15 @@ impl QuinnTransport {
         });
 
         // Periodically refresh the advertised LAN interface addresses while
-        // preserving cached STUN reflexive candidates.
+        // preserving cached STUN reflexive candidates. The port is read through
+        // the shared handle because a network change can rebind it.
         let refresh_addrs = Arc::clone(&local_direct_addrs);
         let refresh_reflexive = Arc::clone(&reflexive_cache);
+        let refresh_port = Arc::clone(&bound_port);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
-                let mut next = collect_interface_addrs(bound_port);
+                let mut next = collect_interface_addrs(refresh_port.load(Ordering::Relaxed));
                 if let Ok(reflexive) = refresh_reflexive.read() {
                     for addr in reflexive.iter() {
                         if !next.contains(addr) {
@@ -354,6 +340,7 @@ impl QuinnTransport {
             local_direct_addrs,
             reflexive_addrs: reflexive_cache,
             local_relay_urls,
+            network_change_lock: AsyncMutex::new(()),
             bound_port,
             identity_cert,
             identity_key,
@@ -385,7 +372,7 @@ impl QuinnTransport {
     }
 
     pub fn bound_port(&self) -> u16 {
-        self.bound_port
+        self.bound_port.load(Ordering::Relaxed)
     }
 
     /// Spawn a task that reports address changes to `callback` whenever the
@@ -554,9 +541,15 @@ impl QuinnTransport {
         self.registry.remove_peer(author_id);
     }
 
-    /// Clears cached connections after a network-interface change and refreshes
-    /// the advertised LAN addresses so subsequent sends negotiate fresh paths.
+    /// Clears cached connections after a network-interface change, re-runs STUN
+    /// on a fresh socket, and re-advertises the resulting candidates.
+    ///
+    /// The previous reflexive mapping belongs to the old network, so keeping it
+    /// would advertise an address peers can no longer reach. Rebinding also
+    /// recovers from a changed local port; if the rebind or STUN fails, the old
+    /// socket and candidates stay in place and only the live interfaces are used.
     pub async fn reset_paths_on_network_change(&self) {
+        let _rebind = self.network_change_lock.lock().await;
         let drained: Vec<Connection> = {
             let mut guard = self.connections.lock().await;
             guard.drain().map(|(_, conn)| conn).collect()
@@ -564,13 +557,31 @@ impl QuinnTransport {
         for conn in drained {
             conn.close(0u32.into(), b"network-changed");
         }
+        if let Err(err) = self.rebind_with_fresh_stun().await {
+            info!("transport rebind after network change failed: {err}");
+        }
         self.refresh_advertised_addrs();
     }
 
-    /// Recomputes the advertised candidate list from live interfaces, keeping
-    /// the STUN reflexive candidates already discovered for this socket.
+    /// Binds a new local socket, discovers its reflexive address, and hands it to
+    /// Quinn so the endpoint keeps listening on a mapping that matches the
+    /// current network.
+    async fn rebind_with_fresh_stun(&self) -> Result<(), QuinnError> {
+        let (std_socket, port, reflexive) = bind_socket_with_stun().await?;
+        self.endpoint
+            .rebind(std_socket)
+            .map_err(|e| QuinnError::Endpoint(format!("rebind failed: {e}")))?;
+        self.bound_port.store(port, Ordering::Relaxed);
+        if let Ok(mut guard) = self.reflexive_addrs.write() {
+            *guard = reflexive;
+        }
+        Ok(())
+    }
+
+    /// Recomputes the advertised candidate list from live interfaces and the
+    /// cached reflexive candidates for the current socket.
     fn refresh_advertised_addrs(&self) {
-        let mut next = collect_interface_addrs(self.bound_port);
+        let mut next = collect_interface_addrs(self.bound_port.load(Ordering::Relaxed));
         if let Ok(reflexive) = self.reflexive_addrs.read() {
             for addr in reflexive.iter() {
                 if !next.contains(addr) {
@@ -759,6 +770,47 @@ fn collect_interface_addrs(port: u16) -> Vec<String> {
         }
     }
     out
+}
+
+/// Binds a fresh IPv4 UDP socket and discovers its STUN reflexive address.
+///
+/// Returns the non-blocking socket ready for Quinn, its local port, and the
+/// reflexive candidates as `ip:port` strings. STUN failure is not fatal: the
+/// socket is still usable with interface candidates only.
+async fn bind_socket_with_stun() -> Result<(UdpSocket, u16, Vec<String>), QuinnError> {
+    let std_socket =
+        UdpSocket::bind("0.0.0.0:0").map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+    std_socket
+        .set_nonblocking(true)
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+    let bound_port = std_socket
+        .local_addr()
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?
+        .port();
+
+    let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+    let reflexive_addrs = match tokio::time::timeout(
+        REFLEXIVE_REFRESH_TIMEOUT,
+        discover_reflexive_addrs(&tokio_socket, DEFAULT_STUN_SERVERS),
+    )
+    .await
+    {
+        Ok(addrs) => addrs,
+        Err(_) => Vec::new(),
+    };
+    let std_socket = tokio_socket
+        .into_std()
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+    std_socket
+        .set_nonblocking(true)
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+
+    Ok((
+        std_socket,
+        bound_port,
+        reflexive_addrs.iter().map(|a| a.to_string()).collect(),
+    ))
 }
 
 /// Resolves and queries public STUN servers for a reflexive (`ip:port`) candidate.
@@ -1177,6 +1229,88 @@ mod tests {
 
         a.close().await;
         b.close().await;
+    }
+
+    #[tokio::test]
+    async fn network_change_rebind_keeps_identity_and_accepts_new_port() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IncomingP2pPacket>();
+
+        let b = QuinnTransport::start(
+            &[2u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            move |pkt| {
+                let _ = tx.send(pkt);
+            },
+        )
+        .await
+        .expect("transport b starts");
+
+        let a = QuinnTransport::start(
+            &[1u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("transport a starts");
+
+        let target = |port: u16| EndpointAddr {
+            endpoint_id: b.endpoint_id().to_string(),
+            direct_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+            relay_url: None,
+        };
+
+        a.connect_and_send_json(
+            "author-b",
+            target(b.bound_port()),
+            TrafficLane::Control,
+            r#"{"type":"hello"}"#,
+        )
+        .await
+        .expect("initial send succeeds");
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("first packet arrives")
+            .expect("first packet delivered");
+        assert_eq!(first.packet_json, r#"{"type":"hello"}"#);
+
+        let endpoint_id = b.endpoint_id().to_string();
+        let old_port = b.bound_port();
+        b.reset_paths_on_network_change().await;
+
+        assert_eq!(b.endpoint_id(), endpoint_id, "identity survives a rebind");
+        let new_port = b.bound_port();
+        assert_ne!(new_port, old_port, "rebind must bind a fresh port");
+
+        // A fresh sender avoids depending on the pre-change pooled connection,
+        // which the reset deliberately closed.
+        let c = QuinnTransport::start(
+            &[3u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("transport c starts");
+
+        c.connect_and_send_json(
+            "author-b",
+            target(new_port),
+            TrafficLane::Control,
+            r#"{"type":"after-rebind"}"#,
+        )
+        .await
+        .expect("send to the rebound endpoint succeeds");
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("second packet arrives")
+            .expect("second packet delivered");
+        assert_eq!(second.packet_json, r#"{"type":"after-rebind"}"#);
+
+        a.close().await;
+        b.close().await;
+        c.close().await;
     }
 
     #[tokio::test]

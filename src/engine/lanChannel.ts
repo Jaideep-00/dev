@@ -504,6 +504,19 @@ export type LanWirePacket =
       status?: 'submitted' | 'reviewed';
       epoch: Epoch;
       signatureHex: string;
+    }
+  | {
+      type: 'peer_relay';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      relayPeerId: AuthorId;
+      hopCount: number;
+      frameId: string;
+      /** Opaque serialized encrypted DevChat wire packet (`data`, `collab_event`, `have`, `want`, etc.). */
+      opaquePayloadJson: string;
+      epoch: Epoch;
+      signatureHex: string;
     };
 
 const CHANNEL_NAME = 'devchat-lan-v1';
@@ -1279,6 +1292,24 @@ export function validateLanWirePacket(
         (pkt.status === undefined ||
           pkt.status === 'submitted' ||
           pkt.status === 'reviewed') &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'peer_relay':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.relayPeerId, MAX_ID_LENGTH) &&
+        pkt.relayPeerId !== pkt.senderId &&
+        pkt.relayPeerId !== pkt.targetId &&
+        Number.isInteger(pkt.hopCount) &&
+        pkt.hopCount === 1 &&
+        isBoundedNonEmptyString(pkt.frameId, 64) &&
+        typeof pkt.opaquePayloadJson === 'string' &&
+        pkt.opaquePayloadJson.length > 0 &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     default:

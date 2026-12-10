@@ -346,6 +346,7 @@ export class NetworkPacketGuard {
       case 'localhost_share_response':
       case 'localhost_share_revoke':
       case 'lab_control':
+      case 'peer_relay':
         return bumpWindow(
           state.control,
           nowMs,
@@ -431,6 +432,12 @@ export class NetworkPacketGuard {
         return {
           key: `jrj:${pkt.senderId}:${pkt.targetId}:${pkt.requestId}:${pkt.codeProofHex.slice(0, 16)}`,
           ttlMs: 60_000,
+        };
+      case 'peer_relay':
+        // Use frameId to deduplicate relayed frames
+        return {
+          key: `pr:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.frameId}`,
+          ttlMs: 2_000,
         };
       case 'hello':
         return { key: null, ttlMs: 0 };

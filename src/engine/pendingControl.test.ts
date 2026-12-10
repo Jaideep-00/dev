@@ -8,11 +8,11 @@ import {
 } from './pendingControl';
 import type { LanWirePacket } from './lanChannel';
 
-function havePacket(sequence: number): LanWirePacket {
+function havePacket(sequence: number, senderId = 'alice'): LanWirePacket {
   return {
     type: 'have',
-    senderId: 'alice',
-    summary: { roomId: 'room-1', authors: { alice: sequence } },
+    senderId,
+    summary: { roomId: 'room-1', authors: { [senderId]: sequence } },
   };
 }
 
@@ -74,7 +74,7 @@ describe('PendingControlQueue', () => {
   it('removes every queued frame for a peer that became reachable', () => {
     const queue = new PendingControlQueue();
     queue.enqueue(havePacket(4), 'bob', 0);
-    queue.enqueue(havePacket(5), 'bob', 0);
+    queue.enqueue(havePacket(5, 'dave'), 'bob', 0);
     queue.enqueue(havePacket(6), 'carol', 0);
 
     expect(queue.removeForTarget('bob')).toBe(2);

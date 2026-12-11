@@ -167,6 +167,72 @@ pub struct QuinnTransport {
     bound_port: Arc<AtomicU16>,
     identity_cert: CertificateDer<'static>,
     identity_key: Vec<u8>,
+    /// Optional TURN client for relay fallback when direct connections fail.
+    turn_client: Option<Arc<turn::TurnClient>>,
+}
+
+/// Initialize TURN client and socket, or fall back to direct UDP mode.
+async fn init_turn_or_direct(
+    relay_config: &RelayConfig,
+    endpoint_config: &EndpointConfig,
+    server_config: &ServerConfig,
+    _identity_endpoint_id: &str,
+) -> Result<(
+    Option<Arc<turn::TurnClient>>,
+    UdpSocket,
+    Arc<AtomicU16>,
+    Vec<String>,
+    Endpoint,
+), QuinnError> {
+    // Try to initialize TURN relay if configured (for fallback in connect_and_send)
+    let turn_client = try_init_turn(relay_config).await.ok();
+    
+    // Always use regular UDP socket for Quinn endpoint
+    let (std_socket, bound_port, reflexive_strings) = bind_socket_with_stun().await?;
+    let bound_port = Arc::new(AtomicU16::new(bound_port));
+    
+    let endpoint = Endpoint::new(
+        endpoint_config.clone(),
+        Some(server_config.clone()),
+        std_socket.try_clone().map_err(|e| QuinnError::Endpoint(e.to_string()))?,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| QuinnError::Endpoint(format!("bind failed: {e}")))?;
+    
+    Ok((turn_client, std_socket, bound_port, reflexive_strings, endpoint))
+}
+
+/// Attempt to initialize TURN client (for fallback relay in connect_and_send).
+/// Returns the TURN client and a regular UDP socket for Quinn endpoint.
+async fn try_init_turn(
+    relay_config: &RelayConfig,
+) -> Result<Arc<turn::TurnClient>, QuinnError> {
+    
+    if relay_config.mode != RelayConfigMode::Custom || relay_config.custom_relay_urls.is_empty() {
+        return Err(QuinnError::InvalidRelayUrl("TURN not configured".to_string()));
+    }
+    
+    let turn_url = relay_config.custom_relay_urls.first().ok_or_else(|| {
+        QuinnError::InvalidRelayUrl("No TURN URL provided".to_string())
+    })?;
+    
+    let (host, port, username, password) = parse_turn_url(turn_url)?;
+    let server_addr = format!("{}:{}", host, port).parse::<SocketAddr>()
+        .map_err(|e| QuinnError::InvalidRelayUrl(format!("Invalid TURN server address: {e}")))?;
+    
+    // Create a new UDP socket for TURN communication
+    let turn_socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| QuinnError::Endpoint(format!("TURN socket bind failed: {e}")))?;
+    turn_socket.set_nonblocking(true)
+        .map_err(|e| QuinnError::Endpoint(format!("TURN socket nonblocking failed: {e}")))?;
+    let tokio_turn_socket = tokio::net::UdpSocket::from_std(turn_socket)
+        .map_err(|e| QuinnError::Endpoint(format!("TURN socket conversion failed: {e}")))?;
+    
+    let client = turn::TurnClient::new(tokio_turn_socket, server_addr, username, password).await?;
+    let client_arc = Arc::new(client);
+    info!("TURN client initialized for relay fallback: {}", turn_url);
+    
+    Ok(client_arc)
 }
 
 impl QuinnTransport {
@@ -182,20 +248,6 @@ impl QuinnTransport {
 
         let endpoint_config = EndpointConfig::default();
 
-        // Bind an ephemeral UDP port and run STUN against that same socket
-        // *before* handing it to Quinn, so the advertised reflexive candidate
-        // matches the port Quinn will use.
-        let (std_socket, bound_port, reflexive_strings) = bind_socket_with_stun().await?;
-        let bound_port = Arc::new(AtomicU16::new(bound_port));
-
-        let endpoint = Endpoint::new(
-            endpoint_config,
-            Some(server_config),
-            std_socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(|e| QuinnError::Endpoint(format!("bind failed: {e}")))?;
-
         // Derive the stable endpoint ID from the Ed25519 identity seed.
         let identity_endpoint_id = hex::encode(
             ed25519_dalek::SigningKey::from_bytes(secret_key)
@@ -206,10 +258,23 @@ impl QuinnTransport {
         let connections: Arc<AsyncMutex<HashMap<(String, TrafficLane), Connection>>> =
             Arc::new(AsyncMutex::new(HashMap::new()));
 
+        // Initialize TURN client and socket
+        let (turn_client, std_socket, bound_port, reflexive_strings, endpoint) = 
+            init_turn_or_direct(&relay_config, &endpoint_config, &server_config, &identity_endpoint_id).await?;
+
         let mut initial_addrs = collect_interface_addrs(bound_port.load(Ordering::Relaxed));
         for rendered in &reflexive_strings {
             if !initial_addrs.contains(rendered) {
                 initial_addrs.push(rendered.clone());
+            }
+        }
+        // Add TURN relayed address if available
+        if let Some(turn_client) = &turn_client {
+            if let Some(relayed) = turn_client.relayed_addr() {
+                let relayed_str = relayed.to_string();
+                if !initial_addrs.contains(&relayed_str) {
+                    initial_addrs.push(relayed_str);
+                }
             }
         }
         let local_direct_addrs = Arc::new(std::sync::RwLock::new(initial_addrs));
@@ -218,12 +283,12 @@ impl QuinnTransport {
             &relay_config,
         )));
 
-        let on_packet: Arc<dyn Fn(IncomingP2pPacket) + Send + Sync> = Arc::new(on_packet);
+        let on_packet_cb = Arc::new(on_packet);
 
         // Start accept loop.
         let accept_endpoint = endpoint.clone();
         let accept_conns = Arc::clone(&connections);
-        let accept_on_packet = Arc::clone(&on_packet);
+        let accept_on_packet = Arc::clone(&on_packet_cb);
         let peer_slots = Arc::new(Semaphore::new(MAX_P2P_PEERS));
 
         tokio::spawn(async move {
@@ -344,6 +409,7 @@ impl QuinnTransport {
             bound_port,
             identity_cert,
             identity_key,
+            turn_client,
         })
     }
 
@@ -456,6 +522,23 @@ impl QuinnTransport {
                     last_err = Some(QuinnError::Endpoint(format!(
                         "P2P connection to {target_addr} timed out"
                     )))
+                }
+            }
+        }
+
+        // All direct candidates failed - try TURN relay if available
+        if let Some(turn_client) = &self.turn_client {
+            // For TURN relay, we need the peer's IP address to create a permission
+            // We'll use the first direct address as the target for TURN
+            if let Some(target_addr) = endpoint_addr.direct_addrs.first() {
+                match turn_client.send_via_turn(packet.as_bytes(), *target_addr).await {
+                    Ok(_) => {
+                        return Ok(TransportPathKind::ExternalRelay);
+                    }
+                    Err(e) => {
+                        tracing::warn!("TURN relay send failed: {}", e);
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -752,6 +835,46 @@ fn relay_urls_for_config(config: &RelayConfig) -> Vec<String> {
         RelayConfigMode::Custom => config.custom_relay_urls.clone(),
         _ => Vec::new(),
     }
+}
+
+/// Parses a `turn:` URL into (host, port, username, password).
+/// Format: `turn:host:port?username=...&password=...`
+fn parse_turn_url(url: &str) -> Result<(String, u16, String, String), QuinnError> {
+    let url = url.trim();
+    if !url.starts_with("turn:") {
+        return Err(QuinnError::InvalidRelayUrl("TURN URL must start with 'turn:'".to_string()));
+    }
+    let without_scheme = &url[5..]; // Remove "turn:"
+    
+    // Split host:port from query params
+    let (host_port, query) = without_scheme.split_once('?').unwrap_or((without_scheme, ""));
+    
+    // Parse host:port
+    let (host, port_str) = host_port.rsplit_once(':').ok_or_else(|| {
+        QuinnError::InvalidRelayUrl("TURN URL missing port (format: turn:host:port)".to_string())
+    })?;
+    let port = port_str.parse::<u16>().map_err(|_| {
+        QuinnError::InvalidRelayUrl("Invalid port in TURN URL".to_string())
+    })?;
+    
+    // Parse query parameters
+    let mut username = String::new();
+    let mut password = String::new();
+    for param in query.split('&') {
+        if let Some((key, value)) = param.split_once('=') {
+            match key {
+                "username" => username = value.to_string(),
+                "password" => password = value.to_string(),
+                _ => {}
+            }
+        }
+    }
+    
+    if username.is_empty() || password.is_empty() {
+        return Err(QuinnError::InvalidRelayUrl("TURN URL requires username and password".to_string()));
+    }
+    
+    Ok((host.to_string(), port, username, password))
 }
 
 fn collect_interface_addrs(port: u16) -> Vec<String> {

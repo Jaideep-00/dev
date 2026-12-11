@@ -14,6 +14,9 @@ import {
   type WantRange,
 } from './types';
 
+// Re-export types for external use
+export type { AuthorId, AuthorLogStateData, DiagnosticsCounters, DropReason, HaveSummary, Member, Message, RoomData, Sequence, WantRange };
+
 export const MAX_OUT_OF_ORDER_PER_AUTHOR = 256;
 export const MAX_SEQUENCE_GAP = 10_000;
 export const MAX_SYNC_BATCH = 64;

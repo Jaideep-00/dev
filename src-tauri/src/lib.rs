@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use tracing;
 use devchat_cli::{
     default_cli_bridge_path, validate_cli_file_path, CliBridgeDescriptor, CliSendRequest,
     CliSendResponse, MAX_ROOM_SELECTOR_BYTES,
@@ -815,6 +816,58 @@ fn evaluate_peer_relay(
 }
 
 #[tauri::command]
+async fn send_peer_relay(
+    state: State<'_, AppState>,
+    envelope_json: String,
+) -> Result<(), String> {
+    use devchat_core::transport::TrafficLane;
+    use devchat_net::PeerRelayEnvelope;
+
+    let envelope: PeerRelayEnvelope = serde_json::from_str(&envelope_json)
+        .map_err(|e| format!("invalid relay envelope: {e}"))?;
+
+    // Get the mesh handle to send the relay envelope to the relay peer
+    let mesh_guard = state.p2p_mesh.read().await;
+    let mesh = mesh_guard.as_ref().ok_or_else(|| "P2P mesh not available".to_string())?;
+
+    // Get the target author ID (the relay peer)
+    let relay_author_id = &envelope.relay_peer_id;
+    
+    // Get the P2P hint for the relay peer from the connection registry
+    let peer_snapshot = state.connection_registry.get(relay_author_id);
+    let hint = peer_snapshot.as_ref().and_then(|s| {
+        s.endpoint_id.as_ref().map(|eid| (eid.clone(), s.active_path.clone()))
+    });
+    
+    let (endpoint_id, _path_kind) = hint.ok_or_else(|| format!("No P2P hint available for relay peer: {}", relay_author_id))?;
+    
+    // For now, we'll send via the QuinnTransport directly
+    // We need the endpoint_addr for the relay peer
+    let relay_endpoint_addr = devchat_net::build_endpoint_addr(
+        &endpoint_id,
+        &[], // We don't have direct addrs here, but QuinnTransport will use its peer hint resolution
+        None,
+    ).map_err(|e| e.to_string())?;
+    
+    // Send the peer_relay envelope as a control packet to the relay peer
+    let path_kind = mesh
+        .connect_and_send_json(
+            relay_author_id,
+            relay_endpoint_addr,
+            TrafficLane::Control,
+            &envelope_json,
+        )
+        .await
+        .map_err(|e| format!("Failed to send peer relay to {}: {}", relay_author_id, e))?;
+    
+    // Release the lock
+    drop(mesh_guard);
+    
+    tracing::info!("Sent peer_relay to {} via {:?}", relay_author_id, path_kind);
+    Ok(())
+}
+
+#[tauri::command]
 async fn send_bulk_tcp_packet(
     state: State<'_, AppState>,
     target_addr: String,
@@ -1310,6 +1363,7 @@ pub fn run() {
             configure_p2p_relay,
             sync_peer_relay_room_members,
             evaluate_peer_relay,
+            send_peer_relay,
             take_cli_staged_file,
             validate_localhost_share,
             announce_rendezvous,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   Bell,
@@ -243,6 +243,14 @@ import {
   recordDrop,
   recordSequence,
 } from './engine/sync';
+import {
+  SyncHandler,
+  createMemoryOutbox,
+  forwardMessages,
+  type Outbox,
+  type OutboxEntry,
+  type ForwardingRequest,
+} from './engine/syncHandler';
 import {
   FILE_CHUNK_CONCURRENCY,
   FILE_CHUNK_PIPELINE_LOW_WATER,
@@ -632,6 +640,14 @@ export default function App() {
     mode: 'default_public',
     customRelayUrls: [],
   });
+
+  // Outbox for durable message delivery
+  const outboxRef = useRef<Outbox>(createMemoryOutbox());
+  const outboxProcessTimerRef = useRef<number | null>(null);
+  const lastOutboxProcessAtRef = useRef(0);
+
+  // Sync handler for processing incoming sync packets
+  const syncHandlerRef = useRef<SyncHandler | null>(null);
   const [rendezvousServer, setRendezvousServer] = useState<string>('');
   const [rendezvousCustomCaPem, setRendezvousCustomCaPem] = useState<string>('');
   const [rendezvousStatus, setRendezvousStatus] = useState<string | null>(null);
@@ -681,6 +697,46 @@ export default function App() {
     rendezvousCustomCaPem,
     resourceProfile,
   };
+
+  // Initialize sync handler when identity and mesh are available
+  useEffect(() => {
+    if (identity && meshRef.current && activeRoomId && !syncHandlerRef.current) {
+      syncHandlerRef.current = new SyncHandler({
+        localIdentity: identity,
+        getRoom: () => rooms[activeRoomId] ?? null,
+        sendToPeer: async (targetId, packet) => {
+          const mesh = meshRef.current;
+          if (!mesh) return { ok: false, reason: 'transport_error', error: 'no mesh' };
+          
+          const roomId = 'roomId' in packet ? packet.roomId : activeRoomId;
+          if (!roomId) return { ok: false, reason: 'transport_error', error: 'no room' };
+          
+          const hint = getP2pHintForPeer(targetId);
+          if (!hint?.endpointId) {
+            return { ok: false, reason: 'transport_error', error: 'no peer hint' };
+          }
+          const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+          if (directAddrs.length === 0) {
+            return { ok: false, reason: 'transport_error', error: 'no direct addrs' };
+          }
+          return mesh.sendP2p({
+            authorId: targetId,
+            endpointId: hint.endpointId,
+            relayUrl: hint.relayUrl ?? null,
+            directAddrs,
+            lane: 'control',
+            packet,
+          });
+        },
+        broadcast: async (packet) => {
+          const mesh = meshRef.current;
+          if (!mesh) return { ok: false, reason: 'transport_error', error: 'no mesh' };
+          return mesh.send(packet);
+        },
+        nowMs: () => Date.now(),
+      });
+    }
+  }, [identity, activeRoomId, rooms]);
 
   // Apply theme to document root
   useEffect(() => {
@@ -1089,12 +1145,187 @@ export default function App() {
     }, delayMs);
   };
 
+  // Process the outbox: retry pending messages
+  const processOutbox = useCallback(async (): Promise<number> => {
+    const mesh = meshRef.current;
+    if (!mesh || !isTauriRuntime() || stateRef.current.allPeersOffline) {
+      return 0;
+    }
+    const now = Date.now();
+    const pending = outboxRef.current.getPending(now, 16);
+    if (pending.length === 0) return 0;
+
+    let processed = 0;
+    for (const entry of pending) {
+      outboxRef.current.markSending(entry.id, now);
+      try {
+        let res: LanSendResult;
+        if (entry.targetId === null) {
+          // Broadcast - use mesh.send() which broadcasts to all peers
+          res = await mesh.send(entry.packet);
+        } else {
+          // Unicast to specific peer
+          const hint = getP2pHintForPeer(entry.targetId);
+          if (!hint?.endpointId) {
+            // No hint available, re-queue
+            outboxRef.current.markFailed(entry.id, 'no peer hint', Date.now());
+            continue;
+          }
+          const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+          if (directAddrs.length === 0) {
+            outboxRef.current.markFailed(entry.id, 'no direct addrs', Date.now());
+            continue;
+          }
+          res = await mesh.sendP2p({
+            authorId: entry.targetId,
+            endpointId: hint.endpointId,
+            relayUrl: hint.relayUrl ?? null,
+            directAddrs,
+            lane: 'control',
+            packet: entry.packet,
+          });
+        }
+        if (res.ok) {
+          outboxRef.current.markSent(entry.id, Date.now());
+          // Do NOT mark as delivered yet - wait for ACK from recipient
+          // The entry will be marked delivered when the ACK is received
+          // For broadcast entries, we can't track individual ACKs, so mark delivered after send
+          if (entry.targetId === null) {
+            outboxRef.current.markDelivered(entry.id, Date.now());
+            outboxRef.current.remove(entry.id);
+          }
+          processed++;
+        } else {
+          outboxRef.current.markFailed(entry.id, res.error, Date.now());
+        }
+      } catch (err) {
+        outboxRef.current.markFailed(entry.id, err instanceof Error ? err.message : String(err), Date.now());
+      }
+    }
+    return processed;
+  }, [getP2pHintForPeer]);
+
+  // Forward messages from one peer to another (peer-to-peer forwarding)
+  const forwardMessagesBetweenPeers = useCallback(async (
+    roomId: RoomId,
+    sourcePeerId: AuthorId,
+    targetPeerId: AuthorId,
+    messageIds: string[],
+  ): Promise<{ forwarded: number; failed: number }> => {
+    const room = stateRef.current.rooms[roomId];
+    if (!room) return { forwarded: 0, failed: messageIds.length };
+
+    const mesh = meshRef.current;
+    if (!mesh || !isTauriRuntime()) return { forwarded: 0, failed: messageIds.length };
+
+    const request: ForwardingRequest = {
+      sourcePeerId,
+      targetPeerId,
+      roomId,
+      messageIds,
+    };
+
+    const result = await forwardMessages(room, request, async (targetId, packet) => {
+      const hint = getP2pHintForPeer(targetId);
+      if (!hint?.endpointId) {
+        return { ok: false, reason: 'transport_error', error: 'no peer hint' };
+      }
+      const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+      if (directAddrs.length === 0) {
+        return { ok: false, reason: 'transport_error', error: 'no direct addrs' };
+      }
+      return mesh.sendP2p({
+        authorId: targetId,
+        endpointId: hint.endpointId,
+        relayUrl: hint.relayUrl ?? null,
+        directAddrs,
+        lane: 'control',
+        packet,
+      });
+    });
+    return result;
+  }, [getP2pHintForPeer]);
+
   const queuePendingControl = useCallback((packet: LanWirePacket, targetId: AuthorId): boolean => {
     const entry = pendingControlQueueRef.current.enqueue(packet, targetId, Date.now());
     if (!entry) return false;
     schedulePendingControlFlushRef.current();
     return true;
   }, []);
+
+  // Peer relay send: when direct P2P fails, try to send via an eligible relay peer
+  const sendViaPeerRelay = useCallback(
+    async (
+      mesh: BrowserLanMesh,
+      room: RoomData,
+      senderId: AuthorId,
+      targetId: AuthorId,
+      packet: LanWirePacket,
+    ): Promise<{ ok: boolean; relayPeerId?: string; error?: string }> => {
+      if (!isTauriRuntime()) return { ok: false, error: 'Tauri runtime unavailable' };
+      
+      // Find eligible relay peers: active desktop members in the same room (not sender, not target)
+      const relayCandidates = Object.values(room.members).filter((m) => 
+        m.id !== senderId && 
+        m.id !== targetId && 
+        m.status === 'active'
+      );
+      
+      if (relayCandidates.length === 0) {
+        return { ok: false, error: 'No eligible relay peers in room' };
+      }
+      
+      // Try each relay candidate until one works
+      for (const relayPeer of relayCandidates) {
+        // Check if relay peer has a P2P hint
+        const relayHint = getP2pHintForPeer(relayPeer.id);
+        if (!relayHint?.endpointId) continue;
+        
+        const directAddrs = sanitizeDirectSocketAddrs(relayHint.directAddrs);
+        if (directAddrs.length === 0) continue;
+        
+        // Create the peer relay envelope with required epoch and signatureHex
+        const frameId = `${senderId}:${targetId}:${Date.now()}:${Math.random().toString(36).slice(2, 9)}`;
+        const epoch = room.currentEpoch ?? 1;
+        // Note: signatureHex would be computed by the sender's identity key
+        // For now, the Rust-side relay service will validate the envelope structure
+        const peerRelayPacket: LanWirePacket = {
+          type: 'peer_relay',
+          roomId: room.roomId,
+          senderId,
+          targetId,
+          relayPeerId: relayPeer.id,
+          hopCount: 1,
+          frameId,
+          opaquePayloadJson: JSON.stringify(packet),
+          epoch,
+          signatureHex: '', // The relay service validates the envelope; signature would be added by sender
+        };
+        
+        try {
+          // Send the peer_relay envelope to the relay peer via P2P
+          const res = await mesh.sendP2p({
+            authorId: relayPeer.id,
+            endpointId: relayHint.endpointId,
+            relayUrl: relayHint.relayUrl ?? null,
+            directAddrs,
+            lane: 'control',
+            packet: peerRelayPacket,
+          });
+          
+          if (res.ok) {
+            return { ok: true, relayPeerId: relayPeer.id };
+          }
+        } catch (err) {
+          console.warn(`Peer relay via ${relayPeer.id} failed:`, err);
+          continue;
+        }
+      }
+      
+      return { ok: false, error: 'All relay candidates failed' };
+    },
+    [getP2pHintForPeer],
+  );
 
   const fanoutControlP2p = useCallback(
     async (
@@ -1106,10 +1337,11 @@ export default function App() {
       attempted: number;
       delivered: number;
       pending: number;
+      relayed: number;
       lastPathKind?: TransportPathKind;
     }> => {
       if (!isTauriRuntime() || stateRef.current.allPeersOffline) {
-        return { attempted: 0, delivered: 0, pending: 0 };
+        return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
       }
       const selfId = stateRef.current.identity?.authorId;
       const uniqueTargets = Array.from(new Set(targets)).filter(
@@ -1118,6 +1350,7 @@ export default function App() {
       let attempted = 0;
       let delivered = 0;
       let pending = 0;
+      let relayed = 0;
       let lastPathKind: TransportPathKind | undefined;
       // Without a rendezvous directory a missing hint can never be filled, so
       // hold-on-to-it queueing would only collect dead entries. LAN delivery
@@ -1125,6 +1358,12 @@ export default function App() {
       const canDiscoverHints = Boolean(
         validateRendezvousServerHostPort(stateRef.current.rendezvousServer),
       );
+      
+      // Determine the active room for peer relay (first room with active members)
+      const activeRoom = Object.values(stateRef.current.rooms).find(
+        (r) => Object.values(r.members).some((m) => m.id !== selfId && m.status === 'active')
+      );
+      
       await Promise.all(
         uniqueTargets.map(async (peerId) => {
           let hint = getP2pHintForPeer(peerId);
@@ -1160,16 +1399,28 @@ export default function App() {
               lastPathKind = res.transports.nativeP2p;
             }
           } else {
-            if (queuePendingControl(packet, peerId)) pending += 1;
+            // Direct P2P failed - try peer relay as fallback
+            if (activeRoom) {
+              const relayResult = await sendViaPeerRelay(mesh, activeRoom, selfId!, peerId, packet);
+              if (relayResult.ok) {
+                relayed += 1;
+                delivered += 1; // Count as delivered via relay
+                lastPathKind = 'peer_relay';
+              } else {
+                if (queuePendingControl(packet, peerId)) pending += 1;
+              }
+            } else {
+              if (queuePendingControl(packet, peerId)) pending += 1;
+            }
           }
         }),
       );
       if (pending > 0) {
         requestPeerHintDiscoveryRef.current();
       }
-      return { attempted, delivered, pending, lastPathKind };
+      return { attempted, delivered, pending, relayed, lastPathKind };
     },
-    [getP2pHintForPeer, queuePendingControl, refreshPeerP2pHint],
+    [getP2pHintForPeer, queuePendingControl, refreshPeerP2pHint, sendViaPeerRelay],
   );
 
   const sendControlEverywhere = useCallback(
@@ -1216,75 +1467,21 @@ export default function App() {
       const targetIds = Object.values(room.members)
         .filter((m) => m.id !== senderId && m.status === 'active')
         .map((m) => m.id);
+      
+      // Also enqueue in outbox for durable delivery
+      for (const targetId of targetIds) {
+        outboxRef.current.enqueue({
+          roomId: room.roomId,
+          targetId,
+          packet,
+          maxRetries: 5,
+        });
+      }
+      
       return sendControlEverywhere(mesh, packet, targetIds);
     },
     [sendControlEverywhere],
   );
-
-  const runRendezvousAnnounce = useCallback(async (force: boolean = false) => {
-    if (!isTauriRuntime()) return;
-    const me = stateRef.current.identity;
-    if (!me || stateRef.current.allPeersOffline) return;
-    const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
-    if (!serverAddr) return;
-    const endpointId = nativeEndpointIdRef.current;
-    if (!endpointId) return;
-
-    const now = Date.now();
-    if (!force && now < rendezvousCooldownUntilRef.current) return;
-
-    const activeRooms = Object.values(stateRef.current.rooms).filter(
-      (r) => r.members[me.authorId]?.status === 'active',
-    );
-    const roomTags = await buildRendezvousRoomTags({
-      rooms: activeRooms,
-      selfAuthorId: me.authorId,
-      nowMs: now,
-    });
-    const directAddrs = sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current);
-    const relayUrl = nativeRelayUrlRef.current;
-    const customCaPem = stateRef.current.rendezvousCustomCaPem;
-
-    // Publishing an announcement with no reachable address only teaches peers an
-    // unusable hint. Wait for the transport watcher (LAN interface or STUN
-    // reflexive candidate) to report at least one dialable address.
-    if (directAddrs.length === 0) {
-      setRendezvousStatus('Waiting for a reachable P2P address before announcing.');
-      return;
-    }
-
-    const signature = `${serverAddr}|${customCaPem.length}|${endpointId}|${relayUrl ?? ''}|${directAddrs.join(',')}|${roomTags.join(',')}`;
-
-    if (
-      !force &&
-      signature === lastRendezvousSignatureRef.current &&
-      now - lastRendezvousAnnounceAtRef.current < RENDEZVOUS_DEFAULT_TTL_MS - 45_000
-    ) {
-      return;
-    }
-
-    const res = await announceNativeRendezvous({
-      serverAddr,
-      authorId: me.authorId,
-      directAddrs,
-      roomTags,
-      ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
-      customCaPem,
-    });
-    if (res.ok) {
-      lastRendezvousSignatureRef.current = signature;
-      lastRendezvousAnnounceAtRef.current = Date.now();
-      rendezvousCooldownUntilRef.current = 0;
-      setRendezvousStatus(
-        `Announced (${res.announcement.directAddrs.length} direct addr${res.announcement.directAddrs.length === 1 ? '' : 's'}) via ${serverAddr}`,
-      );
-    } else {
-      rendezvousCooldownUntilRef.current = Date.now() + 20_000;
-      setRendezvousStatus(
-        `Rendezvous announce failed (${res.error}); LAN & cached paths remain active.`,
-      );
-    }
-  }, []);
 
   const runRendezvousRoomDiscovery = useCallback(
     async (activeRooms: RoomData[], force: boolean = false) => {
@@ -1384,6 +1581,71 @@ export default function App() {
     void runRendezvousRoomDiscovery(activeRooms, true);
   };
 
+  const runRendezvousAnnounce = useCallback(async (force: boolean = false) => {
+    if (!isTauriRuntime()) return;
+    const me = stateRef.current.identity;
+    if (!me || stateRef.current.allPeersOffline) return;
+    const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+    if (!serverAddr) return;
+    const endpointId = nativeEndpointIdRef.current;
+    if (!endpointId) return;
+
+    const now = Date.now();
+    if (!force && now < rendezvousCooldownUntilRef.current) return;
+
+    const activeRooms = Object.values(stateRef.current.rooms).filter(
+      (r) => r.members[me.authorId]?.status === 'active',
+    );
+    const roomTags = await buildRendezvousRoomTags({
+      rooms: activeRooms,
+      selfAuthorId: me.authorId,
+      nowMs: now,
+    });
+    const directAddrs = sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current);
+    const relayUrl = nativeRelayUrlRef.current;
+    const customCaPem = stateRef.current.rendezvousCustomCaPem;
+
+    // Publishing an announcement with no reachable address only teaches peers an
+    // unusable hint. Wait for the transport watcher (LAN interface or STUN
+    // reflexive candidate) to report at least one dialable address.
+    if (directAddrs.length === 0) {
+      setRendezvousStatus('Waiting for a reachable P2P address before announcing.');
+      return;
+    }
+
+    const signature = `${serverAddr}|${customCaPem.length}|${endpointId}|${relayUrl ?? ''}|${directAddrs.join(',')}|${roomTags.join(',')}`;
+
+    if (
+      !force &&
+      signature === lastRendezvousSignatureRef.current &&
+      now - lastRendezvousAnnounceAtRef.current < RENDEZVOUS_DEFAULT_TTL_MS - 45_000
+    ) {
+      return;
+    }
+
+    const res = await announceNativeRendezvous({
+      serverAddr,
+      authorId: me.authorId,
+      directAddrs,
+      roomTags,
+      ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
+      customCaPem,
+    });
+    if (res.ok) {
+      lastRendezvousSignatureRef.current = signature;
+      lastRendezvousAnnounceAtRef.current = Date.now();
+      rendezvousCooldownUntilRef.current = 0;
+      setRendezvousStatus(
+        `Announced (${res.announcement.directAddrs.length} direct addr${res.announcement.directAddrs.length === 1 ? '' : 's'}) via ${serverAddr}`,
+      );
+    } else {
+      rendezvousCooldownUntilRef.current = Date.now() + 20_000;
+      setRendezvousStatus(
+        `Rendezvous announce failed (${res.error}); LAN & cached paths remain active.`,
+      );
+    }
+  }, []);
+
   const markAllRoomsForHandoff = useCallback((meId: AuthorId, nowMs: number) => {
     setRooms((prev) => {
       let changed = false;
@@ -1448,6 +1710,8 @@ export default function App() {
       // Periodic safety net: retry queued control messages even if no status
       // event fires (e.g. the peer hint arrives from a later rendezvous poll).
       void flushPendingControl();
+      // Process outbox: retry pending messages
+      void processOutbox();
     }, pollIntervalMs);
     const onNetworkChange = () => void refreshLanReachability();
     window.addEventListener('focus', onNetworkChange);
@@ -1787,6 +2051,47 @@ export default function App() {
         return;
       }
 
+      // Process sync packets (have, want, sync_request, message_ack) via sync handler
+      const syncHandler = syncHandlerRef.current; if (syncHandler) {
+        void (async () => {
+          const syncResult = await syncHandler.handleIncoming(pkt);
+          if (syncResult.handled) {
+            // Apply updated room state if any
+            if (syncResult.updatedRoom) {
+              const roomId = syncResult.updatedRoom.roomId;
+              setRooms((prev) => {
+                const target = prev[roomId];
+                if (!target) return prev;
+                return {
+                  ...prev,
+                  [roomId]: syncResult.updatedRoom!,
+                };
+              });
+            }
+            // Send any response packets generated by the sync handler
+            if (syncResult.responsePackets && syncResult.responsePackets.length > 0) {
+              for (const responsePkt of syncResult.responsePackets) {
+                const targetId = syncResult.targetPeerId || pkt.senderId;
+                const hint = getP2pHintForPeer(targetId);
+                if (!hint?.endpointId) continue;
+                const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+                if (directAddrs.length === 0) continue;
+                await mesh.sendP2p({
+                  authorId: targetId,
+                  endpointId: hint.endpointId,
+                  relayUrl: hint.relayUrl ?? null,
+                  directAddrs,
+                  lane: 'control',
+                  packet: responsePkt,
+                });
+              }
+            }
+            return; // Sync packet handled, don't process further
+          }
+        })();
+        return; // Sync packet handled, don't process further
+      }
+
       if (pkt.type === 'message_ack' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
@@ -1806,6 +2111,9 @@ export default function App() {
               [pkt.roomId]: applyMessageAckToRoom(target, pkt.senderId, pkt.messageId),
             };
           });
+          // Mark outbox entry as delivered
+          outboxRef.current.markDelivered(pkt.messageId, Date.now());
+          outboxRef.current.remove(pkt.messageId);
           pulseSync(pkt.roomId);
         })();
         return;
@@ -7304,3 +7612,5 @@ export default function App() {
     </div>
   );
 }
+
+

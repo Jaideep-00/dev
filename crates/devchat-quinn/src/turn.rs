@@ -1,9 +1,11 @@
 // TURN (RFC 5766/8656) client for Quinn transport.
-// Minimal implementation for UDP relay via Quinn's abstract socket seam.
+// Implements UDP relay via Quinn's abstract socket seam (AsyncUdpSocket).
 
 use crate::QuinnError;
 use bytes::{Bytes, BytesMut};
-use quinn::AsyncUdpSocket;
+use hmac::{Hmac, Mac};
+use md5;
+use rand::RngCore;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -32,6 +34,7 @@ const STUN_ATTR_NONCE: u16 = 0x0015;
 const STUN_ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
 const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
 const STUN_ATTR_FINGERPRINT: u16 = 0x8028;
+const STUN_ATTR_ERROR_CODE: u16 = 0x0009;
 
 const TURN_CHANNEL_MIN: u16 = 0x4000;
 const TURN_CHANNEL_MAX: u16 = 0x4FFF;
@@ -39,10 +42,17 @@ const TURN_CHANNEL_MAX: u16 = 0x4FFF;
 const DEFAULT_ALLOCATION_LIFETIME: u32 = 600;
 const PERMISSION_LIFETIME: u32 = 300;
 
+/// Long-term credential key: key = MD5(username:realm:password) per RFC 5389 §15.4
+fn compute_long_term_key(username: &str, realm: &str, password: &str) -> [u8; 16] {
+    let data = format!("{}:{}:{}", username, realm, password);
+    let digest = md5::compute(data.as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest.0);
+    key
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TransactionId([u8; 12]);
-
-use rand::RngCore;
 
 impl TransactionId {
     fn new() -> Self {
@@ -63,6 +73,7 @@ struct TurnTransaction {
 #[derive(Debug)]
 enum TurnResponse {
     Allocate { relayed_addr: SocketAddr, server_reflexive_addr: SocketAddr, lifetime: u32 },
+    AllocateError { realm: String, nonce: String },
     Refresh { lifetime: u32 },
     CreatePermission,
     ChannelBind,
@@ -75,7 +86,8 @@ struct TurnAllocation {
     lifetime: u32,
     expires_at: Instant,
     username: String,
-    password: String,
+    /// Long-term credential key = MD5(username:realm:password)
+    credential_key: [u8; 16],
     realm: String,
     nonce: String,
     permissions: HashMap<IpAddr, Instant>,
@@ -90,7 +102,7 @@ impl TurnAllocation {
         server_reflexive_addr: SocketAddr,
         lifetime: u32,
         username: String,
-        password: String,
+        credential_key: [u8; 16],
         realm: String,
         nonce: String,
     ) -> Self {
@@ -100,7 +112,7 @@ impl TurnAllocation {
             lifetime,
             expires_at: Instant::now() + Duration::from_secs(lifetime as u64 - 30),
             username,
-            password,
+            credential_key,
             realm,
             nonce,
             permissions: HashMap::new(),
@@ -251,6 +263,11 @@ pub struct TurnClient {
     allocation: Arc<Mutex<Option<TurnAllocation>>>,
     pending: Arc<Mutex<HashMap<TransactionId, TurnTransaction>>>,
     outbound_tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+    /// Channel for Quinn to send packets through TURN
+    quinn_outbound_tx: Option<mpsc::UnboundedSender<(Bytes, SocketAddr)>>,
+    /// Channel for received packets from TURN (Data indications, ChannelData)
+    recv_tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+    recv_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<(Bytes, SocketAddr)>>>>,
 }
 
 impl TurnClient {
@@ -262,6 +279,7 @@ impl TurnClient {
     ) -> Result<Self, QuinnError> {
         let socket = Arc::new(socket);
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<(Bytes, SocketAddr)>();
+        let (recv_tx, recv_rx) = mpsc::unbounded_channel::<(Bytes, SocketAddr)>();
 
         let client = Self {
             socket: socket.clone(),
@@ -271,6 +289,9 @@ impl TurnClient {
             allocation: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             outbound_tx,
+            quinn_outbound_tx: None,
+            recv_tx,
+            recv_rx: Arc::new(Mutex::new(Some(recv_rx))),
         };
 
         // Spawn inbound handler
@@ -299,6 +320,16 @@ impl TurnClient {
         Ok(client)
     }
 
+    /// Take the receiver for Quinn socket integration
+    pub fn take_recv_rx(&self) -> Option<mpsc::UnboundedReceiver<(Bytes, SocketAddr)>> {
+        self.recv_rx.lock().unwrap().take()
+    }
+
+    /// Set the Quinn outbound sender for the abstract socket integration
+    pub fn set_quinn_outbound(&mut self, tx: mpsc::UnboundedSender<(Bytes, SocketAddr)>) {
+        self.quinn_outbound_tx = Some(tx);
+    }
+
     fn clone(&self) -> Self {
         Self {
             socket: self.socket.clone(),
@@ -308,10 +339,14 @@ impl TurnClient {
             allocation: self.allocation.clone(),
             pending: self.pending.clone(),
             outbound_tx: self.outbound_tx.clone(),
+            quinn_outbound_tx: self.quinn_outbound_tx.clone(),
+            recv_tx: self.recv_tx.clone(),
+            recv_rx: self.recv_rx.clone(),
         }
     }
 
     async fn allocate(&self) -> Result<(), QuinnError> {
+        // First request without credentials to get realm and nonce from 401 response
         let tid = TransactionId::new();
         let msg = StunMessage::request(STUN_METHOD_ALLOCATE, tid)
             .add_attr(STUN_ATTR_REQUESTED_TRANSPORT, vec![0x11, 0x00, 0x00, 0x00])
@@ -332,49 +367,61 @@ impl TurnClient {
             Err(_) => return Err(QuinnError::Endpoint("TURN allocation timeout".to_string())),
         };
 
-        if let TurnResponse::Allocate { relayed_addr, server_reflexive_addr, lifetime } = resp {
-            // Need to re-request with authentication
-            let tid = TransactionId::new();
-            let msg = StunMessage::request(STUN_METHOD_ALLOCATE, tid)
-                .add_attr(STUN_ATTR_REQUESTED_TRANSPORT, vec![0x11, 0x00, 0x00, 0x00])
-                .add_attr(STUN_ATTR_USERNAME, self.username.as_bytes().to_vec())
-                .add_attr(STUN_ATTR_REALM, "turn".as_bytes().to_vec())
-                .add_attr(STUN_ATTR_NONCE, "nonce".as_bytes().to_vec());
-
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            self.pending.lock().unwrap().insert(tid, TurnTransaction {
-                id: tid,
-                method: STUN_METHOD_ALLOCATE,
-                response_tx: tx,
-                expires_at: Instant::now() + Duration::from_secs(5),
-            });
-
-            self.send_stun_message(msg, None).await?;
-            let resp: TurnResponse = match timeout(Duration::from_secs(5), rx).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(_)) => return Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
-                Err(_) => return Err(QuinnError::Endpoint("TURN allocation timeout".to_string())),
-            };
-
-            if let TurnResponse::Allocate { relayed_addr, server_reflexive_addr, lifetime } = resp {
-                let mut alloc = self.allocation.lock().unwrap();
-                *alloc = Some(TurnAllocation::new(
-                    relayed_addr,
-                    server_reflexive_addr,
-                    lifetime,
-                    self.username.clone(),
-                    self.password.clone(),
-                    "turn".to_string(),
-                    "nonce".to_string(),
-                ));
-                return Ok(());
+        // Expect a 401 error with realm and nonce
+        let (realm, nonce) = match resp {
+            TurnResponse::AllocateError { realm, nonce } => (realm, nonce),
+            TurnResponse::Allocate { .. } => {
+                // Some servers might accept without auth (unlikely for TURN)
+                return Err(QuinnError::Endpoint("TURN server accepted allocation without authentication".to_string()));
             }
+            _ => return Err(QuinnError::Endpoint("Unexpected TURN response".to_string())),
+        };
+
+        // Compute long-term credential key
+        let credential_key = compute_long_term_key(&self.username, &realm, &self.password);
+
+        // Second request with authentication
+        let tid = TransactionId::new();
+        let msg = StunMessage::request(STUN_METHOD_ALLOCATE, tid)
+            .add_attr(STUN_ATTR_REQUESTED_TRANSPORT, vec![0x11, 0x00, 0x00, 0x00])
+            .add_attr(STUN_ATTR_USERNAME, self.username.as_bytes().to_vec())
+            .add_attr(STUN_ATTR_REALM, realm.as_bytes().to_vec())
+            .add_attr(STUN_ATTR_NONCE, nonce.as_bytes().to_vec());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(tid, TurnTransaction {
+            id: tid,
+            method: STUN_METHOD_ALLOCATE,
+            response_tx: tx,
+            expires_at: Instant::now() + Duration::from_secs(5),
+        });
+
+        // Send with MESSAGE-INTEGRITY using long-term key
+        self.send_stun_message(msg, Some(&credential_key)).await?;
+        let resp: TurnResponse = match timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => return Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
+            Err(_) => return Err(QuinnError::Endpoint("TURN allocation timeout".to_string())),
+        };
+
+        if let TurnResponse::Allocate { relayed_addr, server_reflexive_addr, lifetime } = resp {
+            let mut alloc = self.allocation.lock().unwrap();
+            *alloc = Some(TurnAllocation::new(
+                relayed_addr,
+                server_reflexive_addr,
+                lifetime,
+                self.username.clone(),
+                credential_key,
+                realm,
+                nonce,
+            ));
+            return Ok(());
         }
         Err(QuinnError::Endpoint("TURN allocation failed".to_string()))
     }
 
-    async fn send_stun_message(&self, msg: StunMessage, key: Option<&[u8]>) -> Result<(), QuinnError> {
-        let data = msg.encode(key);
+    async fn send_stun_message(&self, msg: StunMessage, credential_key: Option<&[u8]>) -> Result<(), QuinnError> {
+        let data = msg.encode(credential_key);
         self.socket.send_to(&data, self.server_addr).await
             .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
         Ok(())
@@ -407,7 +454,8 @@ impl TurnClient {
                 if data.len() >= 4 + length {
                     let payload = Bytes::copy_from_slice(&data[4..4 + length]);
                     if let Some(peer_addr) = self.allocation.lock().unwrap().as_ref().and_then(|a| a.channels.get(&channel).copied()) {
-                        self.outbound_tx.send((payload, peer_addr)).ok();
+                        // Forward to Quinn's recv channel
+                        self.recv_tx.send((payload, peer_addr)).ok();
                     }
                 }
                 return;
@@ -433,6 +481,7 @@ impl TurnClient {
 
         match (method, class) {
             (STUN_METHOD_ALLOCATE, 0x0100) => {
+                // Success response
                 let mut relayed = None;
                 let mut srflx = None;
                 let mut lifetime = DEFAULT_ALLOCATION_LIFETIME;
@@ -446,6 +495,24 @@ impl TurnClient {
                 }
                 if let (Some(relayed_addr), Some(srflx_addr)) = (relayed, srflx) {
                     let resp = TurnResponse::Allocate { relayed_addr, server_reflexive_addr: srflx_addr, lifetime };
+                    if let Some(txn) = self.pending.lock().unwrap().remove(&tid) {
+                        txn.response_tx.send(resp).ok();
+                    }
+                }
+            }
+            (STUN_METHOD_ALLOCATE, 0x0111) => {
+                // Error response (401 Unauthorized) - extract realm and nonce
+                let mut realm = String::new();
+                let mut nonce = String::new();
+                for (typ, value) in attrs {
+                    match typ {
+                        STUN_ATTR_REALM => realm = String::from_utf8_lossy(&value).to_string(),
+                        STUN_ATTR_NONCE => nonce = String::from_utf8_lossy(&value).to_string(),
+                        _ => {}
+                    }
+                }
+                if !realm.is_empty() && !nonce.is_empty() {
+                    let resp = TurnResponse::AllocateError { realm, nonce };
                     if let Some(txn) = self.pending.lock().unwrap().remove(&tid) {
                         txn.response_tx.send(resp).ok();
                     }
@@ -477,6 +544,7 @@ impl TurnClient {
                 }
             }
             (STUN_METHOD_DATA, 0x0010) => {
+                // Data indication - forward to Quinn recv channel
                 let mut peer_addr = None;
                 let mut payload = None;
                 for (typ, value) in attrs {
@@ -487,7 +555,8 @@ impl TurnClient {
                     }
                 }
                 if let (Some(peer), Some(data)) = (peer_addr, payload) {
-                    self.outbound_tx.send((data, peer)).ok();
+                    // Forward to Quinn's recv channel
+                    self.recv_tx.send((data, peer)).ok();
                 }
             }
             _ => {}
@@ -508,12 +577,12 @@ impl TurnClient {
     }
 
     async fn refresh_allocation(&self) -> Result<(), QuinnError> {
-        let username = {
+        let (username, credential_key) = {
             let allocation = self.allocation.lock().unwrap();
             let Some(alloc) = allocation.as_ref() else {
                 return Err(QuinnError::Endpoint("no allocation to refresh".to_string()));
             };
-            alloc.username.clone()
+            (alloc.username.clone(), alloc.credential_key)
         };
 
         let tid = TransactionId::new();
@@ -532,7 +601,7 @@ impl TurnClient {
             });
         }
 
-        self.send_stun_message(msg, None).await?;
+        self.send_stun_message(msg, Some(&credential_key)).await?;
         match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(_)) => Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
@@ -541,13 +610,13 @@ impl TurnClient {
     }
 
     pub async fn create_permission(&self, peer_ip: IpAddr) -> Result<(), QuinnError> {
-        let username = {
+        let (username, credential_key) = {
             let allocation = self.allocation.lock().unwrap();
             let Some(alloc) = allocation.as_ref() else {
                 return Err(QuinnError::Endpoint("no TURN allocation".to_string()));
             };
             if alloc.has_permission(peer_ip) { return Ok(()); }
-            alloc.username.clone()
+            (alloc.username.clone(), alloc.credential_key)
         };
 
         let tid = TransactionId::new();
@@ -568,7 +637,7 @@ impl TurnClient {
             });
         }
 
-        self.send_stun_message(msg, None).await?;
+        self.send_stun_message(msg, Some(&credential_key)).await?;
         match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
@@ -610,5 +679,10 @@ impl TurnClient {
 
     pub fn server_reflexive_addr(&self) -> Option<SocketAddr> {
         self.allocation.lock().unwrap().as_ref().map(|a| a.server_reflexive_addr)
+    }
+    
+    /// Get the underlying UDP socket for Quinn integration
+    pub fn socket(&self) -> &Arc<UdpSocket> {
+        &self.socket
     }
 }

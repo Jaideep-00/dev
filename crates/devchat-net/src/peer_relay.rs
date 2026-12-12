@@ -22,6 +22,10 @@ pub struct PeerRelayEnvelope {
     /// Opaque serialized encrypted DevChat wire packet (`data`, `collab_event`, `have`, `want`, etc.).
     /// Must never carry plaintext `body` or private/room key material.
     pub opaque_payload_json: String,
+    pub epoch: u32,
+    /// ECDSA P-256 signature (64-byte r||s hex) over the canonical envelope payload.
+    /// Verified by the app layer with the sender's identity JWK before forwarding.
+    pub signature_hex: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +101,14 @@ impl PeerRelayService {
         }
         if envelope.version != 1 {
             return RelayDecision::Reject("unsupported relay envelope version");
+        }
+        // Signature verification itself happens in the app layer (the relay
+        // owns the room member keys); the transport-level service still rejects
+        // empty or malformed signatures so a relayed frame is never anonymous.
+        if envelope.signature_hex.len() != 128
+            || !envelope.signature_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return RelayDecision::Reject("missing or malformed relay envelope signature");
         }
         if envelope.hop_count != MAX_RELAY_HOP_COUNT {
             return RelayDecision::Reject("multi-hop or zero-hop forwarding is forbidden");
@@ -191,6 +203,8 @@ mod tests {
             hop_count: 1,
             frame_id: "f-1".into(),
             opaque_payload_json: r#"{"type":"data","ciphertextHex":"deadbeef"}"#.into(),
+            epoch: 1,
+            signature_hex: "00".repeat(64),
         }
     }
 
@@ -231,6 +245,21 @@ mod tests {
         assert!(matches!(
             desktop_relay.evaluate_forward(&unauth, "relay-desktop", ResourceProfile::GoodNetwork, 1_030),
             RelayDecision::Reject(_)
+        ));
+
+        // Missing or malformed signature is rejected before any forwarding.
+        let sig_relay = PeerRelayService::new(true, false);
+        sig_relay.set_room_members("room-1", &["alice".into(), "bob".into(), "relay-desktop".into()]);
+        let mut unsigned = sample_envelope();
+        unsigned.signature_hex.clear();
+        assert!(matches!(
+            sig_relay.evaluate_forward(&unsigned, "relay-desktop", ResourceProfile::GoodNetwork, 1_050),
+            RelayDecision::Reject("missing or malformed relay envelope signature")
+        ));
+        unsigned.signature_hex = "zz".repeat(64);
+        assert!(matches!(
+            sig_relay.evaluate_forward(&unsigned, "relay-desktop", ResourceProfile::GoodNetwork, 1_060),
+            RelayDecision::Reject("missing or malformed relay envelope signature")
         ));
 
         // Mobile battery profile NEVER relays even if enabled=true

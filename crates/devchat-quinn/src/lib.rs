@@ -111,8 +111,29 @@ fn max_bytes_for_lane(lane: TrafficLane) -> usize {
     }
 }
 
-fn classify_ip_path(addr: SocketAddr) -> TransportPathKind {
-    match addr.ip() {
+/// Whether an address could be reached through a public TURN relay. Private,
+/// loopback, link-local and multicast addresses cannot.
+fn is_publicly_routable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast())
+        }
+    }
+}
+
+fn classify_ip_path(addr: SocketAddr) -> TransportPathKind {    match addr.ip() {
         IpAddr::V4(v4) => {
             if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
                 TransportPathKind::LanDirect
@@ -142,11 +163,13 @@ pub fn build_endpoint_addr(
     endpoint_id_str: &str,
     direct_addrs: &[SocketAddr],
     relay_url: Option<&str>,
+    relayed_addr: Option<SocketAddr>,
 ) -> Result<EndpointAddr, QuinnError> {
     Ok(EndpointAddr {
         endpoint_id: endpoint_id_str.trim().to_string(),
         direct_addrs: direct_addrs.to_vec(),
         relay_url: relay_url.map(|s| s.trim().to_string()),
+        relayed_addr,
     })
 }
 
@@ -169,6 +192,8 @@ pub struct QuinnTransport {
     identity_key: Vec<u8>,
     /// Optional TURN client for relay fallback when direct connections fail.
     turn_client: Option<Arc<turn::TurnClient>>,
+    /// Relayed candidate (`ip:port`) advertised to peers when TURN is active.
+    relayed_addr_str: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 /// Initialize TURN client and socket, or fall back to direct UDP mode.
@@ -184,22 +209,63 @@ async fn init_turn_or_direct(
     Vec<String>,
     Endpoint,
 ), QuinnError> {
-    // Try to initialize TURN relay if configured (for fallback in connect_and_send)
-    let turn_client = try_init_turn(relay_config).await.ok();
-    
-    // Always use regular UDP socket for Quinn endpoint
+    // Try to initialize the TURN relay before the endpoint is built so the
+    // endpoint socket can carry relayed QUIC traffic from the first handshake.
+    // A failed allocation is not fatal: direct P2P keeps working, but the
+    // failure is surfaced so a misconfigured relay is not silently ignored.
+    let turn_client = match try_init_turn(relay_config).await {
+        Ok(client) => Some(client),
+        Err(err) => {
+            if relay_config.mode == RelayConfigMode::Custom
+                && !relay_config.custom_relay_urls.is_empty()
+            {
+                tracing::warn!("TURN relay unavailable, using direct P2P only: {err}");
+            }
+            None
+        }
+    };
+
     let (std_socket, bound_port, reflexive_strings) = bind_socket_with_stun().await?;
     let bound_port = Arc::new(AtomicU16::new(bound_port));
-    
-    let endpoint = Endpoint::new(
-        endpoint_config.clone(),
-        Some(server_config.clone()),
-        std_socket.try_clone().map_err(|e| QuinnError::Endpoint(e.to_string()))?,
-        Arc::new(quinn::TokioRuntime),
-    )
+
+    let endpoint = match &turn_client {
+        Some(client) => {
+            let socket = build_turn_udp_socket(&std_socket, client)?;
+            Endpoint::new_with_abstract_socket(
+                endpoint_config.clone(),
+                Some(server_config.clone()),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+        }
+        None => Endpoint::new(
+            endpoint_config.clone(),
+            Some(server_config.clone()),
+            std_socket
+                .try_clone()
+                .map_err(|e| QuinnError::Endpoint(e.to_string()))?,
+            Arc::new(quinn::TokioRuntime),
+        ),
+    }
     .map_err(|e| QuinnError::Endpoint(format!("bind failed: {e}")))?;
-    
+
     Ok((turn_client, std_socket, bound_port, reflexive_strings, endpoint))
+}
+
+/// Wraps the endpoint's direct UDP socket in a TURN-aware abstract socket.
+fn build_turn_udp_socket(
+    std_socket: &UdpSocket,
+    turn: &Arc<turn::TurnClient>,
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>, QuinnError> {
+    let cloned = std_socket
+        .try_clone()
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+    let tokio_socket = tokio::net::UdpSocket::from_std(cloned)
+        .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+    Ok(Arc::new(turn::TurnUdpSocket::new(
+        Arc::new(tokio_socket),
+        Arc::clone(turn),
+    )))
 }
 
 /// Attempt to initialize TURN client (for fallback relay in connect_and_send).
@@ -259,7 +325,7 @@ impl QuinnTransport {
             Arc::new(AsyncMutex::new(HashMap::new()));
 
         // Initialize TURN client and socket
-        let (turn_client, std_socket, bound_port, reflexive_strings, endpoint) = 
+        let (turn_client, _std_socket, bound_port, reflexive_strings, endpoint) = 
             init_turn_or_direct(&relay_config, &endpoint_config, &server_config, &identity_endpoint_id).await?;
 
         let mut initial_addrs = collect_interface_addrs(bound_port.load(Ordering::Relaxed));
@@ -268,13 +334,18 @@ impl QuinnTransport {
                 initial_addrs.push(rendered.clone());
             }
         }
-        // Add TURN relayed address if available
-        if let Some(turn_client) = &turn_client {
-            if let Some(relayed) = turn_client.relayed_addr() {
-                let relayed_str = relayed.to_string();
-                if !initial_addrs.contains(&relayed_str) {
-                    initial_addrs.push(relayed_str);
-                }
+        // Advertise the allocation's relayed address last: direct LAN and
+        // reflexive candidates are tried first, and peers only fall back to the
+        // relay when those paths do not complete.
+        let relayed_addr_str = Arc::new(std::sync::RwLock::new(
+            turn_client
+                .as_ref()
+                .and_then(|client| client.relayed_addr())
+                .map(|addr| addr.to_string()),
+        ));
+        if let Ok(Some(relayed)) = relayed_addr_str.read().map(|g| g.clone()) {
+            if !initial_addrs.contains(&relayed) {
+                initial_addrs.push(relayed);
             }
         }
         let local_direct_addrs = Arc::new(std::sync::RwLock::new(initial_addrs));
@@ -289,6 +360,7 @@ impl QuinnTransport {
         let accept_endpoint = endpoint.clone();
         let accept_conns = Arc::clone(&connections);
         let accept_on_packet = Arc::clone(&on_packet_cb);
+        let accept_turn = turn_client.clone();
         let peer_slots = Arc::new(Semaphore::new(MAX_P2P_PEERS));
 
         tokio::spawn(async move {
@@ -299,6 +371,7 @@ impl QuinnTransport {
                 };
                 let conns = Arc::clone(&accept_conns);
                 let on_packet = Arc::clone(&accept_on_packet);
+                let turn = accept_turn.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -358,7 +431,12 @@ impl QuinnTransport {
                             Ok(s) => s,
                             Err(_) => break,
                         };
-                        let (path_kind, _rtt_ms, _relay_url) = detect_conn_path(&conn);
+                        let path_kind = match &turn {
+                            Some(client) if client.should_relay(conn.remote_address()) => {
+                                TransportPathKind::ExternalRelay
+                            }
+                            _ => detect_conn_path(&conn).0,
+                        };
 
                         on_packet(IncomingP2pPacket {
                             packet_json,
@@ -378,6 +456,7 @@ impl QuinnTransport {
         let refresh_addrs = Arc::clone(&local_direct_addrs);
         let refresh_reflexive = Arc::clone(&reflexive_cache);
         let refresh_port = Arc::clone(&bound_port);
+        let refresh_relayed = Arc::clone(&relayed_addr_str);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
@@ -386,6 +465,13 @@ impl QuinnTransport {
                     for addr in reflexive.iter() {
                         if !next.contains(addr) {
                             next.push(addr.clone());
+                        }
+                    }
+                }
+                if let Ok(relayed) = refresh_relayed.read() {
+                    if let Some(relayed) = relayed.as_ref() {
+                        if !next.contains(relayed) {
+                            next.push(relayed.clone());
                         }
                     }
                 }
@@ -410,6 +496,7 @@ impl QuinnTransport {
             identity_cert,
             identity_key,
             turn_client,
+            relayed_addr_str,
         })
     }
 
@@ -484,6 +571,22 @@ impl QuinnTransport {
             ));
         }
 
+        // Proactively authorize known public peers on the allocation: a TURN
+        // server drops inbound datagrams from an address without a permission,
+        // so the *accepting* side must install it before the peer dials us.
+        // Failure is harmless (the send path still tries direct first).
+        if let Some(client) = &self.turn_client {
+            for target_addr in &endpoint_addr.direct_addrs {
+                if is_publicly_routable(target_addr.ip()) {
+                    let client = Arc::clone(client);
+                    let ip = target_addr.ip();
+                    tokio::spawn(async move {
+                        let _ = client.create_permission(ip).await;
+                    });
+                }
+            }
+        }
+
         // Try candidate addresses in order (LAN first as advertised) and use the
         // first connection that completes the identity-pinned handshake. A single
         // stalled candidate must not consume the whole send, so every attempt is
@@ -514,7 +617,16 @@ impl QuinnTransport {
                     let (mut send, _recv) = conn.open_bi().await?;
                     send.write_all(packet.as_bytes()).await?;
                     send.finish()?;
-                    let (path_kind, _rtt_ms, _relay_url) = detect_conn_path(&conn);
+                    let path_kind = if self
+                        .turn_client
+                        .as_ref()
+                        .map(|client| client.should_relay(*target_addr))
+                        .unwrap_or(false)
+                    {
+                        TransportPathKind::ExternalRelay
+                    } else {
+                        detect_conn_path(&conn).0
+                    };
                     return Ok(path_kind);
                 }
                 Ok(Err(err)) => last_err = Some(err),
@@ -526,18 +638,64 @@ impl QuinnTransport {
             }
         }
 
-        // All direct candidates failed - try TURN relay if available
-        if let Some(turn_client) = &self.turn_client {
-            // For TURN relay, we need the peer's IP address to create a permission
-            // We'll use the first direct address as the target for TURN
-            if let Some(target_addr) = endpoint_addr.direct_addrs.first() {
-                match turn_client.send_via_turn(packet.as_bytes(), *target_addr).await {
-                    Ok(_) => {
-                        return Ok(TransportPathKind::ExternalRelay);
+        // Do not fake a relayed success by writing raw application bytes to the
+        // TURN server. With the abstract-socket adapter installed, retry the
+        // public candidates through the allocation instead: this reaches peers
+        // whose relayed address was not recognisable as a relay endpoint and
+        // whose reflexive path is blocked by a symmetric NAT.
+        if let Some(client) = &self.turn_client {
+            if client.relayed_addr().is_some() {
+                let relay_deadline = Instant::now() + P2P_TOTAL_CONNECT_BUDGET;
+                for target_addr in &endpoint_addr.direct_addrs {
+                    if !is_publicly_routable(target_addr.ip()) {
+                        continue;
                     }
-                    Err(e) => {
-                        tracing::warn!("TURN relay send failed: {}", e);
-                        last_err = Some(e);
+                    let remaining = relay_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    // Both allocations must hold a permission for the other
+                    // side's address or the TURN server drops inbound datagrams.
+                    let permission_budget = remaining.min(Duration::from_secs(3));
+                    if tokio::time::timeout(
+                        permission_budget,
+                        client.create_permission(target_addr.ip()),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    client.force_relay(*target_addr);
+
+                    let remaining = relay_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let attempt_budget = remaining.min(P2P_CANDIDATE_TIMEOUT);
+                    match tokio::time::timeout(
+                        attempt_budget,
+                        self.get_or_create_connection(
+                            author_id,
+                            &endpoint_addr.endpoint_id,
+                            lane,
+                            *target_addr,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(conn)) => {
+                            let (mut send, _recv) = conn.open_bi().await?;
+                            send.write_all(packet.as_bytes()).await?;
+                            send.finish()?;
+                            return Ok(TransportPathKind::ExternalRelay);
+                        }
+                        Ok(Err(err)) => last_err = Some(err),
+                        Err(_) => {
+                            last_err = Some(QuinnError::Endpoint(format!(
+                                "TURN connection to {target_addr} timed out"
+                            )))
+                        }
                     }
                 }
             }
@@ -594,7 +752,15 @@ impl QuinnTransport {
             .await
             .insert(key, conn.clone());
 
-        let (path_kind, rtt_ms, relay_url) = detect_conn_path(&conn);
+        let (mut path_kind, rtt_ms, relay_url) = detect_conn_path(&conn);
+        if self
+            .turn_client
+            .as_ref()
+            .map(|client| client.should_relay(target_addr))
+            .unwrap_or(false)
+        {
+            path_kind = TransportPathKind::ExternalRelay;
+        }
         self.registry.update_peer_state(
             author_id,
             Some(endpoint_id.to_string()),
@@ -651,9 +817,19 @@ impl QuinnTransport {
     /// current network.
     async fn rebind_with_fresh_stun(&self) -> Result<(), QuinnError> {
         let (std_socket, port, reflexive) = bind_socket_with_stun().await?;
-        self.endpoint
-            .rebind(std_socket)
-            .map_err(|e| QuinnError::Endpoint(format!("rebind failed: {e}")))?;
+        match &self.turn_client {
+            Some(client) => {
+                let socket = build_turn_udp_socket(&std_socket, client)?;
+                self.endpoint
+                    .rebind_abstract(socket)
+                    .map_err(|e| QuinnError::Endpoint(format!("rebind failed: {e}")))?;
+            }
+            None => {
+                self.endpoint
+                    .rebind(std_socket)
+                    .map_err(|e| QuinnError::Endpoint(format!("rebind failed: {e}")))?;
+            }
+        }
         self.bound_port.store(port, Ordering::Relaxed);
         if let Ok(mut guard) = self.reflexive_addrs.write() {
             *guard = reflexive;
@@ -669,6 +845,13 @@ impl QuinnTransport {
             for addr in reflexive.iter() {
                 if !next.contains(addr) {
                     next.push(addr.clone());
+                }
+            }
+        }
+        if let Ok(relayed) = self.relayed_addr_str.read() {
+            if let Some(relayed) = relayed.as_ref() {
+                if !next.contains(relayed) {
+                    next.push(relayed.clone());
                 }
             }
         }
@@ -1331,6 +1514,7 @@ mod tests {
                 b.bound_port(),
             )],
             relay_url: None,
+            relayed_addr: None,
         };
 
         a.connect_and_send_json(
@@ -1382,6 +1566,7 @@ mod tests {
             endpoint_id: b.endpoint_id().to_string(),
             direct_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
             relay_url: None,
+            relayed_addr: None,
         };
 
         a.connect_and_send_json(
@@ -1463,6 +1648,7 @@ mod tests {
                 b.bound_port(),
             )],
             relay_url: None,
+            relayed_addr: None,
         };
 
         let result = a
@@ -1504,5 +1690,27 @@ mod tests {
     fn lane_limits_match_core_constants() {
         assert_eq!(max_bytes_for_lane(TrafficLane::Control), MAX_UDP_PACKET_BYTES);
         assert_eq!(max_bytes_for_lane(TrafficLane::Bulk), MAX_BULK_TCP_PACKET_BYTES);
+    }
+
+    #[test]
+    fn only_public_addresses_are_relay_routable() {
+        assert!(is_publicly_routable("203.0.113.9".parse().unwrap()));
+        assert!(is_publicly_routable("2001:db8::1".parse().unwrap()));
+        for private in [
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.10",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                !is_publicly_routable(private.parse().unwrap()),
+                "{private} must not be routed through a public relay"
+            );
+        }
     }
 }

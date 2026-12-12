@@ -458,34 +458,6 @@ export async function evaluateNativePeerRelay(
   }
 }
 
-export interface PeerRelayEnvelope {
-  version: number;
-  roomId: string;
-  senderId: string;
-  targetId: string;
-  relayPeerId: string;
-  hopCount: number;
-  frameId: string;
-  opaquePayloadJson: string;
-}
-
-export async function sendNativePeerRelay(
-  envelope: PeerRelayEnvelope,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (!isTauriRuntime()) {
-    return { ok: false, error: 'Tauri native runtime is unavailable' };
-  }
-  try {
-    await invoke('send_peer_relay', { envelopeJson: JSON.stringify(envelope) });
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
 export async function subscribeNativeP2pPackets(
   onPacket: (parsedPacket: unknown, meta: Omit<IncomingP2pEvent, 'packetJson'>) => void,
 ): Promise<UnlistenFn | null> {
@@ -514,6 +486,7 @@ export interface SignedPeerAnnouncement {
   authorId: string;
   endpointId: string;
   relayUrl?: string | null;
+  relayedAddr?: string | null;
   directAddrs: string[];
   roomTags: string[];
   issuedAtMs: number;

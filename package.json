@@ -16,6 +16,8 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/cli": "^2.12.6",

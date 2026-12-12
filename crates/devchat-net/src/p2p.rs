@@ -151,6 +151,7 @@ pub fn build_endpoint_addr(
         endpoint_id: endpoint_id.to_string(),
         direct_addrs: direct_addrs.to_vec(),
         relay_url,
+        relayed_addr: None,
     })
 }
 

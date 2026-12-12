@@ -594,6 +594,18 @@ export function reconcileWorkspaceOnRestart<
           if (recovered.deliveryStatus === 'pending') recoveredPendingCount += 1;
           continue;
         }
+        // A `sent` message with no signed ACK was only written to the socket
+        // before the app stopped. Queue it again instead of assuming delivery.
+        if (msg.deliveryStatus === 'sent' && (msg.ackedBy ?? []).length === 0) {
+          reconciledMessages[msgId] = {
+            ...msg,
+            deliveryStatus: 'pending',
+            deliveredTo: 0,
+            nextRetryAtMs: nowMs,
+          };
+          recoveredPendingCount += 1;
+          continue;
+        }
         if (msg.deliveryStatus === 'failed') {
           preservedFailedCount += 1;
         }

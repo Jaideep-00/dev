@@ -48,6 +48,8 @@ import {
   parsePublicKeyFingerprint,
   randomRoomId,
   sha256Hex,
+  signPeerRelayEnvelope,
+  verifyPeerRelayEnvelope,
 } from './engine/crypto';
 import { deriveBlindedJoinCodeTag, generateJoinCode } from './engine/joinCode';
 import { isValidEcP256PublicJwk, sameEcPublicKey } from './engine/keyExchange';
@@ -85,9 +87,12 @@ import {
 } from './engine/collaborationSync';
 import {
   HOST_APPROVAL_TTL_MS,
+  JOIN_CHALLENGE_TTL_MS,
   applyKeyRotation,
   applySelfRemovalNotice,
   buildJoinAcceptPacket,
+  buildJoinAuthPacket,
+  buildJoinChallengePacket,
   buildJoinRejectPacket,
   buildKeyRotateAckPacket,
   buildMemberJoinedPacket,
@@ -98,6 +103,7 @@ import {
   getPendingRotationPacketsForRetry,
   markRotationAcked,
   verifyAndUnwrapJoinAccept,
+  verifyJoinChallengePacket,
   verifyJoinRejectPacket,
   verifyKeyRotateAckPacket,
   verifyKeyRotation,
@@ -117,7 +123,9 @@ import {
   JOIN_REPLAY_TTL_MS,
   JoinAttemptRateLimiter,
   authenticateIncomingJoinAccept,
+  processIncomingJoinAuth,
   processIncomingJoinRequest,
+  processIncomingJoinRequestV2,
 } from './engine/joinSecurity';
 import {
   AuthenticatedReplayCache,
@@ -243,14 +251,7 @@ import {
   recordDrop,
   recordSequence,
 } from './engine/sync';
-import {
-  SyncHandler,
-  createMemoryOutbox,
-  forwardMessages,
-  type Outbox,
-  type OutboxEntry,
-  type ForwardingRequest,
-} from './engine/syncHandler';
+import { forwardMessages, type ForwardingRequest } from './engine/syncHandler';
 import {
   FILE_CHUNK_CONCURRENCY,
   FILE_CHUNK_PIPELINE_LOW_WATER,
@@ -260,6 +261,7 @@ import {
   type AuthorId,
   type DiagnosticsCounters,
   type DiscoveryStage,
+  type Epoch,
   type LocalIdentity,
   type Member,
   type Message,
@@ -556,6 +558,34 @@ export default function App() {
         canonicalCode: string;
         expectedHostFingerprint: string | null;
         cancelTimeout?: () => void;
+        /** v2 SPAKE2 join state captured from the verified `join_challenge`. */
+        pake?: {
+          roomId: RoomId;
+          epoch: Epoch;
+          hostNonceHex: string;
+          joinerShareHex: string;
+          hostShareHex: string;
+          joinerSharedPointHex: string;
+        };
+      }
+    >
+  >(new Map());
+  // Host-side pending SPAKE2 challenges keyed `${joinerId}:${requestId}`.
+  const pendingJoinChallengesRef = useRef<
+    Map<
+      string,
+      {
+        roomId: RoomId;
+        epoch: Epoch;
+        joinerId: AuthorId;
+        request: JoinRequestPacket;
+        hostNonceHex: string;
+        hostSecretScalarHex: string;
+        hostShareHex: string;
+        joinerFingerprint: string;
+        expiresAtMs: number;
+        /** Host confirmation MAC to attach to the approved `join_accept`. */
+        keyConfirmBHex?: string;
       }
     >
   >(new Map());
@@ -641,13 +671,6 @@ export default function App() {
     customRelayUrls: [],
   });
 
-  // Outbox for durable message delivery
-  const outboxRef = useRef<Outbox>(createMemoryOutbox());
-  const outboxProcessTimerRef = useRef<number | null>(null);
-  const lastOutboxProcessAtRef = useRef(0);
-
-  // Sync handler for processing incoming sync packets
-  const syncHandlerRef = useRef<SyncHandler | null>(null);
   const [rendezvousServer, setRendezvousServer] = useState<string>('');
   const [rendezvousCustomCaPem, setRendezvousCustomCaPem] = useState<string>('');
   const [rendezvousStatus, setRendezvousStatus] = useState<string | null>(null);
@@ -697,46 +720,6 @@ export default function App() {
     rendezvousCustomCaPem,
     resourceProfile,
   };
-
-  // Initialize sync handler when identity and mesh are available
-  useEffect(() => {
-    if (identity && meshRef.current && activeRoomId && !syncHandlerRef.current) {
-      syncHandlerRef.current = new SyncHandler({
-        localIdentity: identity,
-        getRoom: () => rooms[activeRoomId] ?? null,
-        sendToPeer: async (targetId, packet) => {
-          const mesh = meshRef.current;
-          if (!mesh) return { ok: false, reason: 'transport_error', error: 'no mesh' };
-          
-          const roomId = 'roomId' in packet ? packet.roomId : activeRoomId;
-          if (!roomId) return { ok: false, reason: 'transport_error', error: 'no room' };
-          
-          const hint = getP2pHintForPeer(targetId);
-          if (!hint?.endpointId) {
-            return { ok: false, reason: 'transport_error', error: 'no peer hint' };
-          }
-          const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-          if (directAddrs.length === 0) {
-            return { ok: false, reason: 'transport_error', error: 'no direct addrs' };
-          }
-          return mesh.sendP2p({
-            authorId: targetId,
-            endpointId: hint.endpointId,
-            relayUrl: hint.relayUrl ?? null,
-            directAddrs,
-            lane: 'control',
-            packet,
-          });
-        },
-        broadcast: async (packet) => {
-          const mesh = meshRef.current;
-          if (!mesh) return { ok: false, reason: 'transport_error', error: 'no mesh' };
-          return mesh.send(packet);
-        },
-        nowMs: () => Date.now(),
-      });
-    }
-  }, [identity, activeRoomId, rooms]);
 
   // Apply theme to document root
   useEffect(() => {
@@ -1145,66 +1128,6 @@ export default function App() {
     }, delayMs);
   };
 
-  // Process the outbox: retry pending messages
-  const processOutbox = useCallback(async (): Promise<number> => {
-    const mesh = meshRef.current;
-    if (!mesh || !isTauriRuntime() || stateRef.current.allPeersOffline) {
-      return 0;
-    }
-    const now = Date.now();
-    const pending = outboxRef.current.getPending(now, 16);
-    if (pending.length === 0) return 0;
-
-    let processed = 0;
-    for (const entry of pending) {
-      outboxRef.current.markSending(entry.id, now);
-      try {
-        let res: LanSendResult;
-        if (entry.targetId === null) {
-          // Broadcast - use mesh.send() which broadcasts to all peers
-          res = await mesh.send(entry.packet);
-        } else {
-          // Unicast to specific peer
-          const hint = getP2pHintForPeer(entry.targetId);
-          if (!hint?.endpointId) {
-            // No hint available, re-queue
-            outboxRef.current.markFailed(entry.id, 'no peer hint', Date.now());
-            continue;
-          }
-          const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-          if (directAddrs.length === 0) {
-            outboxRef.current.markFailed(entry.id, 'no direct addrs', Date.now());
-            continue;
-          }
-          res = await mesh.sendP2p({
-            authorId: entry.targetId,
-            endpointId: hint.endpointId,
-            relayUrl: hint.relayUrl ?? null,
-            directAddrs,
-            lane: 'control',
-            packet: entry.packet,
-          });
-        }
-        if (res.ok) {
-          outboxRef.current.markSent(entry.id, Date.now());
-          // Do NOT mark as delivered yet - wait for ACK from recipient
-          // The entry will be marked delivered when the ACK is received
-          // For broadcast entries, we can't track individual ACKs, so mark delivered after send
-          if (entry.targetId === null) {
-            outboxRef.current.markDelivered(entry.id, Date.now());
-            outboxRef.current.remove(entry.id);
-          }
-          processed++;
-        } else {
-          outboxRef.current.markFailed(entry.id, res.error, Date.now());
-        }
-      } catch (err) {
-        outboxRef.current.markFailed(entry.id, err instanceof Error ? err.message : String(err), Date.now());
-      }
-    }
-    return processed;
-  }, [getP2pHintForPeer]);
-
   // Forward messages from one peer to another (peer-to-peer forwarding)
   const forwardMessagesBetweenPeers = useCallback(async (
     roomId: RoomId,
@@ -1280,51 +1203,51 @@ export default function App() {
         // Check if relay peer has a P2P hint
         const relayHint = getP2pHintForPeer(relayPeer.id);
         if (!relayHint?.endpointId) continue;
-        
+
         const directAddrs = sanitizeDirectSocketAddrs(relayHint.directAddrs);
         if (directAddrs.length === 0) continue;
-        
-        // Create the peer relay envelope with required epoch and signatureHex
-        const frameId = `${senderId}:${targetId}:${Date.now()}:${Math.random().toString(36).slice(2, 9)}`;
-        const epoch = room.currentEpoch ?? 1;
-        // Note: signatureHex would be computed by the sender's identity key
-        // For now, the Rust-side relay service will validate the envelope structure
-        const peerRelayPacket: LanWirePacket = {
-          type: 'peer_relay',
+
+        const unsigned = {
+          version: 1,
           roomId: room.roomId,
           senderId,
           targetId,
           relayPeerId: relayPeer.id,
           hopCount: 1,
-          frameId,
+          frameId: `${senderId}:${targetId}:${Date.now()}:${Math.random().toString(36).slice(2, 9)}`,
           opaquePayloadJson: JSON.stringify(packet),
-          epoch,
-          signatureHex: '', // The relay service validates the envelope; signature would be added by sender
+          epoch: room.currentEpoch ?? 1,
         };
-        
+
         try {
-          // Send the peer_relay envelope to the relay peer via P2P
+          // Sign the envelope with the sender's identity key so the relay can
+          // authenticate the origin before forwarding it.
+          const signatureHex = await signPeerRelayEnvelope(identity!.privateKeyJwk, unsigned);
+          const relayPacket: LanWirePacket = {
+            type: 'peer_relay',
+            ...unsigned,
+            signatureHex,
+          };
           const res = await mesh.sendP2p({
             authorId: relayPeer.id,
             endpointId: relayHint.endpointId,
             relayUrl: relayHint.relayUrl ?? null,
             directAddrs,
             lane: 'control',
-            packet: peerRelayPacket,
+            packet: relayPacket,
           });
-          
           if (res.ok) {
             return { ok: true, relayPeerId: relayPeer.id };
           }
+          console.warn(`Peer relay via ${relayPeer.id} failed:`, res.error);
         } catch (err) {
           console.warn(`Peer relay via ${relayPeer.id} failed:`, err);
-          continue;
         }
       }
       
       return { ok: false, error: 'All relay candidates failed' };
     },
-    [getP2pHintForPeer],
+    [getP2pHintForPeer, identity],
   );
 
   const fanoutControlP2p = useCallback(
@@ -1359,10 +1282,20 @@ export default function App() {
         validateRendezvousServerHostPort(stateRef.current.rendezvousServer),
       );
       
-      // Determine the active room for peer relay (first room with active members)
-      const activeRoom = Object.values(stateRef.current.rooms).find(
-        (r) => Object.values(r.members).some((m) => m.id !== selfId && m.status === 'active')
-      );
+      // Relay only through members of the room this packet belongs to. Control
+      // packets such as `hello` carry no room, so fall back to a room with
+      // active remote members.
+      const packetRoomId =
+        'roomId' in packet
+          ? packet.roomId
+          : 'summary' in packet && packet.summary && 'roomId' in packet.summary
+            ? (packet.summary as { roomId?: string }).roomId
+            : undefined;
+      const activeRoom = packetRoomId
+        ? stateRef.current.rooms[packetRoomId]
+        : Object.values(stateRef.current.rooms).find(
+            (r) => Object.values(r.members).some((m) => m.id !== selfId && m.status === 'active'),
+          );
       
       await Promise.all(
         uniqueTargets.map(async (peerId) => {
@@ -1467,16 +1400,6 @@ export default function App() {
       const targetIds = Object.values(room.members)
         .filter((m) => m.id !== senderId && m.status === 'active')
         .map((m) => m.id);
-      
-      // Also enqueue in outbox for durable delivery
-      for (const targetId of targetIds) {
-        outboxRef.current.enqueue({
-          roomId: room.roomId,
-          targetId,
-          packet,
-          maxRetries: 5,
-        });
-      }
       
       return sendControlEverywhere(mesh, packet, targetIds);
     },
@@ -1710,8 +1633,6 @@ export default function App() {
       // Periodic safety net: retry queued control messages even if no status
       // event fires (e.g. the peer hint arrives from a later rendezvous poll).
       void flushPendingControl();
-      // Process outbox: retry pending messages
-      void processOutbox();
     }, pollIntervalMs);
     const onNetworkChange = () => void refreshLanReachability();
     window.addEventListener('focus', onNetworkChange);
@@ -2051,47 +1972,6 @@ export default function App() {
         return;
       }
 
-      // Process sync packets (have, want, sync_request, message_ack) via sync handler
-      const syncHandler = syncHandlerRef.current; if (syncHandler) {
-        void (async () => {
-          const syncResult = await syncHandler.handleIncoming(pkt);
-          if (syncResult.handled) {
-            // Apply updated room state if any
-            if (syncResult.updatedRoom) {
-              const roomId = syncResult.updatedRoom.roomId;
-              setRooms((prev) => {
-                const target = prev[roomId];
-                if (!target) return prev;
-                return {
-                  ...prev,
-                  [roomId]: syncResult.updatedRoom!,
-                };
-              });
-            }
-            // Send any response packets generated by the sync handler
-            if (syncResult.responsePackets && syncResult.responsePackets.length > 0) {
-              for (const responsePkt of syncResult.responsePackets) {
-                const targetId = syncResult.targetPeerId || pkt.senderId;
-                const hint = getP2pHintForPeer(targetId);
-                if (!hint?.endpointId) continue;
-                const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-                if (directAddrs.length === 0) continue;
-                await mesh.sendP2p({
-                  authorId: targetId,
-                  endpointId: hint.endpointId,
-                  relayUrl: hint.relayUrl ?? null,
-                  directAddrs,
-                  lane: 'control',
-                  packet: responsePkt,
-                });
-              }
-            }
-            return; // Sync packet handled, don't process further
-          }
-        })();
-        return; // Sync packet handled, don't process further
-      }
-
       if (pkt.type === 'message_ack' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
@@ -2111,9 +1991,6 @@ export default function App() {
               [pkt.roomId]: applyMessageAckToRoom(target, pkt.senderId, pkt.messageId),
             };
           });
-          // Mark outbox entry as delivered
-          outboxRef.current.markDelivered(pkt.messageId, Date.now());
-          outboxRef.current.remove(pkt.messageId);
           pulseSync(pkt.roomId);
         })();
         return;
@@ -2561,6 +2438,89 @@ export default function App() {
         const slot = joinRateLimiterRef.current.reserveSourceSlot(sourceAddr, now);
         if (!slot.allowed) return;
 
+        // v2 requests carry no HMAC proof: answer with signed SPAKE2
+        // challenges for every owned room with an open invite. The joiner's
+        // `join_auth` then proves which code (and therefore room) it knows.
+        if (pkt.proofHex === undefined) {
+          void (async () => {
+            const host = stateRef.current.identity;
+            if (!host) return;
+            const verdict = await processIncomingJoinRequestV2({
+              rooms: stateRef.current.rooms,
+              hostId: host.authorId,
+              packet: pkt,
+              sourceAddr,
+              rateLimiter: joinRateLimiterRef.current,
+              nowMs: now,
+              sourceSlotReserved: true,
+            });
+            if (verdict.status !== 'ok' || verdict.rooms.length === 0) return;
+            guard.commitReplay(pkt, now);
+            const hintedEndpointId = meta?.endpointId ?? pkt.endpointId;
+            if (hintedEndpointId) {
+              pendingJoinEndpointHintsRef.current[pkt.senderId] = hintedEndpointId;
+              const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
+                authorId: pkt.senderId,
+                endpointId: hintedEndpointId,
+                relayUrl: pkt.relayUrl,
+                directAddrs: sanitizeDirectSocketAddrs(pkt.directAddrs ?? []),
+                roomIds: verdict.rooms.map((r) => r.roomId),
+                source: 'invite',
+                nowMs: now,
+              });
+              if (upserted) {
+                peerP2pEndpointsRef.current[pkt.senderId] = {
+                  endpointId: upserted.endpointId,
+                  ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+                  ...(upserted.directAddrs.length > 0
+                    ? { directAddrs: upserted.directAddrs }
+                    : {}),
+                };
+              }
+            }
+            for (const room of verdict.rooms) {
+              const challengeKey = `${verdict.requesterId}:${pkt.requestId}`;
+              if (pendingJoinChallengesRef.current.has(challengeKey)) continue;
+              try {
+                const { packet: challenge, hostSecretScalarHex } = await buildJoinChallengePacket({
+                  room,
+                  hostIdentity: host,
+                  request: pkt,
+                  nowMs: now,
+                });
+                pendingJoinChallengesRef.current.set(challengeKey, {
+                  roomId: room.roomId,
+                  epoch: room.currentEpoch,
+                  joinerId: verdict.requesterId,
+                  request: pkt,
+                  hostNonceHex: challenge.hostNonceHex,
+                  hostSecretScalarHex,
+                  hostShareHex: challenge.pakeShareBHex,
+                  joinerFingerprint: verdict.fingerprint,
+                  expiresAtMs: now + JOIN_CHALLENGE_TTL_MS,
+                });
+                void sendControlEverywhere(mesh, challenge, [pkt.senderId]);
+              } catch {
+                // Skip this room; other candidate challenges still go out.
+              }
+            }
+            // Bound the pending challenge table.
+            const challengeNow = Date.now();
+            for (const [key, value] of pendingJoinChallengesRef.current) {
+              if (value.expiresAtMs <= challengeNow) {
+                pendingJoinChallengesRef.current.delete(key);
+              }
+            }
+            if (pendingJoinChallengesRef.current.size > 64) {
+              const oldest = pendingJoinChallengesRef.current
+                .keys()
+                .next();
+              if (!oldest.done) pendingJoinChallengesRef.current.delete(oldest.value);
+            }
+          })();
+          return;
+        }
+
         void (async () => {
           const host = stateRef.current.identity;
           if (!host) return;
@@ -2673,7 +2633,109 @@ export default function App() {
             return next.slice(-32);
           });
           setComposerNotice(
-            `Join request from ${pkt.displayName} for ${verdict.room.name} — verify fingerprint and approve or decline above.`,
+            `Join request from ${pkt.displayName} for ${verdict.room.name} - verify fingerprint and approve or decline above.`,
+          );
+        })();
+        return;
+      }
+
+      if (pkt.type === 'join_challenge' && pkt.targetId === me.authorId) {
+        // Joiner side, step 2: verify the signed challenge, then answer with a
+        // `join_auth` carrying the SPAKE2 share and confirmation MAC. Only a
+        // challenge for a request this tab actually made is processed.
+        const pending = pendingJoinMetaRef.current.get(pkt.requestId);
+        if (!pending) return;
+        void (async () => {
+          const verdict = await verifyJoinChallengePacket({
+            packet: pkt,
+            expectedJoinerId: me.authorId,
+          });
+          if (!verdict.ok) {
+            setDiagnostics((d) =>
+              recordDrop(d, verdict.reason === 'invalid_signature' ? 'invalid_signature' : 'stale_epoch'),
+            );
+            return;
+          }
+          if (
+            pending.expectedHostFingerprint &&
+            pending.expectedHostFingerprint !== verdict.hostFingerprint
+          ) {
+            // The pinned host (QR fingerprint) does not match the challenger.
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          if (pendingJoinMetaRef.current.get(pkt.requestId) !== pending) return;
+          guard.commitReplay(pkt);
+          if (!pending.pake) {
+            pending.pake = {
+              roomId: verdict.roomId,
+              epoch: verdict.epoch,
+              hostNonceHex: pkt.hostNonceHex,
+              joinerShareHex: '',
+              hostShareHex: pkt.pakeShareBHex,
+              joinerSharedPointHex: '',
+            };
+          }
+          const auth = await buildJoinAuthPacket({
+            identity: me,
+            canonicalCode: pending.canonicalCode,
+            challenge: pkt,
+          });
+          pending.pake.joinerShareHex = auth.packet.pakeShareAHex;
+          pending.pake.joinerSharedPointHex = auth.sharedPointHex;
+          void sendControlEverywhere(mesh, auth.packet, [pkt.senderId]);
+        })();
+        return;
+      }
+
+      if (pkt.type === 'join_auth' && pkt.targetId === me.authorId) {
+        // Host side, step 3: verify the SPAKE2 confirmation against the pending
+        // challenge, then queue the request for explicit user approval.
+        void (async () => {
+          const verdict = await processIncomingJoinAuth({
+            packet: pkt,
+            rooms: stateRef.current.rooms,
+            hostId: me.authorId,
+            sourceAddr: meta?.sourceAddr,
+            rateLimiter: joinRateLimiterRef.current,
+            replayCache: authenticatedReplayCacheRef.current,
+            pendingChallenges: pendingJoinChallengesRef.current,
+          });
+          if (verdict.status !== 'ok') return;
+          const challengeKey = `${verdict.requesterId}:${pkt.requestId}`;
+          const challenge = pendingJoinChallengesRef.current.get(challengeKey);
+          if (!challenge || challenge.roomId !== verdict.room.roomId) return;
+          guard.commitReplay(pkt);
+          challenge.keyConfirmBHex = verdict.keyConfirmBHex;
+
+          const receivedAtMs = Date.now();
+          const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
+          setPendingJoinApprovals((prev) => {
+            const pruned = prev.filter((item) => item.expiresAtMs > receivedAtMs);
+            if (pruned.some((item) => item.requestId === pkt.requestId)) {
+              return pruned;
+            }
+            const withoutSamePeer = pruned.filter(
+              (item) =>
+                !(item.roomId === verdict.room.roomId && item.request.senderId === verdict.requesterId),
+            );
+            const next = [
+              ...withoutSamePeer,
+              {
+                requestId: pkt.requestId,
+                roomId: verdict.room.roomId,
+                roomName: verdict.room.name,
+                request: challenge.request,
+                joinerFingerprint: challenge.joinerFingerprint,
+                receivedAtMs,
+                expiresAtMs,
+                ...(meta?.endpointId ? { viaP2p: true } : {}),
+              },
+            ];
+            return next.slice(-32);
+          });
+          setComposerNotice(
+            `Join request from ${challenge.request.displayName} for ${verdict.room.name} - verify fingerprint and approve or decline above.`,
           );
         })();
         return;
@@ -3246,19 +3308,38 @@ export default function App() {
         // Only process relay packets for rooms we're in
         const room = currentRooms[pkt.roomId];
         if (!room) return;
-        // Evaluate and forward the relay envelope
+        const senderMember = room.members[pkt.senderId];
+        if (!senderMember?.publicKeyJwk) {
+          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          return;
+        }
+        const envelope = {
+          version: 1,
+          roomId: pkt.roomId,
+          senderId: pkt.senderId,
+          targetId: pkt.targetId,
+          relayPeerId: pkt.relayPeerId,
+          hopCount: pkt.hopCount,
+          frameId: pkt.frameId,
+          opaquePayloadJson: pkt.opaquePayloadJson,
+          epoch: pkt.epoch,
+          signatureHex: pkt.signatureHex,
+        };
+        // Authenticate the claimed sender before spending bandwidth on the
+        // forward. The relayed payload stays opaque; only the envelope metadata
+        // is covered by this signature.
         void (async () => {
+          const signatureValid = await verifyPeerRelayEnvelope(
+            senderMember.publicKeyJwk as JsonWebKey,
+            envelope,
+          );
+          if (!signatureValid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          // Evaluate and forward the relay envelope
           const innerJson = await evaluateNativePeerRelay(
-            JSON.stringify({
-              version: 1,
-              room_id: pkt.roomId,
-              sender_id: pkt.senderId,
-              target_id: pkt.targetId,
-              relay_peer_id: pkt.relayPeerId,
-              hop_count: pkt.hopCount,
-              frame_id: pkt.frameId,
-              opaque_payload_json: pkt.opaquePayloadJson,
-            }),
+            JSON.stringify(envelope),
             me.authorId,
             stateRef.current.resourceProfile ?? 'good_network',
           );
@@ -4072,6 +4153,19 @@ export default function App() {
     }
 
     try {
+      // v2 joins must carry the SPAKE2 host confirmation; refuse to approve a
+      // request whose challenge round never completed (no shared secret).
+      const challengeKey = `${item.request.senderId}:${requestId}`;
+      const challenge = pendingJoinChallengesRef.current.get(challengeKey);
+      const keyConfirmBHex = challenge?.keyConfirmBHex;
+      if (!keyConfirmBHex) {
+        setComposerNotice(
+          'Cannot approve join request: the SPAKE2 handshake did not complete. Ask the peer to re-request.',
+        );
+        return;
+      }
+      pendingJoinChallengesRef.current.delete(challengeKey);
+
       const approval = await createHostJoinApproval({
         room,
         hostIdentity: host,
@@ -4083,6 +4177,7 @@ export default function App() {
         request: item.request,
         approval,
         consumedRequestIds: approvedJoinRequestIdsRef.current,
+        keyConfirmBHex,
       });
 
       const joiner = accept.roomMeta.members[item.request.senderId];
@@ -4194,6 +4289,8 @@ export default function App() {
     const host = stateRef.current.identity;
     const room = stateRef.current.rooms[item.roomId];
     if (!host || !room) return;
+    // Drop any lingering SPAKE2 challenge state for this request.
+    pendingJoinChallengesRef.current.delete(`${item.request.senderId}:${requestId}`);
     try {
       const reject = await buildJoinRejectPacket({
         room,
@@ -4309,8 +4406,8 @@ export default function App() {
           resolve(res);
         });
 
-        // Only a proof of the join code is sent; the code itself never leaves
-        // this device in a LAN packet.
+        // v2 joins send no password-derived material: the host replies with a
+        // signed SPAKE2 challenge and the code never leaves this device.
         if (manualAddr && isTauriRuntime()) {
           void meshRef.current?.sendUnicast(manualAddr, request);
         }
@@ -4731,6 +4828,9 @@ export default function App() {
           [roomId]: markMessageDeliveryPending(target, msgId, {
             status: 'sending',
             resetRetries: options.resetRetries,
+            // An unacknowledged `sent` message is being retried, so consume
+            // one attempt from the bounded retry budget.
+            bumpRetry: existing.deliveryStatus === 'sent',
             nowMs,
           }),
         };
@@ -4754,7 +4854,11 @@ export default function App() {
             sendRes,
             me.authorId,
             stateRef.current.allPeersOffline,
-            { nowMs: completedAtMs, allowAutoRetry: options.allowAutoRetry },
+            {
+              nowMs: completedAtMs,
+              allowAutoRetry: options.allowAutoRetry,
+              attemptAlreadyCounted: existing.deliveryStatus === 'sent',
+            },
           ),
         };
       });

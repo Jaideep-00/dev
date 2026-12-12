@@ -111,3 +111,18 @@ DevChat does **not** run a balanced or augmented PAKE (e.g., SPAKE2, CPace, OPAQ
     - Adds fresh per-handshake challenge-response entropy, defeating **V5** and **V7** replay attacks without relying on volatile `seen` caches or tight LAN clock sync.
     - Binds ephemeral session key to `(roomId, hostId, joinerId, senderPublicKeyJwk, hostPublicKeyJwk)`, mutually authenticating both parties before ECDH key delivery.
   - **Compatibility impact:** Requires a versioned protocol bump (e.g. `join_request_v2` / `join_challenge_v2` / `join_accept_v2` or capability negotiation in `hello`), as older v1 clients cannot speak SPAKE2 with v2 peers without dual-stack transition or a clean versioned cutover. Should be implemented only in a dedicated, explicitly approved remediation phase.
+
+### 6.3 Implemented Remediation Status (as of 2026-12)
+
+> **STATUS: The SPAKE2 v2 join protocol (6.2) is now implemented and tested**
+> (src/engine/spake2.ts, src/engine/spake2.test.ts, src/engine/joinV2Flow.test.ts).
+
+| Finding | Status | Evidence |
+| :--- | :--- | :--- |
+| **V1** unverified `join_accept` pre-empts UI | **Fixed** | `authenticateIncomingJoinAccept` (joinSecurity.ts) runs full cryptographic verification before any timeout cancel, replay commit, or dialog; the App join_accept handler returns early on `!auth.ok`. |
+| **V2** offline brute-force oracle | **Fixed (v2 cutover)** | v2 joiners send no `proofHex` (`createJoinRequest` defaults to `protocolVersions: [2]`); the SPAKE2 challenge round (`spake2.ts`, RFC 9382 P-256 M/N generators) gives CDH hardness so captured traffic yields at most one online guess per handshake, further bounded by the host rate limiter. The v1 HMAC path remains only for legacy peers that explicitly send proofs. |
+| **V3** missing host-side rate limiting | **Fixed** | Rust `JoinRequestRateLimiter` (per-IP + global), TS `JoinAttemptRateLimiter` (per source IP + verified peer identity, cooldowns), enforced synchronously before async work for `join_request`, `join_challenge`, and `join_auth`. |
+| **V4** pre-auth replay cache eviction | **Fixed** | `seenJoinRequestsRef` removed; `AuthenticatedReplayCache` commits only **after** proof/SPAKE2 verification, keyed by (type, room, epoch, peer, requestId) with TTL. |
+| **V5** missing room/host binding | **Fixed (v2)** | SPAKE2 transcript covers `roomId`, `epoch`, `hostId`, `joinerId`; challenge/auth packets are signed over the same binding. |
+| **V6** TS/Rust alphabet mismatch | **Fixed** | Both use the 32-char Crockford-style alphabet with `& 0x1f` indexing; `JOIN_ALPHABET.len() == 32` asserted in Rust tests. |
+| **V7** no ephemeral host challenge | **Fixed (v2)** | Fresh 32-byte host nonce + ephemeral SPAKE2 shares per session; both confirmation MACs (joiner `keyConfirmA`, host `keyConfirmB`) cover the full transcript, so replayed authentications fail against any new session. |

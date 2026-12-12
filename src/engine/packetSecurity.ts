@@ -327,6 +327,16 @@ export class NetworkPacketGuard {
           this.opts.joinWindowMs,
           this.opts.joinMaxPerWindow,
         );
+      case 'join_challenge':
+      case 'join_auth':
+        // Pre-membership handshake traffic: bounded by the join budget so a
+        // flood of challenges/auths cannot exhaust control bandwidth.
+        return bumpWindow(
+          state.join,
+          nowMs,
+          this.opts.joinWindowMs,
+          this.opts.joinMaxPerWindow,
+        );
       case 'have':
       case 'want':
       case 'sync_request':
@@ -374,8 +384,20 @@ export class NetworkPacketGuard {
     switch (pkt.type) {
       case 'join_request':
         return {
-          key: `jr:${pkt.senderId}:${pkt.requestId}:${pkt.proofHex.slice(0, 16)}`,
+          key: pkt.proofHex
+            ? `jr:${pkt.senderId}:${pkt.requestId}:${pkt.proofHex.slice(0, 16)}`
+            : `jrv2:${pkt.senderId}:${pkt.requestId}`,
           ttlMs: 5 * 60_000,
+        };
+      case 'join_challenge':
+        return {
+          key: `jc:${pkt.senderId}:${pkt.requestId}:${pkt.roomId}:${pkt.hostNonceHex.slice(0, 16)}`,
+          ttlMs: 90_000,
+        };
+      case 'join_auth':
+        return {
+          key: `jauth:${pkt.senderId}:${pkt.requestId}:${pkt.roomId}`,
+          ttlMs: 90_000,
         };
       case 'data':
         return {

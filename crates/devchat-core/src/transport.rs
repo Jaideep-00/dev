@@ -235,6 +235,8 @@ pub struct EndpointAddr {
     pub direct_addrs: Vec<SocketAddr>,
     #[serde(default)]
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub relayed_addr: Option<SocketAddr>,
 }
 
 impl EndpointAddr {
@@ -243,6 +245,7 @@ impl EndpointAddr {
             endpoint_id,
             direct_addrs: Vec::new(),
             relay_url: None,
+            relayed_addr: None,
         }
     }
 
@@ -253,6 +256,11 @@ impl EndpointAddr {
 
     pub fn with_relay_url(mut self, url: String) -> Self {
         self.relay_url = Some(url);
+        self
+    }
+
+    pub fn with_relayed_addr(mut self, addr: SocketAddr) -> Self {
+        self.relayed_addr = Some(addr);
         self
     }
 }

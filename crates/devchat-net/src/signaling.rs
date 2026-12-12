@@ -48,6 +48,8 @@ pub struct SignedPeerAnnouncement {
     #[serde(default)]
     pub relay_url: Option<String>,
     #[serde(default)]
+    pub relayed_addr: Option<String>,
+    #[serde(default)]
     pub direct_addrs: Vec<String>,
     #[serde(default)]
     pub room_tags: Vec<String>,
@@ -59,11 +61,12 @@ pub struct SignedPeerAnnouncement {
 
 fn canonical_announcement_payload(ann: &SignedPeerAnnouncement) -> String {
     format!(
-        "devchat:signaling:v{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "devchat:signaling:v{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         ann.version,
         ann.author_id,
         ann.endpoint_id,
         ann.relay_url.as_deref().unwrap_or(""),
+        ann.relayed_addr.as_deref().unwrap_or(""),
         ann.direct_addrs.join(","),
         ann.room_tags.join(","),
         ann.issued_at_ms,
@@ -104,6 +107,7 @@ impl SignedPeerAnnouncement {
         secret_key: &[u8; 32],
         author_id: String,
         relay_url: Option<String>,
+        relayed_addr: Option<String>,
         direct_addrs: Vec<String>,
         room_tags: Vec<String>,
         issued_at_ms: u64,
@@ -116,6 +120,7 @@ impl SignedPeerAnnouncement {
             &public_key,
             author_id,
             relay_url,
+            relayed_addr,
             direct_addrs,
             room_tags,
             issued_at_ms,
@@ -130,6 +135,7 @@ impl SignedPeerAnnouncement {
         public_key: &[u8; 32],
         author_id: String,
         relay_url: Option<String>,
+        relayed_addr: Option<String>,
         direct_addrs: Vec<String>,
         room_tags: Vec<String>,
         issued_at_ms: u64,
@@ -142,6 +148,7 @@ impl SignedPeerAnnouncement {
             author_id,
             endpoint_id: hex::encode(public_key),
             relay_url,
+            relayed_addr,
             direct_addrs,
             room_tags,
             issued_at_ms,
@@ -172,6 +179,14 @@ impl SignedPeerAnnouncement {
         if let Some(ref relay) = self.relay_url {
             if !validate_https_relay_url(relay) {
                 return Err(SignalingError::InvalidFormat("relayUrl must be clean https URL"));
+            }
+        }
+        if let Some(ref relayed) = self.relayed_addr {
+            let parsed: SocketAddr = relayed
+                .parse()
+                .map_err(|_| SignalingError::InvalidFormat("malformed relayedAddr"))?;
+            if !crate::p2p::validate_external_direct_addr(parsed) {
+                return Err(SignalingError::InvalidFormat("unusable relayedAddr IP/port"));
             }
         }
         if self.direct_addrs.len() > MAX_DIRECT_ADDRS {
@@ -1005,6 +1020,7 @@ mod tests {
             &pk,
             "alice-author-1234".into(),
             Some("https://relay.devchat.example".into()),
+            None,
             vec!["203.0.113.10:41739".into(), "[2001:db8::10]:41739".into()],
             vec!["0123456789abcdef0123456789abcdef".into()],
             now,
@@ -1035,6 +1051,7 @@ mod tests {
             &pk,
             "alice-author-1234".into(),
             Some("http://insecure-relay.local".into()),
+            None,
             vec![],
             vec![],
             now,
@@ -1119,6 +1136,7 @@ mod tests {
             &pk,
             "bob-author-5678".into(),
             Some("https://relay.devchat.example".into()),
+            None,
             vec!["198.51.100.44:41740".into()],
             vec!["fedcba9876543210fedcba9876543210".into()],
             now,
@@ -1288,6 +1306,7 @@ mod tests {
                 &pk,
                 "alice-author-1234".into(),
                 None,
+                None,
                 vec![bad_addr.into()],
                 vec![],
                 now,
@@ -1322,6 +1341,7 @@ mod tests {
         let ann = SignedPeerAnnouncement::sign_new_with_seed(
             &seed,
             "alice-author".into(),
+            None,
             None,
             vec!["198.51.100.12:41739".into()],
             vec!["0123456789abcdef0123456789abcdef".into()],

@@ -19,6 +19,11 @@ import {
 } from './types';
 import { isHexString, isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
 import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } from './keyExchange';
+import {
+  isValidSpake2ConfirmHex,
+  isValidSpake2HostNonce,
+  isValidSpake2ShareHex,
+} from './spake2';
 import type { TrafficLane, TransportPathKind } from './transport';
 import {
   broadcastNativeLanPacket,
@@ -301,10 +306,13 @@ export type LanWirePacket =
       /** Wall-clock time bound into the join-code proof to limit replay. */
       timestampMs: number;
       /**
-       * HMAC-SHA256 proof of knowledge of the room join code. The code itself
-       * is never transmitted in any LAN packet.
+       * Legacy v1 HMAC proof of knowledge of the room join code. v2 joiners
+       * use the SPAKE2 challenge round instead and omit this field, removing
+       * the offline brute-force oracle from the wire.
        */
-      proofHex: string;
+      proofHex?: string;
+      /** Join protocol versions the sender supports (subset of [1, 2]). */
+      protocolVersions?: number[];
       /**
        * Optional requester P2P routing hints so a host that received this
        * request over LAN can still reply to a cross-network joiner.
@@ -312,6 +320,40 @@ export type LanWirePacket =
       endpointId?: string;
       relayUrl?: string;
       directAddrs?: string[];
+    }
+  | {
+      type: 'join_challenge';
+      senderId: AuthorId;
+      /** Host public key so the joiner can verify the challenge signature. */
+      senderPublicKeyJwk: JsonWebKey;
+      targetId: AuthorId;
+      requestId: string;
+      roomId: RoomId;
+      epoch: Epoch;
+      /** Fresh random host nonce bound into the SPAKE2 transcript. */
+      hostNonceHex: string;
+      /** Host SPAKE2 share (compressed P-256 point, hex). */
+      pakeShareBHex: string;
+      timestampMs: number;
+      /** Signature over the canonical challenge payload by the room owner. */
+      signatureHex: string;
+    }
+  | {
+      type: 'join_auth';
+      senderId: AuthorId;
+      /** Joiner public key (already known to the host from `join_request`). */
+      senderPublicKeyJwk: JsonWebKey;
+      targetId: AuthorId;
+      requestId: string;
+      roomId: RoomId;
+      epoch: Epoch;
+      /** Joiner SPAKE2 share (compressed P-256 point, hex). */
+      pakeShareAHex: string;
+      /** Confirmation MAC proving knowledge of the join code. */
+      keyConfirmAHex: string;
+      timestampMs: number;
+      /** Signature over the canonical auth payload by the joiner. */
+      signatureHex: string;
     }
   | {
       type: 'join_accept';
@@ -325,8 +367,14 @@ export type LanWirePacket =
       wrappedKey: WrappedSecret;
       /** Signature over the canonical accept payload by the room owner. */
       signatureHex: string;
-      /** HMAC proof of the join code, authenticating the host to the joiner. */
+      /** HMAC proof of the join code, authenticating the host to the joiner (v1). */
       codeProofHex: string;
+      /**
+       * v2 SPAKE2 host confirmation MAC, present when the join was negotiated
+       * over the challenge round. The joiner must verify it before unwrapping
+       * the room key.
+       */
+      keyConfirmBHex?: string;
     }
   | {
       type: 'join_reject';
@@ -1008,7 +1056,17 @@ export function validateLanWirePacket(
             pkt.bulkTcpPort <= 65_535)) &&
         hasValidEndpointHintFields(pkt)
       );
-    case 'join_request':
+    case 'join_request': {
+      const versionsOk =
+        pkt.protocolVersions === undefined ||
+        (Array.isArray(pkt.protocolVersions) &&
+          pkt.protocolVersions.length > 0 &&
+          pkt.protocolVersions.length <= 2 &&
+          pkt.protocolVersions.every((v, i) => {
+            if (v !== 1 && v !== 2) return false;
+            // Strictly ascending, so duplicates and unsorted lists are rejected.
+            return i === 0 || v > (pkt.protocolVersions as number[])[i - 1];
+          }));
       return (
         isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
         isBoundedNonEmptyString(pkt.displayName, MAX_NAME_LENGTH) &&
@@ -1016,8 +1074,40 @@ export function validateLanWirePacket(
         isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
         Number.isSafeInteger(pkt.timestampMs) &&
         pkt.timestampMs > 0 &&
-        isValidHmacProofHex(pkt.proofHex) &&
+        (pkt.proofHex === undefined || isValidHmacProofHex(pkt.proofHex)) &&
+        versionsOk &&
         hasValidEndpointHintFields(pkt)
+      );
+    }
+    case 'join_challenge':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidSpake2HostNonce(pkt.hostNonceHex) &&
+        isValidSpake2ShareHex(pkt.pakeShareBHex) &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'join_auth':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidSpake2ShareHex(pkt.pakeShareAHex) &&
+        isValidSpake2ConfirmHex(pkt.keyConfirmAHex) &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'join_accept':
       return (
@@ -1031,7 +1121,8 @@ export function validateLanWirePacket(
         pkt.keyEpoch === pkt.roomMeta.currentEpoch &&
         validateWrappedSecret(pkt.wrappedKey) &&
         isValidEcdsaSignatureHex(pkt.signatureHex) &&
-        isValidHmacProofHex(pkt.codeProofHex)
+        isValidHmacProofHex(pkt.codeProofHex) &&
+        (pkt.keyConfirmBHex === undefined || isValidSpake2ConfirmHex(pkt.keyConfirmBHex))
       );
     case 'join_reject':
       return (

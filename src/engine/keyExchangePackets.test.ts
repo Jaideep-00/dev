@@ -128,7 +128,7 @@ describe('keyExchangePackets - join flow integration', () => {
   });
 
   async function buildAccept(requestId = 'req-1') {
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId,
@@ -143,7 +143,7 @@ describe('keyExchangePackets - join flow integration', () => {
       displayName: request.displayName,
       requestId: request.requestId,
       timestampMs: request.timestampMs,
-      proofHex: request.proofHex,
+      proofHex: request.proofHex!,
       nowMs: NOW,
     });
     expect(match.status).toBe('ok');
@@ -229,7 +229,7 @@ describe('keyExchangePackets - join flow integration', () => {
 
   it('carries optional requester P2P hints without altering the join proof', async () => {
     const endpointId = 'a'.repeat(64);
-    const withHints = await createJoinRequest({
+    const withHints = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-hints',
@@ -250,12 +250,12 @@ describe('keyExchangePackets - join flow integration', () => {
       displayName: withHints.displayName,
       requestId: withHints.requestId,
       timestampMs: withHints.timestampMs,
-      proofHex: withHints.proofHex,
+      proofHex: withHints.proofHex!,
       nowMs: NOW,
     });
     expect(match.status).toBe('ok');
 
-    const withoutHints = await createJoinRequest({
+    const withoutHints = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-no-hints',
@@ -418,7 +418,7 @@ describe('keyExchangePackets - join flow integration', () => {
   });
 
   it('rejects stale and future-dated join requests', async () => {
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-stale',
@@ -430,7 +430,7 @@ describe('keyExchangePackets - join flow integration', () => {
       senderId: request.senderId,
       displayName: request.displayName,
       requestId: request.requestId,
-      proofHex: request.proofHex,
+      proofHex: request.proofHex!,
     };
     expect(
       await matchJoinRequest({
@@ -456,7 +456,7 @@ describe('keyExchangePackets - join flow integration', () => {
   });
 
   it('does not match a request against a different room code or display name', async () => {
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-mismatch',
@@ -477,7 +477,7 @@ describe('keyExchangePackets - join flow integration', () => {
         displayName: request.displayName,
         requestId: request.requestId,
         timestampMs: request.timestampMs,
-        proofHex: request.proofHex,
+        proofHex: request.proofHex!,
         nowMs: NOW,
       }),
     ).toEqual({ status: 'no-match' });
@@ -490,14 +490,14 @@ describe('keyExchangePackets - join flow integration', () => {
         displayName: 'Impostor',
         requestId: request.requestId,
         timestampMs: request.timestampMs,
-        proofHex: request.proofHex,
+        proofHex: request.proofHex!,
         nowMs: NOW,
       }),
     ).toEqual({ status: 'no-match' });
   });
 
   it('reports closed, full, and removed rooms without leaking whether a code matched', async () => {
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-status',
@@ -509,7 +509,7 @@ describe('keyExchangePackets - join flow integration', () => {
       displayName: request.displayName,
       requestId: request.requestId,
       timestampMs: request.timestampMs,
-      proofHex: request.proofHex,
+      proofHex: request.proofHex!,
       nowMs: NOW,
     };
 
@@ -558,7 +558,7 @@ describe('keyExchangePackets - join flow integration', () => {
   });
 
   it('rejects join accepts with an invalid sender identity binding', async () => {
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-binding',
@@ -581,7 +581,7 @@ describe('keyExchangePackets - join flow integration', () => {
     ).rejects.toThrow(/approval|does not match/i);
 
     await expect(
-      createJoinRequest({
+      createJoinRequest({ includeProof: true,
         identity: { ...bob, authorId: 'not-bob' },
         canonicalCode: joinCode,
         requestId: 'req-bad-identity',
@@ -918,7 +918,7 @@ describe('keyExchangePackets - Phase 8.2 explicit host join approval and fingerp
     const key = generateRoomKeyBase64();
     const room = makeRoom({ owner: host, members: [host], joinCode: code, roomKeyBase64: key });
 
-    const req = await createJoinRequest({
+    const req = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: code,
       requestId: 'req-phase8-1',

@@ -111,9 +111,18 @@ struct TurnTransaction {
 #[derive(Debug)]
 #[allow(dead_code)]
 enum TurnResponse {
-    Allocate { relayed_addr: SocketAddr, server_reflexive_addr: SocketAddr, lifetime: u32 },
-    AllocateError { realm: String, nonce: String },
-    Refresh { lifetime: u32 },
+    Allocate {
+        relayed_addr: SocketAddr,
+        server_reflexive_addr: SocketAddr,
+        lifetime: u32,
+    },
+    AllocateError {
+        realm: String,
+        nonce: String,
+    },
+    Refresh {
+        lifetime: u32,
+    },
     CreatePermission,
     ChannelBind,
 }
@@ -167,7 +176,10 @@ impl TurnAllocation {
     }
 
     fn add_permission(&mut self, peer_ip: IpAddr) {
-        self.permissions.insert(peer_ip, Instant::now() + Duration::from_secs(PERMISSION_LIFETIME as u64));
+        self.permissions.insert(
+            peer_ip,
+            Instant::now() + Duration::from_secs(PERMISSION_LIFETIME as u64),
+        );
     }
 
     fn permission_remaining(&self, peer_ip: IpAddr) -> Option<Duration> {
@@ -193,7 +205,10 @@ impl TurnAllocation {
     }
 
     fn channel_bindings(&self) -> Vec<(u16, SocketAddr)> {
-        self.channels.iter().map(|(ch, addr)| (*ch, *addr)).collect()
+        self.channels
+            .iter()
+            .map(|(ch, addr)| (*ch, *addr))
+            .collect()
     }
 }
 
@@ -207,7 +222,12 @@ struct StunMessage {
 
 impl StunMessage {
     fn request(method: u16, tid: TransactionId) -> Self {
-        Self { method, class: 0x0000, tid, attrs: Vec::new() }
+        Self {
+            method,
+            class: 0x0000,
+            tid,
+            attrs: Vec::new(),
+        }
     }
 
     fn add_attr(mut self, typ: u16, value: Vec<u8>) -> Self {
@@ -281,7 +301,10 @@ fn encode_channel_data(channel: u16, data: &[u8]) -> Bytes {
     buf.freeze()
 }
 
-fn decode_xor_address(data: &[u8]) -> Option<SocketAddr> {    if data.len() < 8 { return None; }
+fn decode_xor_address(data: &[u8]) -> Option<SocketAddr> {
+    if data.len() < 8 {
+        return None;
+    }
     let family = data[1];
     let port = u16::from_be_bytes([data[2], data[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
     if family == 0x01 && data.len() >= 8 {
@@ -388,18 +411,25 @@ impl TurnClient {
             .add_attr(STUN_ATTR_USERNAME, self.username.as_bytes().to_vec());
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending.lock().unwrap().insert(tid, TurnTransaction {
-            id: tid,
-            method: STUN_METHOD_ALLOCATE,
-            response_tx: tx,
-            expires_at: Instant::now() + Duration::from_secs(5),
-            credential_key: None,
-        });
+        self.pending.lock().unwrap().insert(
+            tid,
+            TurnTransaction {
+                id: tid,
+                method: STUN_METHOD_ALLOCATE,
+                response_tx: tx,
+                expires_at: Instant::now() + Duration::from_secs(5),
+                credential_key: None,
+            },
+        );
 
         self.send_stun_message(msg, None).await?;
         let resp: TurnResponse = match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => return Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
+            Ok(Err(_)) => {
+                return Err(QuinnError::Endpoint(
+                    "TURN response channel closed".to_string(),
+                ))
+            }
             Err(_) => return Err(QuinnError::Endpoint("TURN allocation timeout".to_string())),
         };
 
@@ -408,7 +438,9 @@ impl TurnClient {
             TurnResponse::AllocateError { realm, nonce } => (realm, nonce),
             TurnResponse::Allocate { .. } => {
                 // Some servers might accept without auth (unlikely for TURN)
-                return Err(QuinnError::Endpoint("TURN server accepted allocation without authentication".to_string()));
+                return Err(QuinnError::Endpoint(
+                    "TURN server accepted allocation without authentication".to_string(),
+                ));
             }
             _ => return Err(QuinnError::Endpoint("Unexpected TURN response".to_string())),
         };
@@ -425,23 +457,35 @@ impl TurnClient {
             .add_attr(STUN_ATTR_NONCE, nonce.as_bytes().to_vec());
 
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending.lock().unwrap().insert(tid, TurnTransaction {
-            id: tid,
-            method: STUN_METHOD_ALLOCATE,
-            response_tx: tx,
-            expires_at: Instant::now() + Duration::from_secs(5),
-            credential_key: Some(credential_key),
-        });
+        self.pending.lock().unwrap().insert(
+            tid,
+            TurnTransaction {
+                id: tid,
+                method: STUN_METHOD_ALLOCATE,
+                response_tx: tx,
+                expires_at: Instant::now() + Duration::from_secs(5),
+                credential_key: Some(credential_key),
+            },
+        );
 
         // Send with MESSAGE-INTEGRITY using long-term key
         self.send_stun_message(msg, Some(&credential_key)).await?;
         let resp: TurnResponse = match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => return Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
+            Ok(Err(_)) => {
+                return Err(QuinnError::Endpoint(
+                    "TURN response channel closed".to_string(),
+                ))
+            }
             Err(_) => return Err(QuinnError::Endpoint("TURN allocation timeout".to_string())),
         };
 
-        if let TurnResponse::Allocate { relayed_addr, server_reflexive_addr, lifetime } = resp {
+        if let TurnResponse::Allocate {
+            relayed_addr,
+            server_reflexive_addr,
+            lifetime,
+        } = resp
+        {
             let mut alloc = self.allocation.lock().unwrap();
             *alloc = Some(TurnAllocation::new(
                 relayed_addr,
@@ -457,9 +501,15 @@ impl TurnClient {
         Err(QuinnError::Endpoint("TURN allocation failed".to_string()))
     }
 
-    async fn send_stun_message(&self, msg: StunMessage, credential_key: Option<&[u8]>) -> Result<(), QuinnError> {
+    async fn send_stun_message(
+        &self,
+        msg: StunMessage,
+        credential_key: Option<&[u8]>,
+    ) -> Result<(), QuinnError> {
         let data = msg.encode(credential_key);
-        self.socket.send_to(&data, self.server_addr).await
+        self.socket
+            .send_to(&data, self.server_addr)
+            .await
             .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
         Ok(())
     }
@@ -469,7 +519,9 @@ impl TurnClient {
         loop {
             match self.socket.recv_from(&mut buf).await {
                 Ok((len, src)) => {
-                    if src != self.server_addr { continue; }
+                    if src != self.server_addr {
+                        continue;
+                    }
                     self.handle_inbound(&buf[..len]).await;
                 }
                 Err(e) => {
@@ -481,8 +533,10 @@ impl TurnClient {
     }
 
     async fn handle_inbound(&self, data: &[u8]) {
-        if data.len() < 20 { return; }
-        
+        if data.len() < 20 {
+            return;
+        }
+
         // Check for ChannelData (starts with channel number in high bits)
         if data.len() >= 4 {
             let channel = u16::from_be_bytes([data[0], data[1]]);
@@ -490,7 +544,13 @@ impl TurnClient {
                 let length = u16::from_be_bytes([data[2], data[3]]) as usize;
                 if data.len() >= 4 + length {
                     let payload = Bytes::copy_from_slice(&data[4..4 + length]);
-                    if let Some(peer_addr) = self.allocation.lock().unwrap().as_ref().and_then(|a| a.channels.get(&channel).copied()) {
+                    if let Some(peer_addr) = self
+                        .allocation
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|a| a.channels.get(&channel).copied())
+                    {
                         // Remember that this peer is reachable through the
                         // relay so replies are sent back the same way.
                         self.relay_peers.lock().unwrap().insert(peer_addr);
@@ -513,7 +573,9 @@ impl TurnClient {
             let typ = u16::from_be_bytes([data[offset], data[offset + 1]]);
             let len = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
             offset += 4;
-            if offset + len > data.len() { break; }
+            if offset + len > data.len() {
+                break;
+            }
             let value = data[offset..offset + len].to_vec();
             attrs.push((typ, value));
             offset += (len + 3) & !3;
@@ -544,7 +606,12 @@ impl TurnClient {
                     match typ {
                         STUN_ATTR_XOR_RELAYED_ADDRESS => relayed = decode_xor_address(&value),
                         STUN_ATTR_XOR_MAPPED_ADDRESS => srflx = decode_xor_address(&value),
-                        STUN_ATTR_LIFETIME => if value.len() == 4 { lifetime = u32::from_be_bytes([value[0], value[1], value[2], value[3]]); }
+                        STUN_ATTR_LIFETIME => {
+                            if value.len() == 4 {
+                                lifetime =
+                                    u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -552,7 +619,11 @@ impl TurnClient {
                     // XOR-MAPPED-ADDRESS is optional in an Allocate success
                     // response; fall back to the relayed address.
                     let srflx_addr = srflx.unwrap_or(relayed_addr);
-                    let resp = TurnResponse::Allocate { relayed_addr, server_reflexive_addr: srflx_addr, lifetime };
+                    let resp = TurnResponse::Allocate {
+                        relayed_addr,
+                        server_reflexive_addr: srflx_addr,
+                        lifetime,
+                    };
                     if let Some(txn) = self.pending.lock().unwrap().remove(&tid) {
                         txn.response_tx.send(resp).ok();
                     }
@@ -590,7 +661,9 @@ impl TurnClient {
                     alloc.expires_at = Instant::now() + Duration::from_secs(lifetime as u64 - 30);
                 }
                 if let Some(txn) = self.pending.lock().unwrap().remove(&tid) {
-                    txn.response_tx.send(TurnResponse::Refresh { lifetime }).ok();
+                    txn.response_tx
+                        .send(TurnResponse::Refresh { lifetime })
+                        .ok();
                 }
             }
             (STUN_METHOD_CREATE_PERMISSION, 0x0100) => {
@@ -630,7 +703,13 @@ impl TurnClient {
         loop {
             refresh_interval.tick().await;
             tick = tick.wrapping_add(1);
-            let needs_refresh = self.allocation.lock().unwrap().as_ref().map(|a| a.is_expired()).unwrap_or(false);
+            let needs_refresh = self
+                .allocation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|a| a.is_expired())
+                .unwrap_or(false);
             if needs_refresh {
                 if let Err(e) = self.refresh_allocation().await {
                     tracing::warn!("TURN allocation refresh failed: {}", e);
@@ -653,13 +732,7 @@ impl TurnClient {
     }
 
     async fn refresh_permissions(&self) -> Result<(), QuinnError> {
-        let peers: Vec<SocketAddr> = self
-            .relay_peers
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect();
+        let peers: Vec<SocketAddr> = self.relay_peers.lock().unwrap().iter().copied().collect();
         for peer in peers {
             self.create_permission(peer.ip()).await?;
         }
@@ -717,8 +790,12 @@ impl TurnClient {
         self.send_stun_message(msg, Some(&credential_key)).await?;
         match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) => Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
-            Err(_) => Err(QuinnError::Endpoint("TURN channel bind timeout".to_string())),
+            Ok(Err(_)) => Err(QuinnError::Endpoint(
+                "TURN response channel closed".to_string(),
+            )),
+            Err(_) => Err(QuinnError::Endpoint(
+                "TURN channel bind timeout".to_string(),
+            )),
         }
     }
 
@@ -734,24 +811,32 @@ impl TurnClient {
         let tid = TransactionId::new();
         let msg = StunMessage::request(STUN_METHOD_REFRESH, tid)
             .add_attr(STUN_ATTR_USERNAME, username.as_bytes().to_vec())
-            .add_attr(STUN_ATTR_LIFETIME, (DEFAULT_ALLOCATION_LIFETIME as u32).to_be_bytes().to_vec());
+            .add_attr(
+                STUN_ATTR_LIFETIME,
+                (DEFAULT_ALLOCATION_LIFETIME as u32).to_be_bytes().to_vec(),
+            );
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
-            pending.insert(tid, TurnTransaction {
-                id: tid,
-                method: STUN_METHOD_REFRESH,
-                response_tx: tx,
-                expires_at: Instant::now() + Duration::from_secs(5),
-                credential_key: Some(credential_key),
-            });
+            pending.insert(
+                tid,
+                TurnTransaction {
+                    id: tid,
+                    method: STUN_METHOD_REFRESH,
+                    response_tx: tx,
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                    credential_key: Some(credential_key),
+                },
+            );
         }
 
         self.send_stun_message(msg, Some(&credential_key)).await?;
         match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) => Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
+            Ok(Err(_)) => Err(QuinnError::Endpoint(
+                "TURN response channel closed".to_string(),
+            )),
             Err(_) => Err(QuinnError::Endpoint("TURN refresh timeout".to_string())),
         }
     }
@@ -762,7 +847,11 @@ impl TurnClient {
             let Some(alloc) = allocation.as_ref() else {
                 return Err(QuinnError::Endpoint("no TURN allocation".to_string()));
             };
-            if alloc.permission_remaining(peer_ip).map(|r| r > Duration::from_secs(90)).unwrap_or(false) {
+            if alloc
+                .permission_remaining(peer_ip)
+                .map(|r| r > Duration::from_secs(90))
+                .unwrap_or(false)
+            {
                 return Ok(());
             }
             (alloc.username.clone(), alloc.credential_key)
@@ -771,26 +860,33 @@ impl TurnClient {
         let tid = TransactionId::new();
         let mut msg = StunMessage::request(STUN_METHOD_CREATE_PERMISSION, tid)
             .add_attr(STUN_ATTR_USERNAME, username.as_bytes().to_vec());
-        
+
         let peer_addr = SocketAddr::new(peer_ip, 0);
         msg = msg.add_attr(STUN_ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer_addr));
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
-            pending.insert(tid, TurnTransaction {
-                id: tid,
-                method: STUN_METHOD_CREATE_PERMISSION,
-                response_tx: tx,
-                expires_at: Instant::now() + Duration::from_secs(5),
-                credential_key: Some(credential_key),
-            });
+            pending.insert(
+                tid,
+                TurnTransaction {
+                    id: tid,
+                    method: STUN_METHOD_CREATE_PERMISSION,
+                    response_tx: tx,
+                    expires_at: Instant::now() + Duration::from_secs(5),
+                    credential_key: Some(credential_key),
+                },
+            );
         }
 
         self.send_stun_message(msg, Some(&credential_key)).await?;
         match timeout(Duration::from_secs(5), rx).await {
             Ok(Ok(_)) => {}
-            Ok(Err(_)) => return Err(QuinnError::Endpoint("TURN response channel closed".to_string())),
+            Ok(Err(_)) => {
+                return Err(QuinnError::Endpoint(
+                    "TURN response channel closed".to_string(),
+                ))
+            }
             Err(_) => return Err(QuinnError::Endpoint("TURN permission timeout".to_string())),
         }
 
@@ -800,7 +896,11 @@ impl TurnClient {
         Ok(())
     }
 
-    pub async fn send_via_turn(&self, data: &[u8], peer_addr: SocketAddr) -> Result<(), QuinnError> {
+    pub async fn send_via_turn(
+        &self,
+        data: &[u8],
+        peer_addr: SocketAddr,
+    ) -> Result<(), QuinnError> {
         self.create_permission(peer_addr.ip()).await?;
 
         let (channel, is_new) = {
@@ -819,19 +919,30 @@ impl TurnClient {
 
         let buf = encode_channel_data(channel, data);
 
-        self.socket.send_to(&buf, self.server_addr).await
+        self.socket
+            .send_to(&buf, self.server_addr)
+            .await
             .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
         Ok(())
     }
 
     pub fn relayed_addr(&self) -> Option<SocketAddr> {
-        self.allocation.lock().unwrap().as_ref().map(|a| a.relayed_addr)
+        self.allocation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.relayed_addr)
     }
 
     /// True when `dest` must be reached through the TURN allocation: either it
     /// is a relayed/server address or a peer that already reached us via TURN.
     pub fn should_relay(&self, dest: SocketAddr) -> bool {
-        if self.relay_peers.lock().map(|p| p.contains(&dest)).unwrap_or(false) {
+        if self
+            .relay_peers
+            .lock()
+            .map(|p| p.contains(&dest))
+            .unwrap_or(false)
+        {
             return true;
         }
         let allocation = self.allocation.lock().unwrap();
@@ -856,10 +967,7 @@ impl TurnClient {
     }
 
     /// Poll the TURN receive channel (Data indications and ChannelData).
-    pub fn poll_relay_recv(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<(Bytes, SocketAddr)>> {
+    pub fn poll_relay_recv(&self, cx: &mut Context<'_>) -> Poll<Option<(Bytes, SocketAddr)>> {
         let mut guard = self.recv_rx.lock().unwrap();
         match guard.as_mut() {
             Some(rx) => rx.poll_recv(cx),
@@ -897,10 +1005,10 @@ impl AsyncUdpSocket for TurnUdpSocket {
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         if self.turn.should_relay(transmit.destination) {
-            if self
-                .turn
-                .enqueue_relay(Bytes::copy_from_slice(transmit.contents), transmit.destination)
-            {
+            if self.turn.enqueue_relay(
+                Bytes::copy_from_slice(transmit.contents),
+                transmit.destination,
+            ) {
                 return Ok(());
             }
             return Err(io::Error::new(
@@ -1026,7 +1134,8 @@ mod tests {
     }
 
     #[test]
-    fn encoded_request_length_covers_integrity_and_fingerprint() {        let msg = StunMessage::request(STUN_METHOD_ALLOCATE, TransactionId::new())
+    fn encoded_request_length_covers_integrity_and_fingerprint() {
+        let msg = StunMessage::request(STUN_METHOD_ALLOCATE, TransactionId::new())
             .add_attr(STUN_ATTR_USERNAME, b"user".to_vec())
             .add_attr(STUN_ATTR_REALM, b"realm".to_vec())
             .add_attr(STUN_ATTR_NONCE, b"nonce".to_vec());

@@ -4,8 +4,8 @@
 //! This module keeps the shared address-validation helpers and re-exports the
 //! common transport types so call sites do not depend on a specific backend.
 
-use devchat_core::transport::{EndpointAddr, TrafficLane, TransportPathKind};
 use crate::MAX_BULK_TCP_PACKET_BYTES;
+use devchat_core::transport::{EndpointAddr, TrafficLane, TransportPathKind};
 use devchat_core::types::MAX_UDP_PACKET_BYTES;
 use std::net::{IpAddr, SocketAddr};
 use thiserror::Error;
@@ -161,10 +161,18 @@ mod tests {
 
     #[test]
     fn rejects_loopback_link_local_and_privileged_ports() {
-        assert!(!validate_external_direct_addr("127.0.0.1:40000".parse().unwrap()));
-        assert!(!validate_external_direct_addr("192.168.1.20:80".parse().unwrap()));
-        assert!(!validate_external_direct_addr("169.254.1.1:40000".parse().unwrap()));
-        assert!(validate_external_direct_addr("203.0.113.10:40000".parse().unwrap()));
+        assert!(!validate_external_direct_addr(
+            "127.0.0.1:40000".parse().unwrap()
+        ));
+        assert!(!validate_external_direct_addr(
+            "192.168.1.20:80".parse().unwrap()
+        ));
+        assert!(!validate_external_direct_addr(
+            "169.254.1.1:40000".parse().unwrap()
+        ));
+        assert!(validate_external_direct_addr(
+            "203.0.113.10:40000".parse().unwrap()
+        ));
     }
 
     #[test]

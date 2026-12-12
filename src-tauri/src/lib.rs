@@ -223,10 +223,9 @@ fn validate_bulk_tcp_target(target_addr: &str) -> Result<SocketAddr, String> {
 }
 
 fn validate_lan_udp_target(target_addr: &str) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = target_addr
-        .trim()
-        .parse()
-        .map_err(|_| "Invalid peer UDP endpoint address (expected IP:port or [IPv6]:port).".to_string())?;
+    let addr: SocketAddr = target_addr.trim().parse().map_err(|_| {
+        "Invalid peer UDP endpoint address (expected IP:port or [IPv6]:port).".to_string()
+    })?;
     if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
         return Err("Refusing unspecified, multicast, or zero-port UDP target.".to_string());
     }
@@ -243,9 +242,7 @@ fn validate_outbound_bulk_tcp_json(packet_json: &str) -> Result<String, String> 
     }
     validate_bulk_tcp_frame_with_type(bytes)
         .map(|(json, _)| json)
-        .ok_or_else(|| {
-            "Bulk TCP packet must be an authenticated file transfer frame.".to_string()
-        })
+        .ok_or_else(|| "Bulk TCP packet must be an authenticated file transfer frame.".to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,7 +308,9 @@ fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, St
 
     if key_path.exists() {
         let sealed = std::fs::read(&key_path).map_err(|e| {
-            format!("Unable to read existing sealed P2P transport key ({e}); existing key preserved.")
+            format!(
+                "Unable to read existing sealed P2P transport key ({e}); existing key preserved."
+            )
         })?;
         let mut raw = vault.unprotect(&sealed).map_err(|e| {
             format!("Unable to unlock sealed P2P transport key via OS vault ({e}); existing key preserved.")
@@ -621,23 +620,18 @@ async fn start_p2p_mesh_with_key(
     mut key_bytes: [u8; 32],
 ) -> Result<String, String> {
     let emitter = app_handle.clone();
-    let res = QuinnTransport::start(
-        &key_bytes,
-        relay_config,
-        reg,
-        move |pkt| {
-            let _ = emitter.emit(
-                "devchat://p2p-packet",
-                IncomingP2pEvent {
-                    packet_json: pkt.packet_json,
-                    sender_endpoint_id: pkt.sender_endpoint_id,
-                    lane: pkt.lane,
-                    path_kind: pkt.path_kind,
-                    source_addr: pkt.source_addr,
-                },
-            );
-        },
-    )
+    let res = QuinnTransport::start(&key_bytes, relay_config, reg, move |pkt| {
+        let _ = emitter.emit(
+            "devchat://p2p-packet",
+            IncomingP2pEvent {
+                packet_json: pkt.packet_json,
+                sender_endpoint_id: pkt.sender_endpoint_id,
+                lane: pkt.lane,
+                path_kind: pkt.path_kind,
+                source_addr: pkt.source_addr,
+            },
+        );
+    })
     .await;
     key_bytes.zeroize();
     match res {
@@ -781,7 +775,9 @@ fn sync_peer_relay_room_members(
     active_member_ids: Vec<String>,
 ) -> Result<(), String> {
     validate_identifier(&room_id, "Room ID")?;
-    state.peer_relay.set_room_members(&room_id, &active_member_ids);
+    state
+        .peer_relay
+        .set_room_members(&room_id, &active_member_ids);
     Ok(())
 }
 
@@ -795,15 +791,17 @@ fn evaluate_peer_relay(
     use devchat_net::{PeerRelayEnvelope, RelayDecision};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let envelope: PeerRelayEnvelope = serde_json::from_str(&envelope_json)
-        .map_err(|e| format!("invalid relay envelope: {e}"))?;
+    let envelope: PeerRelayEnvelope =
+        serde_json::from_str(&envelope_json).map_err(|e| format!("invalid relay envelope: {e}"))?;
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    let decision = state.peer_relay.evaluate_forward(&envelope, &local_peer_id, profile, now_ms);
+    let decision = state
+        .peer_relay
+        .evaluate_forward(&envelope, &local_peer_id, profile, now_ms);
 
     match decision {
         RelayDecision::Forward(forwarded) => {
@@ -1081,9 +1079,8 @@ async fn run_authenticated_cli_bridge(
                                         .and_then(|n| n.to_str())
                                         .unwrap_or("cli-file");
                                     let sanitized = sanitize_windows_filename(raw_name);
-                                    let size = std::fs::metadata(&canonical)
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
+                                    let size =
+                                        std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
                                     let mut req_bytes = [0u8; 16];
                                     rand::thread_rng().fill_bytes(&mut req_bytes);
                                     let request_id = hex::encode(req_bytes);
@@ -1164,13 +1161,14 @@ async fn run_authenticated_cli_bridge(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path = default_db_path();
-    let (p2p_key_opt, p2p_key_copy, initial_vault_error) = match load_or_create_p2p_secret_key(&db_path) {
-        Ok(secret) => {
-            let copy = secret.0;
-            (Some(secret), Some(copy), None)
-        }
-        Err(err) => (None, None, Some(err)),
-    };
+    let (p2p_key_opt, p2p_key_copy, initial_vault_error) =
+        match load_or_create_p2p_secret_key(&db_path) {
+            Ok(secret) => {
+                let copy = secret.0;
+                (Some(secret), Some(copy), None)
+            }
+            Err(err) => (None, None, Some(err)),
+        };
     let store = LocalStore::open(&db_path)
         .map_err(|e| format!("Failed to open protected local database: {e}"));
 
@@ -1191,7 +1189,8 @@ pub fn run() {
     } else {
         ResourceProfile::GoodNetwork
     };
-    let initial_relay_eligible = !is_mobile && matches!(initial_profile, ResourceProfile::GoodNetwork);
+    let initial_relay_eligible =
+        !is_mobile && matches!(initial_profile, ResourceProfile::GoodNetwork);
     let peer_relay = Arc::new(PeerRelayService::new(initial_relay_eligible, is_mobile));
     let connection_registry = Arc::new(ConnectionRegistry::default());
     let reg_setup = Arc::clone(&connection_registry);
@@ -1339,7 +1338,10 @@ mod tests {
         assert!(validate_workspace_payload("").is_err());
         assert!(validate_workspace_payload("[]").is_err());
         assert!(validate_workspace_payload("{not json}").is_err());
-        let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_WORKSPACE_JSON_BYTES + 1));
+        let oversized = format!(
+            r#"{{"pad":"{}"}}"#,
+            "x".repeat(MAX_WORKSPACE_JSON_BYTES + 1)
+        );
         assert!(validate_workspace_payload(&oversized).is_err());
     }
 
@@ -1418,7 +1420,9 @@ mod tests {
         );
         assert!(validate_rendezvous_server_input("rendezvous.devchat.example:8787").is_ok());
         assert!(validate_rendezvous_server_input("no-port").is_err());
-        assert!(validate_rendezvous_server_input("http://rendezvous.devchat.example:8787").is_err());
+        assert!(
+            validate_rendezvous_server_input("http://rendezvous.devchat.example:8787").is_err()
+        );
         assert!(validate_rendezvous_server_input("https://host:8787/path").is_err());
         assert!(validate_rendezvous_server_input("bad\nhost:8787").is_err());
 
@@ -1452,7 +1456,10 @@ mod tests {
         std::fs::write(&key_path, &sentinel).expect("write sentinel sealed key");
 
         let res = load_or_create_p2p_secret_key(&db_path);
-        assert!(res.is_err(), "corrupted key must fail instead of returning ephemeral key");
+        assert!(
+            res.is_err(),
+            "corrupted key must fail instead of returning ephemeral key"
+        );
         assert_eq!(
             std::fs::read(&key_path).expect("sealed key file preserved"),
             sentinel

@@ -1,7 +1,10 @@
 use devchat_core::transport::{AdaptiveNetworkBudget, ResourceProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 pub const MAX_PEER_RELAY_BYTES: usize = 256 * 1024;
 pub const MAX_RELAY_HOP_COUNT: u8 = 1;
@@ -71,7 +74,9 @@ impl PeerRelayService {
 
     pub fn is_eligible(&self, profile: ResourceProfile) -> bool {
         let budget = AdaptiveNetworkBudget::for_profile(profile, self.is_mobile_platform);
-        self.enabled.load(Ordering::Relaxed) && !self.is_mobile_platform && budget.peer_relay_eligible
+        self.enabled.load(Ordering::Relaxed)
+            && !self.is_mobile_platform
+            && budget.peer_relay_eligible
     }
 
     pub fn set_room_members(&self, room_id: &str, active_members: &[String]) {
@@ -106,7 +111,10 @@ impl PeerRelayService {
         // owns the room member keys); the transport-level service still rejects
         // empty or malformed signatures so a relayed frame is never anonymous.
         if envelope.signature_hex.len() != 128
-            || !envelope.signature_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || !envelope
+                .signature_hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
         {
             return RelayDecision::Reject("missing or malformed relay envelope signature");
         }
@@ -129,7 +137,8 @@ impl PeerRelayService {
         }
 
         // Reject plaintext `body` / secret fields explicitly even inside opaque envelope strings.
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&envelope.opaque_payload_json) else {
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&envelope.opaque_payload_json)
+        else {
             return RelayDecision::Reject("malformed inner packet");
         };
         let Some(obj) = parsed.as_object() else {
@@ -154,7 +163,10 @@ impl PeerRelayService {
             return RelayDecision::Reject("sender or target is not an active authorized member");
         }
 
-        let dedup_key = format!("{}:{}:{}", envelope.room_id, envelope.sender_id, envelope.frame_id);
+        let dedup_key = format!(
+            "{}:{}:{}",
+            envelope.room_id, envelope.sender_id, envelope.frame_id
+        );
         if guard.seen_set.contains(&dedup_key) {
             return RelayDecision::Reject("duplicate or looped relay frame");
         }
@@ -211,7 +223,10 @@ mod tests {
     #[test]
     fn permits_single_hop_authorized_desktop_relay_and_blocks_loops_unauthorized_and_mobile() {
         let desktop_relay = PeerRelayService::new(true, false);
-        desktop_relay.set_room_members("room-1", &["alice".into(), "bob".into(), "relay-desktop".into()]);
+        desktop_relay.set_room_members(
+            "room-1",
+            &["alice".into(), "bob".into(), "relay-desktop".into()],
+        );
 
         // Authorized 1-hop succeeds and decrements hop_count to 0 so further forwarding is blocked
         let res = desktop_relay.evaluate_forward(
@@ -225,7 +240,12 @@ mod tests {
                 assert_eq!(out.hop_count, 0);
                 // Re-submitting forwarded 0-hop packet fails loop prevention
                 assert!(matches!(
-                    desktop_relay.evaluate_forward(&out, "relay-desktop", ResourceProfile::GoodNetwork, 1_010),
+                    desktop_relay.evaluate_forward(
+                        &out,
+                        "relay-desktop",
+                        ResourceProfile::GoodNetwork,
+                        1_010
+                    ),
                     RelayDecision::Reject(_)
                 ));
             }
@@ -234,7 +254,12 @@ mod tests {
 
         // Duplicate frame_id rejected
         assert!(matches!(
-            desktop_relay.evaluate_forward(&sample_envelope(), "relay-desktop", ResourceProfile::GoodNetwork, 1_020),
+            desktop_relay.evaluate_forward(
+                &sample_envelope(),
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_020
+            ),
             RelayDecision::Reject("duplicate or looped relay frame")
         ));
 
@@ -243,22 +268,40 @@ mod tests {
         unauth.sender_id = "mallory".into();
         unauth.frame_id = "f-2".into();
         assert!(matches!(
-            desktop_relay.evaluate_forward(&unauth, "relay-desktop", ResourceProfile::GoodNetwork, 1_030),
+            desktop_relay.evaluate_forward(
+                &unauth,
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_030
+            ),
             RelayDecision::Reject(_)
         ));
 
         // Missing or malformed signature is rejected before any forwarding.
         let sig_relay = PeerRelayService::new(true, false);
-        sig_relay.set_room_members("room-1", &["alice".into(), "bob".into(), "relay-desktop".into()]);
+        sig_relay.set_room_members(
+            "room-1",
+            &["alice".into(), "bob".into(), "relay-desktop".into()],
+        );
         let mut unsigned = sample_envelope();
         unsigned.signature_hex.clear();
         assert!(matches!(
-            sig_relay.evaluate_forward(&unsigned, "relay-desktop", ResourceProfile::GoodNetwork, 1_050),
+            sig_relay.evaluate_forward(
+                &unsigned,
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_050
+            ),
             RelayDecision::Reject("missing or malformed relay envelope signature")
         ));
         unsigned.signature_hex = "zz".repeat(64);
         assert!(matches!(
-            sig_relay.evaluate_forward(&unsigned, "relay-desktop", ResourceProfile::GoodNetwork, 1_060),
+            sig_relay.evaluate_forward(
+                &unsigned,
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_060
+            ),
             RelayDecision::Reject("missing or malformed relay envelope signature")
         ));
 
@@ -267,8 +310,104 @@ mod tests {
         mobile_relay.set_room_members("room-1", &["alice".into(), "bob".into()]);
         assert!(!mobile_relay.is_eligible(ResourceProfile::GoodNetwork));
         assert!(matches!(
-            mobile_relay.evaluate_forward(&sample_envelope(), "relay-desktop", ResourceProfile::GoodNetwork, 1_040),
+            mobile_relay.evaluate_forward(
+                &sample_envelope(),
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_040
+            ),
             RelayDecision::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn blocks_oversized_plaintext_bearing_unrouted_and_over_quota_frames() {
+        // Oversized payload
+        let oversize = PeerRelayService::new(true, false);
+        oversize.set_room_members(
+            "room-1",
+            &["alice".into(), "bob".into(), "relay-desktop".into()],
+        );
+        let mut big = sample_envelope();
+        big.frame_id = "f-big".into();
+        big.opaque_payload_json = format!(
+            "{{\"type\":\"data\",\"ciphertextHex\":\"{}\"}}",
+            "a".repeat(MAX_PEER_RELAY_BYTES)
+        );
+        assert!(matches!(
+            oversize.evaluate_forward(&big, "relay-desktop", ResourceProfile::GoodNetwork, 1_000),
+            RelayDecision::Reject("relay payload exceeds size bounds")
+        ));
+
+        // Plaintext body / key material inside the opaque payload is refused
+        let mut plaintext = sample_envelope();
+        plaintext.frame_id = "f-plain".into();
+        plaintext.opaque_payload_json = r#"{"type":"data","message":{"body":"hello"}}"#.into();
+        assert!(matches!(
+            oversize.evaluate_forward(
+                &plaintext,
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_010
+            ),
+            RelayDecision::Reject("plaintext or secret fields cannot traverse peer relay")
+        ));
+        let mut keys = sample_envelope();
+        keys.frame_id = "f-keys".into();
+        keys.opaque_payload_json = r#"{"type":"hello","keys":{}}"#.into();
+        assert!(matches!(
+            oversize.evaluate_forward(&keys, "relay-desktop", ResourceProfile::GoodNetwork, 1_020),
+            RelayDecision::Reject("plaintext or secret fields cannot traverse peer relay")
+        ));
+
+        // Unknown room is refused before any quota is consumed
+        let mut foreign = sample_envelope();
+        foreign.room_id = "room-unknown".into();
+        foreign.frame_id = "f-foreign".into();
+        assert!(matches!(
+            oversize.evaluate_forward(
+                &foreign,
+                "relay-desktop",
+                ResourceProfile::GoodNetwork,
+                1_030
+            ),
+            RelayDecision::Reject("unauthorized room")
+        ));
+
+        // Bandwidth cap: small frames from one sender exceed the per-window budget
+        let mut i = 0u32;
+        let mut quota_hit = false;
+        for _ in 0..64 {
+            let mut frame = sample_envelope();
+            frame.frame_id = format!("f-quota-{i}");
+            i += 1;
+            frame.opaque_payload_json = format!(
+                "{{\"type\":\"data\",\"ciphertextHex\":\"{}\"}}",
+                "b".repeat(16 * 1024)
+            );
+            if matches!(
+                oversize.evaluate_forward(
+                    &frame,
+                    "relay-desktop",
+                    ResourceProfile::GoodNetwork,
+                    2_000
+                ),
+                RelayDecision::Reject("relay bandwidth cap exceeded")
+            ) {
+                quota_hit = true;
+                break;
+            }
+        }
+        assert!(quota_hit, "per-window bandwidth cap must engage");
+
+        // A different sender is not starved by the first sender's quota.
+        let mut other = sample_envelope();
+        other.sender_id = "bob".into();
+        other.target_id = "alice".into();
+        other.frame_id = "f-other".into();
+        assert!(matches!(
+            oversize.evaluate_forward(&other, "relay-desktop", ResourceProfile::GoodNetwork, 2_100),
+            RelayDecision::Forward(_)
         ));
     }
 }

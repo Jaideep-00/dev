@@ -253,6 +253,12 @@ import {
 } from './engine/sync';
 import { forwardMessages, type ForwardingRequest } from './engine/syncHandler';
 import {
+  PeerRelayForwarder,
+  buildRelayReceiptPacket,
+  verifyRelayReceiptPacket,
+  type RelayDisposition,
+} from './engine/peerRelayForwarder';
+import {
   FILE_CHUNK_CONCURRENCY,
   FILE_CHUNK_PIPELINE_LOW_WATER,
   FILE_CHUNK_WINDOW,
@@ -621,6 +627,14 @@ export default function App() {
   const retryingMessagesRef = useRef<Set<string>>(new Set());
   // Per-room lock preventing concurrent member removals / key rotations.
   const removingRoomsRef = useRef<Set<RoomId>>(new Set());
+  // Bounded relay-side forwarding queue: accepted encrypted frames awaiting a
+  // reachable final recipient, with bounded retries. Never a message store.
+  const relayForwarderRef = useRef<PeerRelayForwarder>(new PeerRelayForwarder());
+  // Frames this peer originated via peer relay, for matching relay receipts.
+  const relayedFramesRef = useRef<Map<string, { roomId: RoomId; targetId: AuthorId }>>(new Map());
+  // Throttles coordinated hole-punch dials: one proactive hello per author per
+  // discovery window.
+  const proactiveDialAtByAuthorRef = useRef<Map<AuthorId, number>>(new Map());
   // Serializes async workspace encryption & persistence writes to prevent stale overwrites.
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   // Encrypted LAN file transfer session manager and UI snapshot state.
@@ -1186,6 +1200,7 @@ export default function App() {
       packet: LanWirePacket,
     ): Promise<{ ok: boolean; relayPeerId?: string; error?: string }> => {
       if (!isTauriRuntime()) return { ok: false, error: 'Tauri runtime unavailable' };
+      if (!identity) return { ok: false, error: 'Local identity unavailable' };
       
       // Find eligible relay peers: active desktop members in the same room (not sender, not target)
       const relayCandidates = Object.values(room.members).filter((m) => 
@@ -1237,11 +1252,21 @@ export default function App() {
             packet: relayPacket,
           });
           if (res.ok) {
+            // Track the frame so the relay's signed receipt can be matched to
+            // this origin. Acceptance is NOT delivery: the message stays in
+            // 'sent' until the recipient's authenticated ACK arrives.
+            relayedFramesRef.current.set(unsigned.frameId, {
+              roomId: room.roomId,
+              targetId,
+            });
+            if (relayedFramesRef.current.size > 128) {
+              const oldest = relayedFramesRef.current.keys().next();
+              if (!oldest.done) relayedFramesRef.current.delete(oldest.value);
+            }
             return { ok: true, relayPeerId: relayPeer.id };
           }
-          console.warn(`Peer relay via ${relayPeer.id} failed:`, res.error);
-        } catch (err) {
-          console.warn(`Peer relay via ${relayPeer.id} failed:`, err);
+        } catch {
+          // Try the next relay candidate.
         }
       }
       
@@ -1267,6 +1292,9 @@ export default function App() {
         return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
       }
       const selfId = stateRef.current.identity?.authorId;
+      if (!selfId) {
+        return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
+      }
       const uniqueTargets = Array.from(new Set(targets)).filter(
         (id) => id !== excludePeerId && id !== selfId,
       );
@@ -1334,10 +1362,11 @@ export default function App() {
           } else {
             // Direct P2P failed - try peer relay as fallback
             if (activeRoom) {
-              const relayResult = await sendViaPeerRelay(mesh, activeRoom, selfId!, peerId, packet);
+              const relayResult = await sendViaPeerRelay(mesh, activeRoom, selfId, peerId, packet);
               if (relayResult.ok) {
+                // Relay ACCEPTANCE is tracked separately from delivery:
+                // only the recipient's authenticated ACK establishes delivery.
                 relayed += 1;
-                delivered += 1; // Count as delivered via relay
                 lastPathKind = 'peer_relay';
               } else {
                 if (queuePendingControl(packet, peerId)) pending += 1;
@@ -1382,6 +1411,18 @@ export default function App() {
           transports: {
             broadcastChannel: false,
             nativeP2p: p2pRes.lastPathKind,
+          },
+        };
+      }
+      if (p2pRes.relayed > 0) {
+        // Handed to a peer relay: reported as 'sent' (awaiting the
+        // recipient's ACK), never as delivery.
+        return {
+          ok: true,
+          serializedBytes: lanRes.serializedBytes ?? 0,
+          transports: {
+            broadcastChannel: false,
+            nativeP2p: 'peer_relay',
           },
         };
       }
@@ -1459,6 +1500,7 @@ export default function App() {
       rendezvousRoomCursorRef.current = nextCursor;
 
       const roomTagToRoomId = new Map<string, string>();
+      let proactiveDialsThisRound = 0;
       for (const room of batch) {
         const tag = await deriveBlindedRoomTag(room.roomId);
         roomTagToRoomId.set(tag, room.roomId);
@@ -1473,6 +1515,8 @@ export default function App() {
             nowMs: Date.now(),
           });
           if (upserted.accepted && upserted.candidate) {
+            const isNewDiscovery =
+              !peerP2pEndpointsRef.current[upserted.candidate.authorId];
             peerP2pEndpointsRef.current[upserted.candidate.authorId] = {
               endpointId: upserted.candidate.endpointId,
               ...(upserted.candidate.relayUrl ? { relayUrl: upserted.candidate.relayUrl } : {}),
@@ -1480,6 +1524,41 @@ export default function App() {
                 ? { directAddrs: upserted.candidate.directAddrs }
                 : {}),
             };
+            // Coordinated hole punching: when a room peer is newly discovered,
+            // dial them immediately with an authenticated hello. Their client
+            // dials us the same way on their next discovery round, so both NAT
+            // mappings form inside the same window instead of waiting for user
+            // traffic. Bounded: at most four proactive dials per discovery pass.
+            if (isNewDiscovery && proactiveDialsThisRound < 4) {
+              proactiveDialsThisRound += 1;
+              const lastDial = proactiveDialAtByAuthorRef.current.get(
+                upserted.candidate.authorId,
+              );
+              if (lastDial === undefined || Date.now() - lastDial > 30_000) {
+                proactiveDialAtByAuthorRef.current.set(
+                  upserted.candidate.authorId,
+                  Date.now(),
+                );
+                if (proactiveDialAtByAuthorRef.current.size > 64) {
+                  const oldest = proactiveDialAtByAuthorRef.current.keys().next();
+                  if (!oldest.done) proactiveDialAtByAuthorRef.current.delete(oldest.value);
+                }
+                const dialTargets = activeRooms.some((r) =>
+                  Object.values(r.members).some(
+                    (m) => m.id === upserted.candidate!.authorId && m.status === 'active',
+                  ),
+                )
+                  ? [upserted.candidate.authorId]
+                  : [];
+                if (dialTargets.length > 0) {
+                  void sendControlEverywhere(
+                    meshRef.current,
+                    buildSelfHelloPacket(me, activeRooms),
+                    dialTargets,
+                  );
+                }
+              }
+            }
             void flushPendingControl();
           }
         }
@@ -2376,6 +2455,9 @@ export default function App() {
       if (pkt.type === 'want' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
+        // Removed members must not pull history or refresh their presence.
+        const requester = room.members[pkt.senderId];
+        if (!requester || requester.status !== 'active') return;
         notePeerActivity(room.roomId, pkt.senderId);
         const messages = filterMessagesForSync(room, pkt.senderId, pkt.wants, 64);
         const collabEvents = filterCollabEventsForSync(
@@ -3351,24 +3433,149 @@ export default function App() {
           } catch {
             return; // Drop malformed inner packet
           }
-          // Get P2P hint for the final target
-          const targetHint = getP2pHintForPeer(pkt.targetId);
-          if (!targetHint?.endpointId) {
-            // No hint for target - queue for later delivery
-            queuePendingControl(innerPkt, pkt.targetId);
-            requestPeerHintDiscoveryRef.current();
+          // Register the accepted frame in the bounded forwarding queue
+          // BEFORE attempting delivery, then try the recipient once
+          // immediately. Acceptance is not delivery: the queue retries with
+          // backoff while the recipient is unreachable and fails honestly
+          // when the TTL expires. Every outcome gets a signed receipt.
+          const admission = relayForwarderRef.current.enqueue({
+            frameId: pkt.frameId,
+            roomId: pkt.roomId,
+            epoch: pkt.epoch,
+            innerPacketJson: innerJson,
+            targetId: pkt.targetId,
+            originalSenderId: pkt.senderId,
+          });
+          if (admission === 'duplicate') {
+            // Already queued/forwarded for this frame id: replay attempt.
             return;
           }
-          // Send the inner packet directly to the target via P2P
-          // This bypasses the relay and delivers directly to the recipient
-          await mesh.sendP2p({
-            authorId: pkt.targetId,
-            endpointId: targetHint.endpointId,
-            directAddrs: targetHint.directAddrs,
-            relayUrl: targetHint.relayUrl ?? null,
-            lane: 'control',
-            packet: innerPkt,
+          if (admission === 'rejected') {
+            void (async () => {
+              try {
+                const receipt = await buildRelayReceiptPacket({
+                  relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                  roomId: pkt.roomId,
+                  frameId: pkt.frameId,
+                  originalSenderId: pkt.senderId,
+                  frameTargetId: pkt.targetId,
+                  disposition: 'failed',
+                  reason: 'relay forwarding queue is full',
+                });
+                void sendControlEverywhere(mesh, receipt, [pkt.senderId]);
+              } catch {
+                // Receipt failures must not break the packet loop.
+              }
+            })();
+            return;
+          }
+          void (async () => {
+            let hint = getP2pHintForPeer(pkt.targetId);
+            let deliveredNow = false;
+            if (hint?.endpointId) {
+              const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+              if (directAddrs.length > 0) {
+                try {
+                  const sendRes = await mesh.sendP2p({
+                    authorId: pkt.targetId,
+                    endpointId: hint.endpointId,
+                    relayUrl: hint.relayUrl ?? null,
+                    directAddrs,
+                    lane: 'control',
+                    packet: innerPkt,
+                  });
+                  deliveredNow = sendRes.ok;
+                } catch {
+                  deliveredNow = false;
+                }
+              }
+            }
+            const nowMs = Date.now();
+            const outcome = relayForwarderRef.current.recordAttempt(
+              pkt.frameId,
+              deliveredNow,
+              nowMs,
+            );
+            let disposition: RelayDisposition;
+            let reason: string | undefined;
+            if (outcome.status === 'forwarded') {
+              disposition = 'forwarded';
+            } else if (outcome.status === 'retry') {
+              disposition = 'queued';
+              reason = 'recipient unreachable; queued with bounded retries';
+              requestPeerHintDiscoveryRef.current();
+            } else if (outcome.status === 'failed') {
+              disposition = 'failed';
+              reason = outcome.reason;
+            } else {
+              return;
+            }
+            try {
+              const receipt = await buildRelayReceiptPacket({
+                relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                roomId: pkt.roomId,
+                frameId: pkt.frameId,
+                originalSenderId: pkt.senderId,
+                frameTargetId: pkt.targetId,
+                disposition,
+                reason,
+                nowMs,
+              });
+              void sendControlEverywhere(mesh, receipt, [pkt.senderId]);
+            } catch {
+              // Receipt failures must not crash the packet loop.
+            }
+          })();
+          return;
+        })();
+        return;
+      }
+
+      if (pkt.type === 'relay_receipt' && pkt.targetId === me.authorId) {
+        // Sender side: a relay reports what it actually did with our frame.
+        // This updates diagnostics only; the recipient's authenticated ACK
+        // remains the sole proof of delivery.
+        void (async () => {
+          const room = currentRooms[pkt.roomId];
+          const relayMember = room?.members[pkt.senderId];
+          if (!room || !relayMember?.publicKeyJwk) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          const expected = relayedFramesRef.current.get(pkt.frameId);
+          const verdict = await verifyRelayReceiptPacket({
+            packet: pkt,
+            relayPublicKeyJwk: relayMember.publicKeyJwk as JsonWebKey,
+            expectedRelayId: pkt.senderId,
+            expectedFrameId: pkt.frameId,
+            expectedOriginalSenderId: me.authorId,
           });
+          if (!verdict.ok) {
+            setDiagnostics((d) =>
+              recordDrop(
+                d,
+                verdict.reason === 'invalid_signature' ? 'invalid_signature' : 'duplicate',
+              ),
+            );
+            return;
+          }
+          if (expected && expected.roomId !== pkt.roomId) {
+            setDiagnostics((d) => recordDrop(d, 'wrong_room'));
+            return;
+          }
+          guard.commitReplay(pkt);
+          if (pkt.disposition === 'forwarded') {
+            relayedFramesRef.current.delete(pkt.frameId);
+          }
+          setDiagnostics((d) => ({
+            ...d,
+            relayReceiptsForwarded:
+              (d.relayReceiptsForwarded ?? 0) + (pkt.disposition === 'forwarded' ? 1 : 0),
+            relayReceiptsQueued:
+              (d.relayReceiptsQueued ?? 0) + (pkt.disposition === 'queued' ? 1 : 0),
+            relayReceiptsFailed:
+              (d.relayReceiptsFailed ?? 0) + (pkt.disposition === 'failed' ? 1 : 0),
+          }));
         })();
         return;
       }
@@ -3532,6 +3739,89 @@ export default function App() {
       const currentMesh = meshRef.current;
       const me = stateRef.current.identity;
       if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
+
+      // Relay-side drain: retry queued frames whose backoff elapsed and fail
+      // frames whose TTL expired, each producing a signed receipt for the
+      // original sender. Acceptance still never equals delivery.
+      const forwarder = relayForwarderRef.current;
+      if (forwarder.size > 0) {
+        for (const expired of forwarder.expiredEntries(now)) {
+          forwarder.removeExpired(expired.frameId);
+          void (async () => {
+            try {
+              const receipt = await buildRelayReceiptPacket({
+                relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                roomId: expired.roomId,
+                frameId: expired.frameId,
+                originalSenderId: expired.originalSenderId,
+                frameTargetId: expired.targetId,
+                disposition: 'failed',
+                reason: 'relay forwarding window expired',
+                nowMs: now,
+              });
+              void sendControlEverywhere(currentMesh, receipt, [expired.originalSenderId]);
+            } catch {
+              // Never crash the timer on receipt construction.
+            }
+          })();
+        }
+        for (const entry of forwarder.dueEntries(now)) {
+          void (async () => {
+            const hint = getP2pHintForPeer(entry.targetId);
+            let ok = false;
+            if (hint?.endpointId) {
+              const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+              if (directAddrs.length > 0) {
+                try {
+                  const innerPkt = JSON.parse(entry.innerPacketJson) as LanWirePacket;
+                  const sendRes = await currentMesh.sendP2p({
+                    authorId: entry.targetId,
+                    endpointId: hint.endpointId,
+                    relayUrl: hint.relayUrl ?? null,
+                    directAddrs,
+                    lane: 'control',
+                    packet: innerPkt,
+                  });
+                  ok = sendRes.ok;
+                } catch {
+                  ok = false;
+                }
+              }
+            }
+            const outcome = forwarder.recordAttempt(entry.frameId, ok, now);
+            if (outcome.status === 'unknown') return;
+            const disposition: RelayDisposition =
+              outcome.status === 'forwarded'
+                ? 'forwarded'
+                : outcome.status === 'retry'
+                  ? 'queued'
+                  : 'failed';
+            if (disposition === 'queued') {
+              requestPeerHintDiscoveryRef.current();
+            }
+            try {
+              const receipt = await buildRelayReceiptPacket({
+                relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                roomId: entry.roomId,
+                frameId: entry.frameId,
+                originalSenderId: entry.originalSenderId,
+                frameTargetId: entry.targetId,
+                disposition,
+                reason:
+                  outcome.status === 'failed'
+                    ? outcome.reason
+                    : outcome.status === 'retry'
+                      ? 'recipient unreachable; queued with bounded retries'
+                      : undefined,
+                nowMs: now,
+              });
+              void sendControlEverywhere(currentMesh, receipt, [entry.originalSenderId]);
+            } catch {
+              // Receipt failures must not break the retry loop.
+            }
+          })();
+        }
+      }
 
       const budget = budgetForResourceProfile(stateRef.current.resourceProfile);
       const activeHeartbeatMs = Math.max(HEARTBEAT_INTERVAL_MS, budget.heartbeatIntervalMs);
@@ -5508,6 +5798,8 @@ export default function App() {
         });
         if (res.saved) {
           setComposerNotice(`Saved "${res.fileName}" via destination picker (never auto-opened).`);
+        } else if (res.error) {
+          setComposerNotice(`Could not save "${res.fileName}": ${res.error}`);
         }
       } catch (err) {
         setComposerNotice(

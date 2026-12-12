@@ -9,11 +9,11 @@
  *
  * All other crates (devchat-net, devchat-core, etc.) must NOT depend on iroh.
  */
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey, Signature, Verifier};
-use hex::{encode, decode};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hex::{decode, encode};
 use iroh::SecretKey;
-use zeroize::Zeroize;
 use thiserror::Error;
+use zeroize::Zeroize;
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
@@ -57,18 +57,22 @@ pub fn verify_announcement(
     let verifying_key_bytes = decode(endpoint_id)
         .map_err(|e| IdentityError::InvalidEndpointId(format!("invalid hex: {e}")))?;
     if verifying_key_bytes.len() != 32 {
-        return Err(IdentityError::InvalidEndpointId("endpoint_id must be 32 bytes (64 hex chars)".into()));
+        return Err(IdentityError::InvalidEndpointId(
+            "endpoint_id must be 32 bytes (64 hex chars)".into(),
+        ));
     }
     let verifying_key = VerifyingKey::from_bytes(&verifying_key_bytes.try_into().unwrap())
         .map_err(|e| IdentityError::InvalidEndpointId(format!("invalid key: {e}")))?;
-    
+
     let signature_bytes = decode(signature_hex)
         .map_err(|e| IdentityError::InvalidSignature(format!("invalid hex: {e}")))?;
     if signature_bytes.len() != 64 {
-        return Err(IdentityError::InvalidSignature("signature must be 64 bytes (128 hex chars)".into()));
+        return Err(IdentityError::InvalidSignature(
+            "signature must be 64 bytes (128 hex chars)".into(),
+        ));
     }
     let signature = Signature::from_bytes(&signature_bytes.try_into().unwrap());
-    
+
     Ok(verifying_key.verify(payload.as_bytes(), &signature).is_ok())
 }
 
@@ -114,14 +118,14 @@ mod tests {
         let eid = endpoint_id_from_secret(&secret).unwrap();
         assert_eq!(eid.len(), 64);
         assert!(eid.chars().all(|c| c.is_ascii_hexdigit()));
-        
+
         let payload = "test-payload";
         let sig = sign_announcement(&secret, payload).unwrap();
         assert_eq!(sig.len(), 128);
-        
+
         let ok = verify_announcement(&eid, payload, &sig).unwrap();
         assert!(ok);
-        
+
         // Wrong payload fails
         let ok = verify_announcement(&eid, "wrong", &sig).unwrap();
         assert!(!ok);

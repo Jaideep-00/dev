@@ -54,6 +54,57 @@ For local desktop development or running tests, run `npm run tauri:dev`, `npm te
 - **Rust:** Stable toolchain (`x86_64-pc-windows-msvc`) via `rustup`
 - **Build Tools:** Visual Studio Build Tools 2022 with **Desktop development with C++**
 
+
+## Cross-Network Messaging
+
+DevChat also connects peers on different networks without any DevChat-operated backend:
+
+1. **LAN direct** (preferred): UDP/TCP on the local network.
+2. **Direct P2P over the internet**: QUIC (via Quinn) to STUN-reflexive addresses, when NAT and firewall conditions permit hole punching.
+3. **TURN relay** (optional, user-configured): RFC 5766 TURN over UDP. Configure one or more `turn:host:port?username=...&password=...` URLs in **Security & Diagnostics -> Relay**. Servers are tried in order with bounded timeouts; the allocation is refreshed automatically and re-established after network changes.
+4. **Peer relay** (optional): a one-hop forward through an eligible desktop room member. Relays only ever forward opaque encrypted packets; a signed receipt reports whether the relay forwarded, queued, or failed - it is never treated as delivery. Only the recipient's authenticated acknowledgement marks a message delivered.
+
+### NAT limitations (honest)
+
+- Direct P2P requires NAT/firewall conditions that permit UDP hole punching. Symmetric NATs, carrier-grade NAT, and networks that block UDP between peers will prevent direct connections.
+- When direct paths fail, DevChat falls back to a configured TURN server; without one, cross-network delivery depends on peer relay or stays offline. Messages remain queued locally and retry automatically.
+- LAN discovery needs multicast/broadcast allowed on the Wi-Fi network (many corporate and guest networks block it).
+- The optional rendezvous server is a stateless, content-blind directory: it stores only signed, expiring connection hints and never sees plaintext, keys, or message bodies.
+
+### TURN configuration notes
+
+- URLs use the form `turn:host:port?username=USER&password=PASS` (`turn:` = UDP; `turns:` TLS is not dialed by the current transport).
+- Hostnames are resolved via DNS; IPv4 is preferred, IPv6 literals are accepted.
+- Configure coturn or any RFC 5766-compatible server with the long-term-credential mechanism enabled.
+- Credentials are never logged; relayed candidates are advertised only while an allocation is live.
+
+## Android
+
+The Android app lives in [Jaideep-00/dev_android](https://github.com/Jaideep-00/dev_android) and shares the same TypeScript engine and protocol. Install the signed APK:
+
+1. Build or download `DevChat-Android-Signed.apk`.
+2. Enable *Install unknown apps* for your file manager, install the APK, and grant camera permission for QR invitations.
+3. See `docs/CROSS_NETWORK_P2P_ARCHITECTURE.md` for the Android transport status and known platform limitations (Quinn/NDK).
+
+## Build & test commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm ci` | Install frontend dependencies |
+| `npm run tauri:dev` | Run the desktop app in dev mode |
+| `npm run tauri:build` | Build the Windows installer |
+| `npm test` | Run the frontend/engine test suite (Vitest) |
+| `npm run lint` | TypeScript type check |
+| `cargo test --workspace` | Run all Rust crate tests |
+| `cargo run -p devchat-net --bin devchat-rendezvous -- --bind 0.0.0.0:8443 --tls-cert <pem> --tls-key <pem>` | Run the optional stateless rendezvous directory |
+
+## Known limitations
+
+- Cross-network P2P depends on NAT behavior; some network pairs cannot connect directly even with TURN unavailable.
+- TURN is UDP-only today (`turn:`); `turns:` (TLS) and TCP relay allocations are not implemented.
+- Quinn/QUIC is not yet compiled for Android (requires the Android NDK C toolchain for `ring`); Android currently uses the LAN transport with the shared engine.
+- Physical multi-device verification (two-router WAN, dual-NAT, coturn) has not been performed by the developers in this environment; the automated test suite covers the protocol logic.
+
 ## Documentation
 
 - [Installation, Upgrades & Troubleshooting](docs/INSTALLATION_AND_UPGRADE.md)

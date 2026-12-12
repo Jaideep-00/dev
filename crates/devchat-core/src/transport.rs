@@ -169,9 +169,7 @@ pub fn select_best_path(
         return Some(best.kind);
     };
 
-    let current_still_healthy = candidates
-        .iter()
-        .any(|c| c.kind == curr_kind && c.healthy);
+    let current_still_healthy = candidates.iter().any(|c| c.kind == curr_kind && c.healthy);
 
     if !current_still_healthy {
         return Some(best.kind);
@@ -373,7 +371,10 @@ impl ConnectionRegistry {
         }
 
         let prev_active = map.get(author_id).and_then(|e| e.active_path);
-        let prev_attempts = map.get(author_id).map(|e| e.reconnect_attempts).unwrap_or(0);
+        let prev_attempts = map
+            .get(author_id)
+            .map(|e| e.reconnect_attempts)
+            .unwrap_or(0);
         let chosen = select_best_path(prev_active, candidates, now_ms);
         let next_active = chosen.map(|kind| {
             let switched_at = match prev_active {
@@ -535,13 +536,21 @@ mod tests {
 
         // Relay upgrades immediately to direct once direct arrives
         assert_eq!(
-            select_best_path(Some((TransportPathKind::ExternalRelay, 1_000)), &candidates, 1_200),
+            select_best_path(
+                Some((TransportPathKind::ExternalRelay, 1_000)),
+                &candidates,
+                1_200
+            ),
             Some(TransportPathKind::LanDirect)
         );
 
         // Healthy DirectIpv4 does NOT flap to LanDirect before dwell hysteresis passes
         assert_eq!(
-            select_best_path(Some((TransportPathKind::DirectIpv4, 1_000)), &candidates, 5_000),
+            select_best_path(
+                Some((TransportPathKind::DirectIpv4, 1_000)),
+                &candidates,
+                5_000
+            ),
             Some(TransportPathKind::DirectIpv4)
         );
 

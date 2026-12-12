@@ -565,6 +565,24 @@ export type LanWirePacket =
       opaquePayloadJson: string;
       epoch: Epoch;
       signatureHex: string;
+    }
+  | {
+      type: 'relay_receipt';
+      /** The relay issuing this receipt. */
+      senderId: AuthorId;
+      /** The original sender, who receives the receipt. */
+      targetId: AuthorId;
+      roomId: RoomId;
+      frameId: string;
+      originalSenderId: AuthorId;
+      /** Final recipient the relayed frame was addressed to. */
+      frameTargetId: AuthorId;
+      /** What the relay observed. Never a delivery proof — only an ACK is. */
+      disposition: 'forwarded' | 'queued' | 'failed';
+      reason?: string;
+      timestampMs: number;
+      /** Relay's ECDSA signature over the canonical receipt payload. */
+      signatureHex: string;
     };
 
 const CHANNEL_NAME = 'devchat-lan-v1';
@@ -1401,6 +1419,28 @@ export function validateLanWirePacket(
         pkt.opaquePayloadJson.length > 0 &&
         Number.isSafeInteger(pkt.epoch) &&
         pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'relay_receipt':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.frameId, 200) &&
+        isBoundedNonEmptyString(pkt.originalSenderId, MAX_ID_LENGTH) &&
+        pkt.originalSenderId !== pkt.senderId &&
+        isBoundedNonEmptyString(pkt.frameTargetId, MAX_ID_LENGTH) &&
+        pkt.frameTargetId !== pkt.senderId &&
+        (pkt.disposition === 'forwarded' ||
+          pkt.disposition === 'queued' ||
+          pkt.disposition === 'failed') &&
+        (pkt.reason === undefined ||
+          (typeof pkt.reason === 'string' &&
+            pkt.reason.length > 0 &&
+            pkt.reason.length <= MAX_REASON_LENGTH)) &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     default:

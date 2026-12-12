@@ -2,9 +2,7 @@ use devchat_net::{load_tls_identity_from_pem, RendezvousServerHandle};
 use std::net::SocketAddr;
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 #[tokio::main]
@@ -15,8 +13,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "127.0.0.1:8443".to_string());
     let tls_cert = arg_value(&args, "--tls-cert")
         .or_else(|| std::env::var("DEVCHAT_RENDEZVOUS_TLS_CERT").ok());
-    let tls_key = arg_value(&args, "--tls-key")
-        .or_else(|| std::env::var("DEVCHAT_RENDEZVOUS_TLS_KEY").ok());
+    let tls_key =
+        arg_value(&args, "--tls-key").or_else(|| std::env::var("DEVCHAT_RENDEZVOUS_TLS_KEY").ok());
     let reverse_proxy_http = args.iter().any(|a| a == "--allow-reverse-proxy-http");
 
     let handle = match (tls_cert, tls_key) {

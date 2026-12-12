@@ -70,23 +70,21 @@ pub fn parse_send_args(args: &[String]) -> Result<ParsedSendArgs, CliError> {
     while i < args.len() {
         match args[i].as_str() {
             "--room" | "-r" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::InvalidArgs("--room requires a value.".to_string())
-                })?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::InvalidArgs("--room requires a value.".to_string()))?;
                 room = Some(val.clone());
                 i += 2;
             }
             "--file" | "-f" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::InvalidArgs("--file requires a path.".to_string())
-                })?;
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::InvalidArgs("--file requires a path.".to_string()))?;
                 file = Some(PathBuf::from(val));
                 i += 2;
             }
             other => {
-                return Err(CliError::InvalidArgs(format!(
-                    "Unknown argument: {other}"
-                )));
+                return Err(CliError::InvalidArgs(format!("Unknown argument: {other}")));
             }
         }
     }
@@ -101,9 +99,7 @@ pub fn parse_send_args(args: &[String]) -> Result<ParsedSendArgs, CliError> {
         ));
     }
 
-    let file = file.ok_or_else(|| {
-        CliError::InvalidArgs("--file path is required.".to_string())
-    })?;
+    let file = file.ok_or_else(|| CliError::InvalidArgs("--file path is required.".to_string()))?;
 
     Ok(ParsedSendArgs { room, file })
 }
@@ -128,9 +124,8 @@ pub fn validate_cli_file_path(path: &Path) -> Result<PathBuf, CliError> {
 }
 
 pub fn load_bridge_descriptor(bridge_path: &Path) -> Result<CliBridgeDescriptor, CliError> {
-    let raw = std::fs::read_to_string(bridge_path).map_err(|e| {
-        CliError::DesktopUnavailable(format!("{}: {e}", bridge_path.display()))
-    })?;
+    let raw = std::fs::read_to_string(bridge_path)
+        .map_err(|e| CliError::DesktopUnavailable(format!("{}: {e}", bridge_path.display())))?;
     let desc: CliBridgeDescriptor = serde_json::from_str(&raw)?;
     if desc.port == 0 || desc.token.len() < 32 {
         return Err(CliError::Rejected(
@@ -156,9 +151,11 @@ pub async fn send_file_to_desktop(
     let canonical = validate_cli_file_path(file_path)?;
     let desc = load_bridge_descriptor(bridge_path)?;
 
-    let stream = TcpStream::connect(("127.0.0.1", desc.port)).await.map_err(|e| {
-        CliError::DesktopUnavailable(format!("Cannot reach 127.0.0.1:{}: {e}", desc.port))
-    })?;
+    let stream = TcpStream::connect(("127.0.0.1", desc.port))
+        .await
+        .map_err(|e| {
+            CliError::DesktopUnavailable(format!("Cannot reach 127.0.0.1:{}: {e}", desc.port))
+        })?;
 
     send_file_over_stream(stream, desc.token, room, &canonical).await
 }

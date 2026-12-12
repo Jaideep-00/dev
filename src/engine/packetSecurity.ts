@@ -357,6 +357,7 @@ export class NetworkPacketGuard {
       case 'localhost_share_revoke':
       case 'lab_control':
       case 'peer_relay':
+      case 'relay_receipt':
         return bumpWindow(
           state.control,
           nowMs,
@@ -459,6 +460,13 @@ export class NetworkPacketGuard {
         // Use frameId to deduplicate relayed frames
         return {
           key: `pr:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.frameId}`,
+          ttlMs: 2_000,
+        };
+      case 'relay_receipt':
+        // Receipts are idempotent status reports; a short dedup window stops
+        // floods while still allowing distinct dispositions for one frame.
+        return {
+          key: `rr:${pkt.senderId}:${pkt.frameId}:${pkt.disposition}`,
           ttlMs: 2_000,
         };
       case 'hello':

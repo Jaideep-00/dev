@@ -543,6 +543,15 @@ export function MessageLine({
           <span className="inline-flex items-center gap-1 font-medium" style={{ color: 'var(--danger)' }}>
             <AlertTriangle className="w-3 h-3 shrink-0" />
             <span>Failed to send</span>
+            {msg.deliveryError && (
+              <span
+                className="font-normal"
+                style={{ color: 'var(--muted)' }}
+                title={msg.deliveryError}
+              >
+                · {msg.deliveryError.length > 60 ? `${msg.deliveryError.slice(0, 60)}…` : msg.deliveryError}
+              </span>
+            )}
           </span>
           {onRetryMessage && (
             <button

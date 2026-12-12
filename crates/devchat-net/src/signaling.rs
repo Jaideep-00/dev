@@ -174,11 +174,15 @@ impl SignedPeerAnnouncement {
             return Err(SignalingError::InvalidFormat("invalid authorId"));
         }
         if !is_valid_hex_len(&self.endpoint_id, 32) {
-            return Err(SignalingError::InvalidFormat("endpointId must be 64 hex chars"));
+            return Err(SignalingError::InvalidFormat(
+                "endpointId must be 64 hex chars",
+            ));
         }
         if let Some(ref relay) = self.relay_url {
             if !validate_https_relay_url(relay) {
-                return Err(SignalingError::InvalidFormat("relayUrl must be clean https URL"));
+                return Err(SignalingError::InvalidFormat(
+                    "relayUrl must be clean https URL",
+                ));
             }
         }
         if let Some(ref relayed) = self.relayed_addr {
@@ -186,7 +190,9 @@ impl SignedPeerAnnouncement {
                 .parse()
                 .map_err(|_| SignalingError::InvalidFormat("malformed relayedAddr"))?;
             if !crate::p2p::validate_external_direct_addr(parsed) {
-                return Err(SignalingError::InvalidFormat("unusable relayedAddr IP/port"));
+                return Err(SignalingError::InvalidFormat(
+                    "unusable relayedAddr IP/port",
+                ));
             }
         }
         if self.direct_addrs.len() > MAX_DIRECT_ADDRS {
@@ -208,11 +214,16 @@ impl SignedPeerAnnouncement {
                 return Err(SignalingError::InvalidFormat("invalid blinded roomTag"));
             }
         }
-        if self.nonce.is_empty() || self.nonce.len() > 64 || self.nonce.chars().any(|c| c.is_control()) {
+        if self.nonce.is_empty()
+            || self.nonce.len() > 64
+            || self.nonce.chars().any(|c| c.is_control())
+        {
             return Err(SignalingError::InvalidFormat("invalid nonce"));
         }
         let ttl = self.expires_at_ms.saturating_sub(self.issued_at_ms);
-        if self.expires_at_ms <= self.issued_at_ms || !(MIN_SIGNALING_TTL_MS..=MAX_SIGNALING_TTL_MS).contains(&ttl) {
+        if self.expires_at_ms <= self.issued_at_ms
+            || !(MIN_SIGNALING_TTL_MS..=MAX_SIGNALING_TTL_MS).contains(&ttl)
+        {
             return Err(SignalingError::InvalidFormat("TTL out of bounds"));
         }
         Ok(())
@@ -223,15 +234,19 @@ impl SignedPeerAnnouncement {
         if !is_valid_hex_len(&self.signature_hex, 64) {
             return Err(SignalingError::InvalidSignature);
         }
-        if self.expires_at_ms <= now_ms || self.issued_at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+        if self.expires_at_ms <= now_ms
+            || self.issued_at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW_MS)
+        {
             return Err(SignalingError::ExpiredOrSkewed);
         }
-        let pub_vec = hex::decode(&self.endpoint_id).map_err(|_| SignalingError::InvalidSignature)?;
+        let pub_vec =
+            hex::decode(&self.endpoint_id).map_err(|_| SignalingError::InvalidSignature)?;
         let pub_arr: [u8; 32] = pub_vec
             .as_slice()
             .try_into()
             .map_err(|_| SignalingError::InvalidSignature)?;
-        let sig_vec = hex::decode(&self.signature_hex).map_err(|_| SignalingError::InvalidSignature)?;
+        let sig_vec =
+            hex::decode(&self.signature_hex).map_err(|_| SignalingError::InvalidSignature)?;
         let sig_arr: [u8; 64] = sig_vec
             .as_slice()
             .try_into()
@@ -261,7 +276,8 @@ impl RendezvousDirectory {
 
     pub fn evict_expired(&mut self, now_ms: u64) {
         self.entries.retain(|_, ann| ann.expires_at_ms > now_ms);
-        self.seen_nonces.retain(|_, expires_at| *expires_at > now_ms);
+        self.seen_nonces
+            .retain(|_, expires_at| *expires_at > now_ms);
         if self.seen_nonces.len() > MAX_DIRECTORY_PEERS * 4 {
             while self.seen_nonces.len() > MAX_DIRECTORY_PEERS * 4 {
                 if let Some(oldest_key) = self
@@ -278,7 +294,11 @@ impl RendezvousDirectory {
         }
     }
 
-    pub fn upsert(&mut self, ann: SignedPeerAnnouncement, now_ms: u64) -> Result<(), SignalingError> {
+    pub fn upsert(
+        &mut self,
+        ann: SignedPeerAnnouncement,
+        now_ms: u64,
+    ) -> Result<(), SignalingError> {
         ann.verify(now_ms)?;
         self.evict_expired(now_ms);
 
@@ -293,7 +313,8 @@ impl RendezvousDirectory {
             }
         }
 
-        if self.entries.len() >= MAX_DIRECTORY_PEERS && !self.entries.contains_key(&ann.endpoint_id) {
+        if self.entries.len() >= MAX_DIRECTORY_PEERS && !self.entries.contains_key(&ann.endpoint_id)
+        {
             if let Some(oldest) = self
                 .entries
                 .iter()
@@ -331,11 +352,7 @@ impl RendezvousDirectory {
             .cloned()
     }
 
-    pub fn lookup_room_tag(
-        &mut self,
-        room_tag: &str,
-        now_ms: u64,
-    ) -> Vec<SignedPeerAnnouncement> {
+    pub fn lookup_room_tag(&mut self, room_tag: &str, now_ms: u64) -> Vec<SignedPeerAnnouncement> {
         self.evict_expired(now_ms);
         if !is_valid_room_tag(room_tag) {
             return Vec::new();
@@ -393,30 +410,40 @@ impl RendezvousEndpoint {
 pub fn parse_rendezvous_endpoint(raw: &str) -> Result<RendezvousEndpoint, SignalingError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 255 {
-        return Err(SignalingError::InvalidFormat("rendezvous endpoint length out of bounds"));
+        return Err(SignalingError::InvalidFormat(
+            "rendezvous endpoint length out of bounds",
+        ));
     }
     if trimmed
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\'))
     {
-        return Err(SignalingError::InvalidFormat("rendezvous endpoint contains forbidden characters"));
+        return Err(SignalingError::InvalidFormat(
+            "rendezvous endpoint contains forbidden characters",
+        ));
     }
 
     let (without_scheme, had_https) = if let Some(rest) = trimmed.strip_prefix("https://") {
         (rest.trim_end_matches('/'), true)
     } else if trimmed.contains("://") {
-        return Err(SignalingError::InvalidFormat("only https:// or host:port TLS rendezvous endpoints are supported"));
+        return Err(SignalingError::InvalidFormat(
+            "only https:// or host:port TLS rendezvous endpoints are supported",
+        ));
     } else {
         (trimmed, false)
     };
 
     if without_scheme.is_empty() || without_scheme.contains('/') {
-        return Err(SignalingError::InvalidFormat("rendezvous endpoint must not include a URL path"));
+        return Err(SignalingError::InvalidFormat(
+            "rendezvous endpoint must not include a URL path",
+        ));
     }
 
     let (host, port) = if let Some(after_open) = without_scheme.strip_prefix('[') {
         let Some(close_idx) = after_open.find(']') else {
-            return Err(SignalingError::InvalidFormat("unclosed IPv6 bracket in rendezvous endpoint"));
+            return Err(SignalingError::InvalidFormat(
+                "unclosed IPv6 bracket in rendezvous endpoint",
+            ));
         };
         let ip_part = &after_open[..close_idx];
         let rest = &after_open[close_idx + 1..];
@@ -424,7 +451,9 @@ pub fn parse_rendezvous_endpoint(raw: &str) -> Result<RendezvousEndpoint, Signal
             if had_https {
                 443
             } else {
-                return Err(SignalingError::InvalidFormat("rendezvous endpoint requires explicit port or https:// scheme"));
+                return Err(SignalingError::InvalidFormat(
+                    "rendezvous endpoint requires explicit port or https:// scheme",
+                ));
             }
         } else if let Some(port_str) = rest.strip_prefix(':') {
             port_str
@@ -433,12 +462,16 @@ pub fn parse_rendezvous_endpoint(raw: &str) -> Result<RendezvousEndpoint, Signal
                 .filter(|&p| p > 0)
                 .ok_or(SignalingError::InvalidFormat("invalid rendezvous port"))?
         } else {
-            return Err(SignalingError::InvalidFormat("malformed IPv6 rendezvous endpoint"));
+            return Err(SignalingError::InvalidFormat(
+                "malformed IPv6 rendezvous endpoint",
+            ));
         };
         (ip_part.to_string(), port)
     } else if let Some((h, p_str)) = without_scheme.rsplit_once(':') {
         if h.contains(':') {
-            return Err(SignalingError::InvalidFormat("unbracketed IPv6 host in rendezvous endpoint"));
+            return Err(SignalingError::InvalidFormat(
+                "unbracketed IPv6 host in rendezvous endpoint",
+            ));
         }
         let port = p_str
             .parse::<u16>()
@@ -449,7 +482,9 @@ pub fn parse_rendezvous_endpoint(raw: &str) -> Result<RendezvousEndpoint, Signal
     } else if had_https {
         (without_scheme.to_string(), 443)
     } else {
-        return Err(SignalingError::InvalidFormat("rendezvous endpoint requires host:port or https://host"));
+        return Err(SignalingError::InvalidFormat(
+            "rendezvous endpoint requires host:port or https://host",
+        ));
     };
 
     if host.is_empty() {
@@ -457,7 +492,9 @@ pub fn parse_rendezvous_endpoint(raw: &str) -> Result<RendezvousEndpoint, Signal
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if ip.is_unspecified() || ip.is_multicast() {
-            return Err(SignalingError::InvalidFormat("unspecified or multicast rendezvous IP rejected"));
+            return Err(SignalingError::InvalidFormat(
+                "unspecified or multicast rendezvous IP rejected",
+            ));
         }
     }
     ServerName::try_from(host.as_str())
@@ -497,9 +534,9 @@ pub fn build_root_store_with_custom_ca(
             let cert = cert_res.map_err(|e| {
                 SignalingError::Protocol(format!("invalid custom root CA PEM certificate: {e}"))
             })?;
-            store
-                .add(cert)
-                .map_err(|e| SignalingError::Protocol(format!("rejected custom root CA cert: {e}")))?;
+            store.add(cert).map_err(|e| {
+                SignalingError::Protocol(format!("rejected custom root CA cert: {e}"))
+            })?;
             added += 1;
         }
         if added == 0 {
@@ -520,7 +557,9 @@ pub fn load_tls_identity_from_pem(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| SignalingError::Protocol(format!("invalid TLS certificate PEM: {e}")))?;
     if certs.is_empty() {
-        return Err(SignalingError::Protocol("no certificates found in TLS PEM".into()));
+        return Err(SignalingError::Protocol(
+            "no certificates found in TLS PEM".into(),
+        ));
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| SignalingError::Protocol(format!("invalid TLS private key PEM: {e}")))?;
@@ -562,11 +601,13 @@ impl RendezvousServerHandle {
         private_key: PrivateKeyDer<'static>,
     ) -> Result<Self, SignalingError> {
         let server_cfg = ServerConfig::builder_with_provider(signaling_crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| SignalingError::Protocol(format!("TLS server version config failed: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|e| SignalingError::Protocol(format!("TLS server cert setup failed: {e}")))?;
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| {
+                SignalingError::Protocol(format!("TLS server version config failed: {e}"))
+            })?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, private_key)
+            .map_err(|e| SignalingError::Protocol(format!("TLS server cert setup failed: {e}")))?;
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
         let listener = TcpListener::bind(bind_addr).await?;
@@ -700,7 +741,12 @@ where
                 || raw_val.get("privateKeyJwk").is_some()
                 || raw_val.get("keys").is_some()
             {
-                write_http_json(inner, 400, r#"{"error":"forbidden message or secret field"}"#).await?;
+                write_http_json(
+                    inner,
+                    400,
+                    r#"{"error":"forbidden message or secret field"}"#,
+                )
+                .await?;
                 return Ok(());
             }
             let Ok(ann) = serde_json::from_value::<SignedPeerAnnouncement>(raw_val) else {
@@ -723,7 +769,9 @@ where
                     let json = serde_json::to_string(&ann).unwrap_or_else(|_| "{}".to_string());
                     write_http_json(inner, 200, &json).await?;
                 }
-                None => write_http_json(inner, 404, r#"{"error":"peer offline or expired"}"#).await?,
+                None => {
+                    write_http_json(inner, 404, r#"{"error":"peer offline or expired"}"#).await?
+                }
             }
         }
         ("GET", p) if p.starts_with("/v1/room/") => {
@@ -737,7 +785,11 @@ where
     Ok(())
 }
 
-async fn write_http_json<S>(stream: &mut S, status: u16, json_body: &str) -> Result<(), SignalingError>
+async fn write_http_json<S>(
+    stream: &mut S,
+    status: u16,
+    json_body: &str,
+) -> Result<(), SignalingError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -805,11 +857,16 @@ impl RendezvousClient {
     }
 
     pub async fn announce(&self, ann: &SignedPeerAnnouncement) -> Result<(), SignalingError> {
-        let body = serde_json::to_string(ann).map_err(|e| SignalingError::Protocol(e.to_string()))?;
+        let body =
+            serde_json::to_string(ann).map_err(|e| SignalingError::Protocol(e.to_string()))?;
         if body.len() > MAX_SIGNALING_HTTP_BYTES {
-            return Err(SignalingError::InvalidFormat("announcement exceeds size limit"));
+            return Err(SignalingError::InvalidFormat(
+                "announcement exceeds size limit",
+            ));
         }
-        let (status, _, _) = self.request_with_meta("PUT", "/v1/announce", Some(&body)).await?;
+        let (status, _, _) = self
+            .request_with_meta("PUT", "/v1/announce", Some(&body))
+            .await?;
         if status == 200 {
             Ok(())
         } else {
@@ -890,13 +947,16 @@ impl RendezvousClient {
     ) -> Result<(u16, String, Option<rustls::ProtocolVersion>), SignalingError> {
         let payload = body.unwrap_or("");
         if payload.len() > MAX_SIGNALING_HTTP_BYTES {
-            return Err(SignalingError::Protocol("outbound rendezvous payload too large".into()));
+            return Err(SignalingError::Protocol(
+                "outbound rendezvous payload too large".into(),
+            ));
         }
 
         let target_sock = self.resolve_target_socket().await?;
-        let tcp_stream = tokio::time::timeout(SIGNALING_CONNECT_TIMEOUT, TcpStream::connect(target_sock))
-            .await
-            .map_err(|_| SignalingError::Protocol("rendezvous TCP connect timeout".into()))??;
+        let tcp_stream =
+            tokio::time::timeout(SIGNALING_CONNECT_TIMEOUT, TcpStream::connect(target_sock))
+                .await
+                .map_err(|_| SignalingError::Protocol("rendezvous TCP connect timeout".into()))??;
 
         let server_name = ServerName::try_from(self.endpoint.host.clone())
             .map_err(|_| SignalingError::InvalidFormat("invalid rendezvous TLS server name"))?;
@@ -906,7 +966,9 @@ impl RendezvousClient {
         )
         .await
         .map_err(|_| SignalingError::Protocol("rendezvous TLS handshake timeout".into()))?
-        .map_err(|e| SignalingError::Protocol(format!("rendezvous TLS verification failed: {e}")))?;
+        .map_err(|e| {
+            SignalingError::Protocol(format!("rendezvous TLS verification failed: {e}"))
+        })?;
 
         let negotiated_version = tls_stream.get_ref().1.protocol_version();
         let host_header = self.endpoint.host_header();
@@ -952,7 +1014,9 @@ impl RendezvousClient {
             .ok_or_else(|| SignalingError::Protocol("malformed HTTP response".into()))?;
         let status_line = head.lines().next().unwrap_or("");
         if !status_line.starts_with("HTTP/1.") {
-            return Err(SignalingError::Protocol("invalid HTTP response version".into()));
+            return Err(SignalingError::Protocol(
+                "invalid HTTP response version".into(),
+            ));
         }
         let status = status_line
             .split_whitespace()
@@ -1062,7 +1126,9 @@ mod tests {
 
         // Offline / unknown peer returns None and expiry evicts stale entries
         assert!(dir.lookup_endpoint(&"ff".repeat(32), now + 500).is_none());
-        assert!(dir.lookup_endpoint(&ann.endpoint_id, now + 61_000).is_none());
+        assert!(dir
+            .lookup_endpoint(&ann.endpoint_id, now + 61_000)
+            .is_none());
         assert_eq!(dir.active_count(now + 61_000), 0);
     }
 
@@ -1107,7 +1173,10 @@ mod tests {
             "0.0.0.0:8443",
             "bad\nhost:8443",
         ] {
-            assert!(parse_rendezvous_endpoint(bad).is_err(), "expected error for {bad}");
+            assert!(
+                parse_rendezvous_endpoint(bad).is_err(),
+                "expected error for {bad}"
+            );
         }
     }
 
@@ -1240,11 +1309,11 @@ mod tests {
     async fn rendezvous_tls_rejects_oversized_and_malformed_responses() {
         let (cert_der, key_der) = build_test_tls_cert("rendezvous.devchat.test", false);
         let server_cfg = ServerConfig::builder_with_provider(signaling_crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1358,10 +1427,9 @@ mod tests {
 
     #[tokio::test]
     async fn custom_ca_pem_accepts_trusted_root_and_rejects_malformed_pem() {
-        let certified = rcgen::generate_simple_self_signed(vec![
-            "rendezvous.devchat.test".to_string(),
-        ])
-        .unwrap();
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["rendezvous.devchat.test".to_string()])
+                .unwrap();
         let cert_pem = certified.cert.pem();
         let key_pem = certified.signing_key.serialize_pem();
         let (cert_chain, private_key) =
@@ -1371,7 +1439,10 @@ mod tests {
             .await
             .unwrap();
         let client_trusted = RendezvousClient::from_endpoint_with_ca(
-            &format!("https://rendezvous.devchat.test:{}", server.local_addr.port()),
+            &format!(
+                "https://rendezvous.devchat.test:{}",
+                server.local_addr.port()
+            ),
             Some(&cert_pem),
         );
         // Should construct successfully with valid PEM and reject malformed/oversized inputs.

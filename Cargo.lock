@@ -1360,6 +1360,7 @@ dependencies = [
 name = "devchat-core"
 version = "1.0.0"
 dependencies = [
+ "if-addrs",
  "rand 0.8.8",
  "serde",
 ]

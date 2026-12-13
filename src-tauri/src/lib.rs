@@ -367,14 +367,14 @@ fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, St
 
 fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
     if cfg.mode == RelayConfigMode::Custom && cfg.custom_relay_urls.is_empty() {
-        return Err("Custom relay mode requires at least one valid HTTPS relay URL.".to_string());
+        return Err("Custom relay mode requires at least one valid TURN or HTTPS relay URL.".to_string());
     }
     if cfg.custom_relay_urls.len() > 8 {
         return Err("Too many custom relay URLs (max 8).".to_string());
     }
     for url in &cfg.custom_relay_urls {
-        if !devchat_net::signaling::validate_https_relay_url(url.trim()) {
-            return Err(format!("Invalid HTTPS relay URL: {url}"));
+        if !devchat_net::signaling::validate_relay_config_url(url.trim()) {
+            return Err(format!("Invalid relay URL (expected turn:host:port?username=...&password=... or https://...): {url}"));
         }
     }
     Ok(())
@@ -693,6 +693,7 @@ async fn connect_and_send_p2p_packet(
     endpoint_id: String,
     direct_addrs: Vec<String>,
     relay_url: Option<String>,
+    relayed_addr: Option<String>,
     lane: TrafficLane,
     packet_json: String,
 ) -> Result<TransportPathKind, String> {
@@ -707,8 +708,15 @@ async fn connect_and_send_p2p_packet(
         .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
         .collect();
     let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
-    let addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
+    let mut addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
         .map_err(|e| e.to_string())?;
+    if let Some(raw_relayed) = relayed_addr {
+        if let Ok(sa) = raw_relayed.trim().parse::<SocketAddr>() {
+            if devchat_net::validate_external_direct_addr(sa) {
+                addr.relayed_addr = Some(sa);
+            }
+        }
+    }
     let guard = state.p2p_mesh.read().await;
     if let Some(handle) = guard.as_ref() {
         handle
@@ -900,12 +908,16 @@ async fn announce_rendezvous(
     validate_identifier(&author_id, "Author ID")?;
     let client = RendezvousClient::from_endpoint_with_ca(&server_addr, custom_ca_pem.as_deref())
         .map_err(|e| e.to_string())?;
-    let (live_addrs, live_relays) = {
+    let (live_addrs, live_relays, live_relayed_addr) = {
         let guard = state.p2p_mesh.read().await;
         if let Some(handle) = guard.as_ref() {
-            (handle.local_direct_addrs(), handle.local_relay_urls())
+            (
+                handle.local_direct_addrs(),
+                handle.local_relay_urls(),
+                handle.local_relayed_addr(),
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None)
         }
     };
     let combined_raw: Vec<SocketAddr> = direct_addrs
@@ -923,10 +935,13 @@ async fn announce_rendezvous(
             RelayConfigMode::Disabled => None,
             RelayConfigMode::Custom => cfg
                 .custom_relay_urls
-                .first()
+                .iter()
+                .find(|u| u.trim().starts_with("https://"))
                 .cloned()
-                .or_else(|| live_relays.into_iter().next()),
-            RelayConfigMode::DefaultPublic => live_relays.into_iter().next(),
+                .or_else(|| live_relays.into_iter().find(|u| u.starts_with("https://"))),
+            RelayConfigMode::DefaultPublic => live_relays
+                .into_iter()
+                .find(|u| u.starts_with("https://")),
         }
     };
     let mut p2p_seed = copy_unlocked_p2p_secret(&state)?;
@@ -938,7 +953,7 @@ async fn announce_rendezvous(
         &p2p_seed,
         author_id,
         relay_url,
-        None,
+        live_relayed_addr,
         sanitized_addrs,
         room_tags.into_iter().take(16).collect(),
         issued_at,
@@ -1439,6 +1454,20 @@ mod tests {
             insecure_skip_relay_cert_verify: false,
         })
         .is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![
+                "turn:turn.example.com:3478?username=alice&password=secret".to_string()
+            ],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec!["turn:alice:secret@turn.example.com:3478".to_string()],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_err());
     }
 
     #[test]

@@ -129,6 +129,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
       localNextSeq: 1,
     };
 
+    // Clone initial A+B state for B (same Epoch 1)
     let roomB: RoomData = {
       ...roomA,
       members: {
@@ -140,6 +141,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
       localNextSeq: 1,
     };
 
+    // Step 3: A and B exchange messages before B disconnects
     const msgA1 = await createSignedTextMsg(roomA, a, 1, 'Hello B from A', NOW + 1000, 'sent');
     roomA = storeLocalMessage(roomA, msgA1);
     const msgB1 = await createSignedTextMsg(roomB, b, 1, 'Hi A from B', NOW + 2000, 'sent');
@@ -148,6 +150,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     roomB = ingestMessage(roomB, INITIAL_DIAGNOSTICS, msgA1, await verifyMessage(a.publicKeyJwk, msgA1, msgA1.signatureHex), true).room;
     roomA = ingestMessage(roomA, INITIAL_DIAGNOSTICS, msgB1, await verifyMessage(b.publicKeyJwk, msgB1, msgB1.signatureHex), true).room;
 
+    // Step 4-5: B disconnects; A accepts C while B is offline (room remains Epoch 1!)
     const memberC = makeMember(c, 'member');
     const joinNoticeC = await buildMemberJoinedPacket({
       room: roomA,
@@ -161,6 +164,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
       memberAnnouncements: { ...(roomA.memberAnnouncements ?? {}), [c.authorId]: joinNoticeC },
     };
 
+    // Step 6: A and C exchange messages while B is offline
     const msgC1 = await createSignedTextMsg(roomA, c, 1, 'Hey A, first message from C', NOW + 3000, 'sent');
     const msgA2 = await createSignedTextMsg(roomA, a, 2, 'Welcome C!', NOW + 4000, 'sent');
     const msgC2 = await createSignedTextMsg(roomA, c, 2, 'Thanks A, hope B sees this later', NOW + 5000, 'sent');
@@ -168,8 +172,11 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     roomA = storeLocalMessage(roomA, msgA2);
     roomA = storeLocalMessage(roomA, msgC2);
 
+    // Confirm B does not know C yet
     expect(roomB.members[c.authorId]).toBeUndefined();
 
+    // Step 7: B reconnects at Epoch 1. Even with peerEpoch === 1 === roomA.currentEpoch,
+    // A's catch-up & roster_sync MUST advertise C to B!
     const catchUp = getCatchUpPacketsForPeer(roomA, b.authorId, roomB.currentEpoch);
     expect(catchUp).toHaveLength(1);
     expect(catchUp[0].type).toBe('member_joined');
@@ -177,6 +184,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     const verifiedMemberC = await verifyMemberJoined({ room: roomB, packet: catchUp[0] });
     expect(verifiedMemberC.id).toBe(c.authorId);
 
+    // Also verify signed roster_sync
     const rosterPkt = await createRosterSyncPacket({ senderIdentity: a, room: roomA });
     expect(validateLanWirePacket(rosterPkt)).toBe(true);
     const verifiedRoster = await verifyRosterSyncPacket({ room: roomB, packet: rosterPkt });
@@ -185,6 +193,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     roomB = appliedRoster.room;
     expect(roomB.members[c.authorId]?.status).toBe('active');
 
+    // Step 8: B exchanges have/want with A and pulls ONLY missing messages (A:2, C:1, C:2)
     const haveFromA = buildHaveSummary(roomA);
     const wantsB = computeWants(roomB.logs, haveFromA, 32);
     expect(wantsB).toEqual([
@@ -195,6 +204,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     const toForward = filterMessagesForSync(roomA, b.authorId, wantsB, 64);
     expect(toForward.map((m) => m.id)).toEqual([msgA2.id, msgC1.id, msgC2.id]);
 
+    // A forwards C's (and A's) messages via forwardMessages() preserving original authorId + signature
     const sentPackets: LanWirePacket[] = [];
     const fwdResult = await forwardMessages(
       roomA,
@@ -211,9 +221,11 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     );
     expect(fwdResult).toEqual({ forwarded: 3, failed: 0 });
 
+    // B ingests all forwarded packets cleanly
     for (const pkt of sentPackets) {
       expect(pkt.type).toBe('data');
       if (pkt.type !== 'data') continue;
+      // Forwarder is A, original author for C:1 & C:2 is C!
       expect(pkt.senderId).toBe(a.authorId);
       const authorMember = roomB.members[pkt.message.authorId];
       expect(authorMember?.publicKeyJwk).toBeDefined();
@@ -228,6 +240,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
       expect(ingest.accepted).toBe(true);
       roomB = ingest.room;
 
+      // Signed ACK back to original author
       const ack = await buildMessageAckPacket({
         roomId: roomB.roomId,
         targetId: localMsg.authorId,
@@ -242,6 +255,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
       }
     }
 
+    // Verify B has all 5 messages in exact order, without duplicates
     const orderedBodies = getOrderedMessages(roomB).map((m) => `${m.authorName}:${m.sequence}:${m.body}`);
     expect(orderedBodies).toEqual([
       'Alice A:1:Hello B from A',
@@ -251,6 +265,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
       'Carol C:2:Thanks A, hope B sees this later',
     ]);
 
+    // Re-ingesting a duplicate C:1 must be rejected as duplicate without changing state
     const dupRes = ingestMessage(roomB, INITIAL_DIAGNOSTICS, roomB.messages[msgC1.id], true, true);
     expect(dupRes.accepted).toBe(false);
     expect(dupRes.dropReason).toBe('duplicate');
@@ -301,6 +316,7 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     }
     expect(room.messages[m1.id].deliveryStatus).toBe('failed');
 
+    // Simulate restart + reconnect recovery
     const restarted = reconcileWorkspaceOnRestart({ rooms: { [room.roomId]: room } }, a.authorId, NOW + 90_000);
     expect(restarted.preservedFailedCount).toBe(1);
     const requeued = requeueUnackedMessagesOnReconnect(
@@ -313,6 +329,8 @@ describe('Offline synchronization (A/B/C scenario & durable outbox)', () => {
     expect(requeued.room.messages[m1.id].retryCount).toBe(0);
     expect(getMessagesDueForRetry(requeued.room, a.authorId, NOW + 91_000).map((m) => m.id)).toEqual([m1.id]);
 
+    // Forged roster_sync from B trying to inject/tamper fails signature verification,
+    // and valid roster_sync from A never resurrects removed member C
     const validRoster = await createRosterSyncPacket({ senderIdentity: a, room });
     const tamperedRoster = { ...validRoster, epoch: 2 };
     await expect(verifyRosterSyncPacket({ room, packet: tamperedRoster })).rejects.toThrow();

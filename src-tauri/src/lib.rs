@@ -142,6 +142,34 @@ impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
     }
 }
 
+fn flush_verifier_events_to_app(
+    app_handle: &tauri::AppHandle,
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    transient_events: Vec<VerifiedEvent>,
+) {
+    for evt in transient_events {
+        let _ = app_handle.emit("devchat://verified-event", evt);
+    }
+    const MAX_FLUSH_PER_PASS: usize = 256;
+    for _ in 0..MAX_FLUSH_PER_PASS {
+        let next = {
+            let Ok(mut guard) = verifier.lock() else {
+                break;
+            };
+            guard.queue.pop_one()
+        };
+        let Some((peer_id, byte_len, evt)) = next else {
+            break;
+        };
+        if app_handle.emit("devchat://verified-event", &evt).is_err() {
+            if let Ok(mut guard) = verifier.lock() {
+                guard.queue.requeue_front(&peer_id, byte_len, evt);
+            }
+            break;
+        }
+    }
+}
+
 fn process_inbound_with_verifier(
     app_handle: &tauri::AppHandle,
     verifier: &Arc<Mutex<IncomingVerifier>>,
@@ -150,20 +178,17 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    let mut events_to_emit: Vec<VerifiedEvent> = Vec::new();
+    let mut transient_events: Vec<VerifiedEvent> = Vec::new();
     if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
         match immediate {
             VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. } => {
-                events_to_emit.push(immediate);
+                transient_events.push(immediate);
             }
             _ => {}
         }
-        events_to_emit.extend(guard.queue.pop_batch(32));
     }
-    for evt in events_to_emit {
-        let _ = app_handle.emit("devchat://verified-event", evt);
-    }
+    flush_verifier_events_to_app(app_handle, verifier, transient_events);
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -721,17 +746,27 @@ fn sync_verifier_rooms(
     rooms: Vec<VerifierRoomSnapshot>,
 ) -> Result<(), String> {
     let backend = StoreBackedReplaySpool(&state.store);
-    let now_ms = unix_now_ms().max(0) as u64;
-    let mut events: Vec<VerifiedEvent> = Vec::new();
+    let mut transient_events: Vec<VerifiedEvent> = Vec::new();
     if let Ok(mut guard) = state.verifier.lock() {
         guard.sync_rooms(rooms);
-        events.extend(guard.drain_reverified_unknown(None, now_ms, &backend));
-        events.extend(guard.queue.pop_batch(64));
+        let drained = guard.drain_reverified_unknown(None, unix_now_ms() as u64, &backend);
+        for evt in drained {
+            if matches!(evt, VerifiedEvent::Rejected { .. } | VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                transient_events.push(evt);
+            }
+        }
     }
-    for evt in events {
-        let _ = app.emit("devchat://verified-event", evt);
-    }
+    flush_verifier_events_to_app(&app, &state.verifier, transient_events);
     Ok(())
+}
+
+#[tauri::command]
+fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent>, String> {
+    let mut guard = state
+        .verifier
+        .lock()
+        .map_err(|_| "Verifier lock error.".to_string())?;
+    Ok(guard.queue.pop_batch(256))
 }
 
 #[tauri::command]
@@ -1631,6 +1666,7 @@ pub fn run() {
             save_workspace,
             clear_workspace,
             sync_verifier_rooms,
+            drain_verifier_events,
             mark_verifier_sync_active,
             load_spooled_verified_messages,
             ack_spooled_verified_message,

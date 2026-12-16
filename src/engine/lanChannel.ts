@@ -522,62 +522,6 @@ export type LanWirePacket =
       signatureHex: string;
     }
   | {
-      type: 'admin_delegation';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Admin's author ID. */
-      adminId: AuthorId;
-      /** Permissions granted by the Owner (empty array when revoking). */
-      permissions: string[];
-      /** Grant or revoke lifecycle action (defaults to 'grant'). */
-      action?: 'grant' | 'revoke';
-      /** Monotonically increasing delegation version for anti-rollback. */
-      version?: number;
-      /** Unix ms when delegation was issued. */
-      issuedAtMs: number;
-      /** Unix ms when delegation expires (0 = no expiry). */
-      expiresAtMs: number;
-      /** Owner's signature over the canonical delegation payload. */
-      signatureHex: string;
-      epoch: Epoch;
-      wrappedAdminSecret?: WrappedSecret;
-    }
-  | {
-      type: 'admin_action';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** The action being performed. */
-      action: 'approve_join' | 'reject_join' | 'promote_member' | 'demote_admin' | 'remove_member' | 'rotate_keys';
-      /** Target member for the action. */
-      targetMemberId: AuthorId;
-      /** Optional join request ID for approve/reject actions. */
-      joinRequestId?: string;
-      /** For promote_member: the role to promote to (only 'admin'). */
-      targetRole?: 'admin';
-      /** Epoch of the room when action was taken. */
-      epoch: Epoch;
-      /** Signature over the canonical action payload by the admin. */
-      signatureHex: string;
-    }
-  | {
-      type: 'roster_sync';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Current room members with their public keys and roles. */
-      members: Record<AuthorId, {
-        member: Member;
-        announcement?: MemberJoinedPacket;
-      }>;
-      /** Active owner-signed Admin delegations. */
-      delegations?: Record<AuthorId, AdminDelegation>;
-      /** Monotonic revoked delegation versions per member. */
-      revokedDelegationVersions?: Record<AuthorId, number>;
-      /** Current room epoch. */
-      epoch: Epoch;
-      /** Signature over the canonical roster payload by the sender. */
-      signatureHex: string;
-    }
-  | {
       type: 'file_chunk_req';
       senderId: AuthorId;
       targetId: AuthorId;
@@ -620,6 +564,42 @@ export type LanWirePacket =
       durationMinutes: number;
       scope: 'room_members_only' | 'selected_peer';
       label: string;
+      epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'localhost_share_response';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      shareId: string;
+      approved: boolean;
+      port: number;
+      durationMinutes: number;
+      scope: 'room_members_only' | 'selected_peer';
+      epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'localhost_share_revoke';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      shareId: string;
+      epoch: Epoch;
+      reason?: string;
+      signatureHex: string;
+    }
+  | {
+      type: 'lab_control';
+      senderId: AuthorId;
+      roomId: RoomId;
+      action: 'toggle_lab' | 'set_role' | 'review_submission';
+      enabled?: boolean;
+      targetMemberId?: AuthorId;
+      targetRole?: 'teacher' | 'member';
+      submissionMsgId?: string;
+      status?: 'submitted' | 'reviewed';
       epoch: Epoch;
       signatureHex: string;
     }
@@ -681,154 +661,6 @@ export type LanWirePacket =
       signatureHex: string;
     }
   | {
-      type: 'localhost_share_response';
-      senderId: AuthorId;
-      targetId: AuthorId;
-      roomId: RoomId;
-      shareId: string;
-      approved: boolean;
-      port: number;
-      durationMinutes: number;
-      scope: 'room_members_only' | 'selected_peer';
-      epoch: Epoch;
-      signatureHex: string;
-    }
-  | {
-      type: 'admin_delegation';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Admin's author ID. */
-      adminId: AuthorId;
-      /** Permissions granted by the Owner (empty array when revoking). */
-      permissions: string[];
-      /** Grant or revoke lifecycle action (defaults to 'grant'). */
-      action?: 'grant' | 'revoke';
-      /** Monotonically increasing delegation version for anti-rollback. */
-      version?: number;
-      /** Unix ms when delegation was issued. */
-      issuedAtMs: number;
-      /** Unix ms when delegation expires (0 = no expiry). */
-      expiresAtMs: number;
-      /** Owner's signature over the canonical delegation payload. */
-      signatureHex: string;
-      epoch: Epoch;
-      wrappedAdminSecret?: WrappedSecret;
-    }
-  | {
-      type: 'admin_action';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** The action being performed. */
-      action: 'approve_join' | 'reject_join' | 'promote_member' | 'demote_admin' | 'remove_member' | 'rotate_keys';
-      /** Target member for the action. */
-      targetMemberId: AuthorId;
-      /** Optional join request ID for approve/reject actions. */
-      joinRequestId?: string;
-      /** For promote_member: the role to promote to (only 'admin'). */
-      targetRole?: 'admin';
-      /** Epoch of the room when action was taken. */
-      epoch: Epoch;
-      /** Signature over the canonical action payload by the admin. */
-      signatureHex: string;
-    }
-  | {
-      type: 'roster_sync';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Current room members with their public keys and roles. */
-      members: Record<AuthorId, {
-        member: Member;
-        announcement?: MemberJoinedPacket;
-      }>;
-      /** Active owner-signed Admin delegations. */
-      delegations?: Record<AuthorId, AdminDelegation>;
-      /** Monotonic revoked delegation versions per member. */
-      revokedDelegationVersions?: Record<AuthorId, number>;
-      /** Current room epoch. */
-      epoch: Epoch;
-      /** Signature over the canonical roster payload by the sender. */
-      signatureHex: string;
-    }
-  | {
-      type: 'localhost_share_revoke';
-      senderId: AuthorId;
-      targetId: AuthorId;
-      roomId: RoomId;
-      shareId: string;
-      epoch: Epoch;
-      reason?: string;
-      signatureHex: string;
-    }
-  | {
-      type: 'lab_control';
-      senderId: AuthorId;
-      roomId: RoomId;
-      action: 'toggle_lab' | 'set_role' | 'review_submission';
-      enabled?: boolean;
-      targetMemberId?: AuthorId;
-      targetRole?: 'teacher' | 'member';
-      submissionMsgId?: string;
-      status?: 'submitted' | 'reviewed';
-      epoch: Epoch;
-      signatureHex: string;
-    }
-  | {
-      type: 'admin_delegation';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Admin's author ID. */
-      adminId: AuthorId;
-      /** Permissions granted by the Owner (empty array when revoking). */
-      permissions: string[];
-      /** Grant or revoke lifecycle action (defaults to 'grant'). */
-      action?: 'grant' | 'revoke';
-      /** Monotonically increasing delegation version for anti-rollback. */
-      version?: number;
-      /** Unix ms when delegation was issued. */
-      issuedAtMs: number;
-      /** Unix ms when delegation expires (0 = no expiry). */
-      expiresAtMs: number;
-      /** Owner's signature over the canonical delegation payload. */
-      signatureHex: string;
-      epoch: Epoch;
-      wrappedAdminSecret?: WrappedSecret;
-    }
-  | {
-      type: 'admin_action';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** The action being performed. */
-      action: 'approve_join' | 'reject_join' | 'promote_member' | 'demote_admin' | 'remove_member' | 'rotate_keys';
-      /** Target member for the action. */
-      targetMemberId: AuthorId;
-      /** Optional join request ID for approve/reject actions. */
-      joinRequestId?: string;
-      /** For promote_member: the role to promote to (only 'admin'). */
-      targetRole?: 'admin';
-      /** Epoch of the room when action was taken. */
-      epoch: Epoch;
-      /** Signature over the canonical action payload by the admin. */
-      signatureHex: string;
-    }
-  | {
-      type: 'roster_sync';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Current room members with their public keys and roles. */
-      members: Record<AuthorId, {
-        member: Member;
-        announcement?: MemberJoinedPacket;
-      }>;
-      /** Active owner-signed Admin delegations. */
-      delegations?: Record<AuthorId, AdminDelegation>;
-      /** Monotonic revoked delegation versions per member. */
-      revokedDelegationVersions?: Record<AuthorId, number>;
-      /** Current room epoch. */
-      epoch: Epoch;
-      /** Signature over the canonical roster payload by the sender. */
-      signatureHex: string;
-    }
-  | {
       type: 'peer_relay';
       senderId: AuthorId;
       targetId: AuthorId;
@@ -839,62 +671,6 @@ export type LanWirePacket =
       /** Opaque serialized encrypted DevChat wire packet (`data`, `collab_event`, `have`, `want`, etc.). */
       opaquePayloadJson: string;
       epoch: Epoch;
-      signatureHex: string;
-    }
-  | {
-      type: 'admin_delegation';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Admin's author ID. */
-      adminId: AuthorId;
-      /** Permissions granted by the Owner (empty array when revoking). */
-      permissions: string[];
-      /** Grant or revoke lifecycle action (defaults to 'grant'). */
-      action?: 'grant' | 'revoke';
-      /** Monotonically increasing delegation version for anti-rollback. */
-      version?: number;
-      /** Unix ms when delegation was issued. */
-      issuedAtMs: number;
-      /** Unix ms when delegation expires (0 = no expiry). */
-      expiresAtMs: number;
-      /** Owner's signature over the canonical delegation payload. */
-      signatureHex: string;
-      epoch: Epoch;
-      wrappedAdminSecret?: WrappedSecret;
-    }
-  | {
-      type: 'admin_action';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** The action being performed. */
-      action: 'approve_join' | 'reject_join' | 'promote_member' | 'demote_admin' | 'remove_member' | 'rotate_keys';
-      /** Target member for the action. */
-      targetMemberId: AuthorId;
-      /** Optional join request ID for approve/reject actions. */
-      joinRequestId?: string;
-      /** For promote_member: the role to promote to (only 'admin'). */
-      targetRole?: 'admin';
-      /** Epoch of the room when action was taken. */
-      epoch: Epoch;
-      /** Signature over the canonical action payload by the admin. */
-      signatureHex: string;
-    }
-  | {
-      type: 'roster_sync';
-      senderId: AuthorId;
-      roomId: RoomId;
-      /** Current room members with their public keys and roles. */
-      members: Record<AuthorId, {
-        member: Member;
-        announcement?: MemberJoinedPacket;
-      }>;
-      /** Active owner-signed Admin delegations. */
-      delegations?: Record<AuthorId, AdminDelegation>;
-      /** Monotonic revoked delegation versions per member. */
-      revokedDelegationVersions?: Record<AuthorId, number>;
-      /** Current room epoch. */
-      epoch: Epoch;
-      /** Signature over the canonical roster payload by the sender. */
       signatureHex: string;
     }
   | {

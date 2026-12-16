@@ -8,7 +8,10 @@ use devchat_cli::{
     default_cli_bridge_path, validate_cli_file_path, CliBridgeDescriptor, CliSendRequest,
     CliSendResponse, MAX_ROOM_SELECTOR_BYTES,
 };
-use devchat_core::safety::sanitize_windows_filename;
+use devchat_core::safety::{
+    inspect_executable_magic_bytes, is_blocked_executable_filename, quarantine_resolve_safe_path,
+    sanitize_windows_filename,
+};
 use devchat_core::transport::{
     AdaptiveNetworkBudget, PeerTransportSnapshot, ResourceProfile, TrafficLane, TransportPathKind,
 };
@@ -18,13 +21,19 @@ use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
     build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
     parse_rendezvous_endpoint, selected_lan_interface, validate_bulk_tcp_frame_with_type,
-    validate_inbound_udp_frame, BulkTcpHandle, ConnectionRegistry, LanMeshHandle, PeerRelayService,
-    QuinnTransport, RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
+    validate_inbound_udp_frame,
+    verifier::{
+        IncomingVerifier, IngressContext, QueueLimits, ReplayAndSpoolBackend, VerifiedEvent,
+        VerifiedMessage, VerifierRoomSnapshot,
+    },
+    BulkTcpHandle, ConnectionRegistry, LanMeshHandle, PeerRelayService, QuinnTransport,
+    RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
     MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
-use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
+use devchat_store::{FtsSearchHit, LocalStore, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT};
 use rand::RngCore;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::{Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -74,7 +83,7 @@ impl Drop for ZeroizedP2pSecret {
 }
 
 struct AppState {
-    store: Mutex<Result<LocalStore, String>>,
+    store: Arc<Mutex<Result<LocalStore, String>>>,
     db_path: PathBuf,
     vault_error: Mutex<Option<String>>,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
@@ -87,6 +96,74 @@ struct AppState {
     peer_relay: Arc<PeerRelayService>,
     connection_registry: Arc<ConnectionRegistry>,
     pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
+    verifier: Arc<Mutex<IncomingVerifier>>,
+}
+
+struct StoreBackedReplaySpool<'a>(&'a Arc<Mutex<Result<LocalStore, String>>>);
+
+impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
+    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> bool {
+        let Ok(guard) = self.0.lock() else {
+            return false;
+        };
+        let Ok(store) = guard.as_ref() else {
+            return false;
+        };
+        store
+            .has_seen_message(room_id, sender_id, message_id)
+            .unwrap_or(false)
+    }
+
+    fn mark_seen(&self, room_id: &str, sender_id: &str, message_id: &str, now_ms: u64) {
+        if let Ok(guard) = self.0.lock() {
+            if let Ok(store) = guard.as_ref() {
+                let _ = store.record_seen_message(room_id, sender_id, message_id, now_ms as i64);
+            }
+        }
+    }
+
+    fn write_spool(&self, msg: &VerifiedMessage, now_ms: u64) {
+        let Ok(guard) = self.0.lock() else {
+            return;
+        };
+        let Ok(store) = guard.as_ref() else {
+            return;
+        };
+        if let Ok(payload_json) = serde_json::to_string(msg) {
+            let _ = store.spool_verified_message(
+                &msg.spool_id,
+                &msg.room_id,
+                &msg.author_id,
+                &msg.message_id,
+                &payload_json,
+                now_ms as i64,
+            );
+        }
+    }
+}
+
+fn process_inbound_with_verifier(
+    app_handle: &tauri::AppHandle,
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    packet_json: &str,
+    ctx: IngressContext,
+) {
+    let backend = StoreBackedReplaySpool(store);
+    let mut events_to_emit: Vec<VerifiedEvent> = Vec::new();
+    if let Ok(mut guard) = verifier.lock() {
+        let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
+        match immediate {
+            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. } => {
+                events_to_emit.push(immediate);
+            }
+            _ => {}
+        }
+        events_to_emit.extend(guard.queue.pop_batch(32));
+    }
+    for evt in events_to_emit {
+        let _ = app_handle.emit("devchat://verified-event", evt);
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -315,23 +392,6 @@ struct P2pStatusEvent {
     error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IncomingLanEvent {
-    packet_json: String,
-    source_addr: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IncomingP2pEvent {
-    packet_json: String,
-    sender_endpoint_id: String,
-    lane: TrafficLane,
-    path_kind: TransportPathKind,
-    source_addr: String,
-}
-
 fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, String> {
     let parent = db_path
         .parent()
@@ -372,8 +432,7 @@ fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, St
         );
     }
 
-    let mut fresh = ZeroizedP2pSecret([0u8; 32]);
-    rand::thread_rng().fill_bytes(&mut fresh.0);
+    let fresh = ZeroizedP2pSecret(devchat_identity::generate_identity());
     let sealed = vault
         .protect(&fresh.0)
         .map_err(|e| format!("Unable to protect new P2P transport key via DPAPI vault: {e}"))?;
@@ -538,6 +597,185 @@ fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
     }
 }
 
+const MAX_QUARANTINE_BYTES: usize = 100 * 1024 * 1024;
+
+fn quarantine_dir_from_state(state: &State<'_, AppState>) -> Result<PathBuf, String> {
+    let parent = state
+        .db_path
+        .parent()
+        .ok_or_else(|| "Workspace directory unavailable for quarantine.".to_string())?;
+    Ok(parent.join("quarantine"))
+}
+
+fn store_quarantined_bytes_in_dir(
+    quarantine_dir: &Path,
+    file_id: &str,
+    expected_sha256_hex: &str,
+    sanitized_filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() || bytes.len() > MAX_QUARANTINE_BYTES {
+        return Err("Quarantine payload size is empty or exceeds 100 MiB limit.".to_string());
+    }
+    if is_blocked_executable_filename(sanitized_filename) {
+        return Err("Executable/script file types are blocked from quarantine.".to_string());
+    }
+    if let Some(kind) = inspect_executable_magic_bytes(bytes) {
+        return Err(format!(
+            "Blocked executable payload detected ({kind}) despite benign filename."
+        ));
+    }
+    let clean_expected = expected_sha256_hex.trim().to_ascii_lowercase();
+    if clean_expected.len() != 64 || !clean_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid expected SHA-256 hash.".to_string());
+    }
+    let actual_hex = hex::encode(Sha256::digest(bytes));
+    if actual_hex != clean_expected {
+        return Err("Quarantine SHA-256 integrity mismatch.".to_string());
+    }
+    let target = quarantine_resolve_safe_path(quarantine_dir, file_id)?;
+    let vault = platform_default_vault();
+    let sealed = vault
+        .protect(bytes)
+        .map_err(|e| format!("Failed to seal quarantined file: {e}"))?;
+    let tmp = target.with_extension("qtmp");
+    std::fs::write(&tmp, &sealed).map_err(|e| format!("Failed to stage quarantine file: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to finalize quarantine file: {e}"));
+    }
+    Ok(target)
+}
+
+fn load_quarantined_bytes_in_dir(quarantine_dir: &Path, file_id: &str) -> Result<Vec<u8>, String> {
+    let target = quarantine_resolve_safe_path(quarantine_dir, file_id)?;
+    let sealed = std::fs::read(&target).map_err(|e| format!("Quarantined file not found: {e}"))?;
+    let vault = platform_default_vault();
+    let plain = vault
+        .unprotect(&sealed)
+        .map_err(|e| format!("Failed to unseal quarantined file: {e}"))?;
+    if let Some(kind) = inspect_executable_magic_bytes(&plain) {
+        return Err(format!("Blocked executable payload detected in quarantine ({kind})."));
+    }
+    Ok(plain)
+}
+
+#[tauri::command]
+fn quarantine_store_file(
+    state: State<'_, AppState>,
+    file_id: String,
+    expected_sha256_hex: String,
+    sanitized_filename: String,
+    bytes_base64: String,
+) -> Result<String, String> {
+    let qdir = quarantine_dir_from_state(&state)?;
+    let bytes = BASE64
+        .decode(bytes_base64.trim())
+        .map_err(|_| "Invalid base64 payload for quarantine.".to_string())?;
+    let stored = store_quarantined_bytes_in_dir(
+        &qdir,
+        &file_id,
+        &expected_sha256_hex,
+        &sanitized_filename,
+        &bytes,
+    )?;
+    Ok(stored
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("quarantined.qbin")
+        .to_string())
+}
+
+#[tauri::command]
+fn quarantine_read_for_save(state: State<'_, AppState>, file_id: String) -> Result<String, String> {
+    let qdir = quarantine_dir_from_state(&state)?;
+    let plain = load_quarantined_bytes_in_dir(&qdir, &file_id)?;
+    Ok(BASE64.encode(plain))
+}
+
+#[tauri::command]
+async fn quarantine_export_saf(
+    _state: State<'_, AppState>,
+    _file_id: String,
+    _sanitized_filename: String,
+    _mime_type: String,
+) -> Result<bool, String> {
+    Err("Android Storage Access Framework export is only available on Android.".to_string())
+}
+
+#[tauri::command]
+fn quarantine_delete_file(state: State<'_, AppState>, file_id: String) -> Result<bool, String> {
+    let qdir = quarantine_dir_from_state(&state)?;
+    let target = quarantine_resolve_safe_path(&qdir, &file_id)?;
+    if !target.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&target).map_err(|e| format!("Failed to delete quarantined file: {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn sync_verifier_rooms(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    rooms: Vec<VerifierRoomSnapshot>,
+) -> Result<(), String> {
+    let backend = StoreBackedReplaySpool(&state.store);
+    let now_ms = unix_now_ms().max(0) as u64;
+    let mut events: Vec<VerifiedEvent> = Vec::new();
+    if let Ok(mut guard) = state.verifier.lock() {
+        guard.sync_rooms(rooms);
+        events.extend(guard.drain_reverified_unknown(None, now_ms, &backend));
+        events.extend(guard.queue.pop_batch(64));
+    }
+    for evt in events {
+        let _ = app.emit("devchat://verified-event", evt);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn mark_verifier_sync_active(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
+    validate_identifier(&room_id, "Room ID")?;
+    let now_ms = unix_now_ms().max(0) as u64;
+    if let Ok(mut guard) = state.verifier.lock() {
+        guard.mark_room_sync_active(&room_id, now_ms);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_spooled_verified_messages(
+    state: State<'_, AppState>,
+) -> Result<Vec<SpooledVerifiedRecord>, String> {
+    with_store(&state, |store| store.load_spooled_messages(256))
+}
+
+#[tauri::command]
+fn ack_spooled_verified_message(
+    state: State<'_, AppState>,
+    spool_id: String,
+) -> Result<bool, String> {
+    validate_identifier(&spool_id, "Spool ID")?;
+    with_store(&state, |store| store.ack_spooled_message(&spool_id))
+}
+
+#[tauri::command]
+fn record_verifier_seen_message(
+    state: State<'_, AppState>,
+    room_id: String,
+    sender_id: String,
+    message_id: String,
+) -> Result<bool, String> {
+    validate_identifier(&room_id, "Room ID")?;
+    validate_identifier(&sender_id, "Sender ID")?;
+    validate_identifier(&message_id, "Message ID")?;
+    let now_ms = unix_now_ms();
+    with_store(&state, |store| {
+        store.record_seen_message(&room_id, &sender_id, &message_id, now_ms)
+    })
+}
+
 #[tauri::command]
 fn index_message_fts(
     state: State<'_, AppState>,
@@ -653,21 +891,22 @@ async fn start_p2p_mesh_with_key(
     p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
     p2p_mesh_error: Arc<RwLock<Option<String>>>,
     reg: Arc<ConnectionRegistry>,
+    verifier: Arc<Mutex<IncomingVerifier>>,
+    store: Arc<Mutex<Result<LocalStore, String>>>,
     relay_config: RelayConfig,
     mut key_bytes: [u8; 32],
 ) -> Result<String, String> {
     let emitter = app_handle.clone();
     let res = QuinnTransport::start(&key_bytes, relay_config, reg, move |pkt| {
-        let _ = emitter.emit(
-            "devchat://p2p-packet",
-            IncomingP2pEvent {
-                packet_json: pkt.packet_json,
-                sender_endpoint_id: pkt.sender_endpoint_id,
-                lane: pkt.lane,
-                path_kind: pkt.path_kind,
-                source_addr: pkt.source_addr,
-            },
-        );
+        let ctx = IngressContext {
+            source_addr: pkt.source_addr,
+            lane: pkt.lane,
+            path_kind: pkt.path_kind,
+            sender_endpoint_id: Some(pkt.sender_endpoint_id),
+            now_ms: unix_now_ms() as u64,
+            is_sync_replay: false,
+        };
+        process_inbound_with_verifier(&emitter, &verifier, &store, &pkt.packet_json, ctx);
     })
     .await;
     key_bytes.zeroize();
@@ -770,6 +1009,28 @@ async fn connect_and_send_p2p_packet(
 }
 
 #[tauri::command]
+async fn punch_p2p_peer(
+    state: State<'_, AppState>,
+    direct_addrs: Vec<String>,
+) -> Result<usize, String> {
+    let parsed_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .take(12)
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
+    if parsed_addrs.is_empty() {
+        return Ok(0);
+    }
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        Ok(handle.send_hole_punch_probes(&parsed_addrs))
+    } else {
+        Ok(0)
+    }
+}
+
+#[tauri::command]
 async fn disconnect_p2p_peer(
     state: State<'_, AppState>,
     endpoint_id: String,
@@ -806,6 +1067,8 @@ async fn configure_p2p_relay(
         Arc::clone(&state.p2p_mesh),
         Arc::clone(&state.p2p_mesh_error),
         reg,
+        Arc::clone(&state.verifier),
+        Arc::clone(&state.store),
         relay_config,
         key_copy,
     )
@@ -1221,8 +1484,19 @@ pub fn run() {
             }
             Err(err) => (None, None, Some(err)),
         };
-    let store = LocalStore::open(&db_path)
-        .map_err(|e| format!("Failed to open protected local database: {e}"));
+    let store = Arc::new(Mutex::new(
+        LocalStore::open(&db_path)
+            .map_err(|e| format!("Failed to open protected local database: {e}")),
+    ));
+    let store_for_p2p = Arc::clone(&store);
+    let store_for_tcp = Arc::clone(&store);
+    let store_for_lan = Arc::clone(&store);
+    let verifier = Arc::new(Mutex::new(IncomingVerifier::new(
+        QueueLimits::platform_default(),
+    )));
+    let verifier_for_p2p = Arc::clone(&verifier);
+    let verifier_for_tcp = Arc::clone(&verifier);
+    let verifier_for_lan = Arc::clone(&verifier);
 
     let lan_mesh = Arc::new(RwLock::new(None));
     let lan_mesh_setup = Arc::clone(&lan_mesh);
@@ -1252,7 +1526,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            store: Mutex::new(store),
+            store,
             db_path,
             vault_error: Mutex::new(initial_vault_error.clone()),
             lan_mesh,
@@ -1265,6 +1539,7 @@ pub fn run() {
             peer_relay,
             connection_registry,
             pending_cli_files,
+            verifier,
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -1277,6 +1552,8 @@ pub fn run() {
                         p2p_mesh_setup,
                         p2p_err_handle.clone(),
                         reg_setup,
+                        verifier_for_p2p,
+                        store_for_p2p,
                         RelayConfig::default(),
                         key_bytes,
                     )
@@ -1304,13 +1581,15 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let emitter = tcp_app_handle;
                 if let Ok(handle) = BulkTcpHandle::start(move |packet_json, source_addr| {
-                    let _ = emitter.emit(
-                        "devchat://bulk-packet",
-                        IncomingLanEvent {
-                            packet_json,
-                            source_addr: source_addr.to_string(),
-                        },
-                    );
+                    let ctx = IngressContext {
+                        source_addr: source_addr.to_string(),
+                        lane: TrafficLane::Bulk,
+                        path_kind: TransportPathKind::LanDirect,
+                        sender_endpoint_id: None,
+                        now_ms: unix_now_ms() as u64,
+                        is_sync_replay: false,
+                    };
+                    process_inbound_with_verifier(&emitter, &verifier_for_tcp, &store_for_tcp, &packet_json, ctx);
                 })
                 .await
                 {
@@ -1321,13 +1600,15 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let emitter = app_handle.clone();
                 match LanMeshHandle::start(move |packet_json, source_addr| {
-                    let _ = emitter.emit(
-                        "devchat://lan-packet",
-                        IncomingLanEvent {
-                            packet_json,
-                            source_addr: source_addr.to_string(),
-                        },
-                    );
+                    let ctx = IngressContext {
+                        source_addr: source_addr.to_string(),
+                        lane: TrafficLane::Control,
+                        path_kind: TransportPathKind::LanDirect,
+                        sender_endpoint_id: None,
+                        now_ms: unix_now_ms() as u64,
+                        is_sync_replay: false,
+                    };
+                    process_inbound_with_verifier(&emitter, &verifier_for_lan, &store_for_lan, &packet_json, ctx);
                 })
                 .await
                 {
@@ -1349,6 +1630,15 @@ pub fn run() {
             load_workspace,
             save_workspace,
             clear_workspace,
+            sync_verifier_rooms,
+            mark_verifier_sync_active,
+            load_spooled_verified_messages,
+            ack_spooled_verified_message,
+            record_verifier_seen_message,
+            quarantine_store_file,
+            quarantine_read_for_save,
+            quarantine_export_saf,
+            quarantine_delete_file,
             index_message_fts,
             search_room_fts,
             delete_room_fts,
@@ -1358,6 +1648,7 @@ pub fn run() {
             get_peer_connections,
             set_resource_profile,
             connect_and_send_p2p_packet,
+            punch_p2p_peer,
             disconnect_p2p_peer,
             configure_p2p_relay,
             sync_peer_relay_room_members,
@@ -1549,5 +1840,58 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_quarantine_hash_magic_bytes_and_sealed_roundtrip() {
+        let unique = format!("devchat-win-qtest-{}-{}", std::process::id(), unix_now_ms());
+        let qdir = std::env::temp_dir().join(unique);
+        let payload = b"Safe documentation content for DevChat Windows.".to_vec();
+        let hash_hex = hex::encode(Sha256::digest(&payload));
+
+        assert!(store_quarantined_bytes_in_dir(
+            &qdir,
+            "file_exec01",
+            &hash_hex,
+            "malware.exe",
+            &payload
+        )
+        .is_err());
+
+        let fake_exe = b"MZ\x90\x00not_a_text_file".to_vec();
+        let fake_hash = hex::encode(Sha256::digest(&fake_exe));
+        assert!(store_quarantined_bytes_in_dir(
+            &qdir,
+            "file_mztest01",
+            &fake_hash,
+            "readme.txt",
+            &fake_exe
+        )
+        .is_err());
+
+        assert!(store_quarantined_bytes_in_dir(
+            &qdir,
+            "../evil",
+            &hash_hex,
+            "notes.txt",
+            &payload
+        )
+        .is_err());
+
+        let stored_path = store_quarantined_bytes_in_dir(
+            &qdir,
+            "file_good0001",
+            &hash_hex,
+            "../../notes.txt",
+            &payload,
+        )
+        .expect("store valid file into quarantine");
+        assert!(stored_path.ends_with("file_good0001.qbin"));
+        if platform_default_vault().is_os_backed() {
+            let loaded =
+                load_quarantined_bytes_in_dir(&qdir, "file_good0001").expect("load unsealed file");
+            assert_eq!(loaded, payload);
+        }
+        let _ = std::fs::remove_dir_all(&qdir);
     }
 }

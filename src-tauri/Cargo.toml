@@ -17,13 +17,16 @@ base64.workspace = true
 devchat-cli = { path = "../crates/devchat-cli" }
 devchat-core = { path = "../crates/devchat-core" }
 devchat-crypto = { path = "../crates/devchat-crypto" }
+devchat-identity = { path = "../crates/devchat-identity" }
 devchat-net = { path = "../crates/devchat-net" }
+devchat-quinn = { path = "../crates/devchat-quinn" }
 devchat-store = { path = "../crates/devchat-store" }
 dirs.workspace = true
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tokio.workspace = true

@@ -9,13 +9,17 @@ default = ["quinn"]
 quinn = ["devchat-quinn"]
 
 [dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
 devchat-core = { path = "../devchat-core", features = [] }
 devchat-crypto = { path = "../devchat-crypto" }
 devchat-quinn = { path = "../devchat-quinn", optional = true }
 hex.workspace = true
 if-addrs.workspace = true
+p256.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

@@ -1,5 +1,6 @@
 import { BellOff, Pin, Plus, Search, UserPlus } from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
+import { computeShortMemberFingerprintSync } from '../engine/crypto';
 import { getActiveMemberCount, getConnectedPeerCount, getOrderedMessages } from '../engine/sync';
 import type { AuthorId, RoomData, RoomId, SyncDotState } from '../engine/types';
 import { RoomSigil } from './RoomSigil';

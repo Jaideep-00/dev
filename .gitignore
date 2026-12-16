@@ -13,3 +13,16 @@ src-tauri/gen/
 # ChatGPT webpage exports
 /ChatGPT.html
 /ChatGPT_files/
+
+
+# Android / signing credentials and build artifacts
+*.jks
+*.keystore
+*.p12
+keystore.properties
+signing.properties
+local.properties
+signing-credentials*
+*.idsig
+*.apk
+*.aab

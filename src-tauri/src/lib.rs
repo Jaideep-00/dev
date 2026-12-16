@@ -84,6 +84,18 @@ impl Drop for ZeroizedP2pSecret {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum AccountResetStatus {
+    Idle,
+    FailedRecoverable {
+        stage: String,
+        detail: String,
+        rollback_attempted: bool,
+        rollback_restored: bool,
+    },
+}
+
 struct AppState {
     store: Arc<Mutex<Result<LocalStore, String>>>,
     db_path: PathBuf,
@@ -99,6 +111,7 @@ struct AppState {
     connection_registry: Arc<ConnectionRegistry>,
     pending_cli_files: Arc<Mutex<Vec<StagedCliFile>>>,
     verifier: Arc<Mutex<IncomingVerifier>>,
+    reset_status: Arc<Mutex<AccountResetStatus>>,
 }
 
 struct StoreBackedReplaySpool<'a>(&'a Arc<Mutex<Result<LocalStore, String>>>);
@@ -130,10 +143,27 @@ impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
     }
 }
 
-fn flush_verifier_events_to_app(
-    app_handle: &tauri::AppHandle,
-    verifier: &Arc<Mutex<IncomingVerifier>>,
+fn persist_required_notice_to_store(
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    evt: &VerifiedEvent,
 ) {
+    if let VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id } = evt {
+        if let Ok(guard) = store.lock() {
+            if let Ok(db) = guard.as_ref() {
+                let _ = db.record_pending_sync_notice(room_id, sender_id, unix_now_ms());
+            }
+        }
+    }
+}
+
+fn flush_verifier_events_with_emitter<F>(
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    mut emit_fn: F,
+) -> bool
+where
+    F: FnMut(&VerifiedEvent) -> Result<(), String>,
+{
     const MAX_FLUSH_PER_PASS: usize = 256;
     for _ in 0..MAX_FLUSH_PER_PASS {
         let notice = {
@@ -145,13 +175,41 @@ fn flush_verifier_events_to_app(
         let Some(evt) = notice else {
             break;
         };
-        if app_handle.emit("devchat://verified-event", &evt).is_err() {
-            if let Ok(mut guard) = verifier.lock() {
-                guard.requeue_notice_front(evt);
+        if emit_fn(&evt).is_err() {
+            let overflow = {
+                let Ok(mut guard) = verifier.lock() else {
+                    persist_required_notice_to_store(store, &evt);
+                    return true;
+                };
+                guard.requeue_notice_front(evt).err()
+            };
+            if let Some(overflow_evt) = overflow {
+                persist_required_notice_to_store(store, &overflow_evt);
             }
-            return;
+            return true;
         }
     }
+
+    let durable_notices: Vec<(String, String)> = store
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().ok().and_then(|db| db.load_pending_sync_notices(64).ok()))
+        .unwrap_or_default();
+    for (room_id, sender_id) in durable_notices {
+        let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+            room_id: room_id.clone(),
+            sender_id: sender_id.clone(),
+        };
+        if emit_fn(&evt).is_err() {
+            return true;
+        }
+        if let Ok(guard) = store.lock() {
+            if let Ok(db) = guard.as_ref() {
+                let _ = db.ack_pending_sync_notice(&room_id, &sender_id);
+            }
+        }
+    }
+
     for _ in 0..MAX_FLUSH_PER_PASS {
         let next = {
             let Ok(mut guard) = verifier.lock() else {
@@ -162,12 +220,62 @@ fn flush_verifier_events_to_app(
         let Some((peer_id, byte_len, evt)) = next else {
             break;
         };
-        if app_handle.emit("devchat://verified-event", &evt).is_err() {
+        if emit_fn(&evt).is_err() {
             if let Ok(mut guard) = verifier.lock() {
                 let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
             }
-            break;
+            return true;
         }
+    }
+    false
+}
+
+fn schedule_verifier_flush_retry(
+    app_handle: tauri::AppHandle,
+    verifier: Arc<Mutex<IncomingVerifier>>,
+    store: Arc<Mutex<Result<LocalStore, String>>>,
+) {
+    let should_spawn = verifier
+        .lock()
+        .map(|guard| guard.try_schedule_emit_retry())
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        for delay_ms in [250u64, 500, 1000, 2000, 4000] {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let needs_retry = flush_verifier_events_with_emitter(&verifier, &store, |evt| {
+                app_handle
+                    .emit("devchat://verified-event", evt)
+                    .map_err(|e| e.to_string())
+            });
+            if !needs_retry {
+                break;
+            }
+        }
+        if let Ok(guard) = verifier.lock() {
+            guard.clear_emit_retry();
+        }
+    });
+}
+
+fn flush_verifier_events_to_app(
+    app_handle: &tauri::AppHandle,
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+) {
+    let needs_retry = flush_verifier_events_with_emitter(verifier, store, |evt| {
+        app_handle
+            .emit("devchat://verified-event", evt)
+            .map_err(|e| e.to_string())
+    });
+    if needs_retry {
+        schedule_verifier_flush_retry(
+            app_handle.clone(),
+            Arc::clone(verifier),
+            Arc::clone(store),
+        );
     }
 }
 
@@ -179,16 +287,23 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    if let Ok(mut guard) = verifier.lock() {
+    let overflow_evt = if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
         if matches!(
             immediate,
             VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
         ) {
-            guard.push_notice(immediate);
+            guard.push_notice(immediate).err()
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(evt) = overflow_evt {
+        persist_required_notice_to_store(store, &evt);
     }
-    flush_verifier_events_to_app(app_handle, verifier);
+    flush_verifier_events_to_app(app_handle, verifier, store);
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -603,32 +718,125 @@ fn save_workspace(state: State<'_, AppState>, workspace_json: String) -> Result<
     })
 }
 
-#[tauri::command]
-fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
-    if let Ok(mut v_guard) = state.verifier.lock() {
-        v_guard.reset_state();
+fn remove_file_if_exists_win(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("Failed to remove {:?}: {err}", path.file_name())),
     }
-    if let Some(parent) = state.db_path.parent() {
+}
+
+fn clear_workspace_staged<FDir, FClear>(
+    db_path: &Path,
+    store: &Mutex<Result<LocalStore, String>>,
+    verifier: &Mutex<IncomingVerifier>,
+    reset_status: &Mutex<AccountResetStatus>,
+    mut remove_dir_fn: FDir,
+    mut clear_store_fn: FClear,
+) -> Result<(), String>
+where
+    FDir: FnMut(&Path) -> Result<(), String>,
+    FClear: FnMut(&LocalStore) -> Result<(), String>,
+{
+    // Stage 1: prepare & validate before mutating verifier or store.
+    let db_name = db_path
+        .file_name()
+        .ok_or_else(|| "Workspace database path has no filename.".to_string())?
+        .to_string_lossy()
+        .to_string();
+
+    // Stage 2: delete quarantine directory BEFORE wiping store or verifier.
+    // If cleanup fails, both SQLite store and native verifier stay intact and consistent.
+    if let Some(parent) = db_path.parent() {
         let qdir = parent.join("quarantine");
         if qdir.exists() {
-            std::fs::remove_dir_all(&qdir).map_err(|e| format!("Failed to clean quarantine directory: {e}"))?;
-        }
-    }
-    let mut guard = state
-        .store
-        .lock()
-        .map_err(|_| "Local store lock error.".to_string())?;
-    match guard.as_ref() {
-        Ok(store) => store.clear_workspace().map_err(|e| e.to_string()),
-        Err(_) => {
-            if state.db_path.exists() {
-                std::fs::remove_file(&state.db_path).map_err(|e| e.to_string())?;
+            if let Err(err) = remove_dir_fn(&qdir) {
+                let msg = format!("[reset_stage:quarantine_cleanup] {err}");
+                if let Ok(mut guard) = reset_status.lock() {
+                    *guard = AccountResetStatus::FailedRecoverable {
+                        stage: "quarantine_cleanup".to_string(),
+                        detail: msg.clone(),
+                        rollback_attempted: false,
+                        rollback_restored: true,
+                    };
+                }
+                return Err(msg);
             }
-            let reopened = LocalStore::open(&state.db_path).map_err(|e| e.to_string())?;
-            *guard = Ok(reopened);
-            Ok(())
         }
     }
+
+    // Stage 3: clear workspace tables (preserving device devchat_p2p.key) BEFORE resetting verifier.
+    let clear_res = (|| -> Result<(), String> {
+        let mut guard = store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        match guard.as_ref() {
+            Ok(active) => clear_store_fn(active),
+            Err(_) => {
+                for candidate in [
+                    db_path.to_path_buf(),
+                    db_path.with_file_name(format!("{db_name}-wal")),
+                    db_path.with_file_name(format!("{db_name}-shm")),
+                ] {
+                    remove_file_if_exists_win(&candidate)?;
+                }
+                let reopened = LocalStore::open(db_path).map_err(|e| e.to_string())?;
+                *guard = Ok(reopened);
+                Ok(())
+            }
+        }
+    })();
+
+    if let Err(err) = clear_res {
+        let msg = format!("[reset_stage:store_clear] {err}");
+        if let Ok(mut guard) = reset_status.lock() {
+            *guard = AccountResetStatus::FailedRecoverable {
+                stage: "store_clear".to_string(),
+                detail: msg.clone(),
+                rollback_attempted: false,
+                rollback_restored: false,
+            };
+        }
+        return Err(msg);
+    }
+
+    // Stage 4: reset native verifier only after disk cleanup & store clear succeeded.
+    if let Ok(mut v_guard) = verifier.lock() {
+        v_guard.reset_state();
+    }
+    if let Ok(mut guard) = reset_status.lock() {
+        *guard = AccountResetStatus::Idle;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
+    clear_workspace_staged(
+        &state.db_path,
+        &state.store,
+        &state.verifier,
+        &state.reset_status,
+        |qdir| {
+            std::fs::remove_dir_all(qdir)
+                .map_err(|e| format!("Failed to clean quarantine directory: {e}"))
+        },
+        |store| store.clear_workspace().map_err(|e| e.to_string()),
+    )
+}
+
+#[tauri::command]
+fn get_account_reset_status(state: State<'_, AppState>) -> AccountResetStatus {
+    state
+        .reset_status
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| AccountResetStatus::FailedRecoverable {
+            stage: "status_lock".to_string(),
+            detail: "Reset status lock unavailable".to_string(),
+            rollback_attempted: false,
+            rollback_restored: false,
+        })
 }
 
 const MAX_QUARANTINE_BYTES: usize = 100 * 1024 * 1024;
@@ -755,27 +963,47 @@ fn sync_verifier_rooms(
     rooms: Vec<VerifierRoomSnapshot>,
 ) -> Result<(), String> {
     let backend = StoreBackedReplaySpool(&state.store);
+    let mut overflow_notices = Vec::new();
     if let Ok(mut guard) = state.verifier.lock() {
         guard.sync_rooms(rooms);
         let drained = guard.drain_reverified_unknown(None, unix_now_ms() as u64, &backend);
         for evt in drained {
             if matches!(evt, VerifiedEvent::Rejected { .. } | VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
-                guard.push_notice(evt);
+                if let Err(overflow) = guard.push_notice(evt) {
+                    overflow_notices.push(overflow);
+                }
             }
         }
     }
-    flush_verifier_events_to_app(&app, &state.verifier);
+    for overflow in overflow_notices {
+        persist_required_notice_to_store(&state.store, &overflow);
+    }
+    flush_verifier_events_to_app(&app, &state.verifier, &state.store);
     Ok(())
 }
 
 #[tauri::command]
 fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent>, String> {
-    let mut guard = state
-        .verifier
-        .lock()
-        .map_err(|_| "Verifier lock error.".to_string())?;
-    let mut out = guard.drain_notices(64);
-    out.extend(guard.queue.pop_batch(256));
+    let mut out = {
+        let mut guard = state
+            .verifier
+            .lock()
+            .map_err(|_| "Verifier lock error.".to_string())?;
+        let mut items = guard.drain_notices(64);
+        items.extend(guard.queue.pop_batch(256));
+        items
+    };
+    if let Ok(guard) = state.store.lock() {
+        if let Ok(db) = guard.as_ref() {
+            if let Ok(durable) = db.load_pending_sync_notices(64) {
+                for (room_id, sender_id) in durable {
+                    if db.ack_pending_sync_notice(&room_id, &sender_id).unwrap_or(false) {
+                        out.push(VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id });
+                    }
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1095,6 +1323,48 @@ async fn punch_p2p_peer(
         Ok(handle.send_hole_punch_probes(&parsed_addrs))
     } else {
         Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn coordinate_p2p_punch_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    direct_addrs: Vec<String>,
+    start_delay_ms: u64,
+    duration_ms: u64,
+) -> Result<usize, String> {
+    validate_identifier(&session_id, "Punch session ID")?;
+    let parsed_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .take(12)
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
+    if parsed_addrs.is_empty() {
+        return Ok(0);
+    }
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        handle
+            .coordinate_punch_session(&session_id, &parsed_addrs, start_delay_ms, duration_ms)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn cancel_p2p_punch_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    validate_identifier(&session_id, "Punch session ID")?;
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        Ok(handle.cancel_punch_session(&session_id))
+    } else {
+        Ok(false)
     }
 }
 
@@ -1608,6 +1878,7 @@ pub fn run() {
             connection_registry,
             pending_cli_files,
             verifier,
+            reset_status: Arc::new(Mutex::new(AccountResetStatus::Idle)),
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -1698,6 +1969,7 @@ pub fn run() {
             load_workspace,
             save_workspace,
             clear_workspace,
+            get_account_reset_status,
             sync_verifier_rooms,
             drain_verifier_events,
             mark_verifier_sync_active,
@@ -1720,6 +1992,8 @@ pub fn run() {
             set_resource_profile,
             connect_and_send_p2p_packet,
             punch_p2p_peer,
+            coordinate_p2p_punch_session,
+            cancel_p2p_punch_session,
             disconnect_p2p_peer,
             configure_p2p_relay,
             sync_peer_relay_room_members,
@@ -1964,5 +2238,161 @@ mod tests {
             assert_eq!(loaded, payload);
         }
         let _ = std::fs::remove_dir_all(&qdir);
+    }
+
+    #[test]
+    fn failed_notice_emit_preserves_required_notices_and_recovers_via_retry_and_durable_spool() {
+        let store = Arc::new(Mutex::new(Ok(LocalStore::open_in_memory().unwrap())));
+        let verifier = Arc::new(Mutex::new(devchat_net::verifier::IncomingVerifier::new(
+            devchat_net::verifier::QueueLimits::desktop(),
+        )));
+
+        {
+            let mut guard = verifier.lock().unwrap();
+            for i in 0..(devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 2) {
+                let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+                    room_id: "room-sync".to_string(),
+                    sender_id: format!("peer-{i}"),
+                };
+                if let Err(overflow) = guard.push_notice(evt) {
+                    persist_required_notice_to_store(&store, &overflow);
+                }
+            }
+        }
+
+        // First flush fails on the very first event -> requeues cleanly and keeps remaining notices safe
+        let mut attempt = 0usize;
+        let needs_retry = flush_verifier_events_with_emitter(&verifier, &store, |_| {
+            attempt += 1;
+            Err("webview unavailable".to_string())
+        });
+        assert!(needs_retry);
+        assert_eq!(attempt, 1);
+
+        // Next retry succeeds -> delivers all in-memory required notices AND all overflow durable notices cleanly
+        let mut delivered_senders = Vec::new();
+        let still_needs_retry = flush_verifier_events_with_emitter(&verifier, &store, |evt| {
+            if let VerifiedEvent::UnknownSenderNeedsLogSync { sender_id, .. } = evt {
+                delivered_senders.push(sender_id.clone());
+            }
+            Ok(())
+        });
+        assert!(!still_needs_retry);
+        assert_eq!(
+            delivered_senders.len(),
+            devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 2
+        );
+        assert!(delivered_senders.contains(&"peer-0".to_string()));
+        assert!(delivered_senders.contains(&format!(
+            "peer-{}",
+            devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 1
+        )));
+    }
+
+    #[test]
+    fn windows_clear_workspace_quarantine_failure_preserves_verifier_store_and_device_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "devchat-win-reset-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(dir.join("quarantine")).unwrap();
+        let db_path = dir.join("devchat.db");
+        let p2p_key_path = dir.join("devchat_p2p.key");
+        std::fs::write(&p2p_key_path, b"device-identity-preserved").unwrap();
+
+        let local_store = LocalStore::open_in_memory().unwrap();
+        local_store
+            .save_workspace_json(r#"{"identity":{"authorId":"win-a"}}"#, 1000)
+            .unwrap();
+        let store = Mutex::new(Ok(local_store));
+        let verifier = Mutex::new(devchat_net::verifier::IncomingVerifier::new(
+            devchat_net::verifier::QueueLimits::desktop(),
+        ));
+        {
+            let mut v = verifier.lock().unwrap();
+            v.sync_rooms(vec![devchat_net::verifier::VerifierRoomSnapshot {
+                room_id: "r1".to_string(),
+                current_epoch: 1,
+                keys: std::collections::HashMap::new(),
+                members: std::collections::HashMap::new(),
+            }]);
+            v.push_notice(VerifiedEvent::UnknownSenderNeedsLogSync {
+                room_id: "r1".to_string(),
+                sender_id: "peer-1".to_string(),
+            })
+            .unwrap();
+        }
+        let reset_status = Mutex::new(AccountResetStatus::Idle);
+
+        // Simulated quarantine deletion failure must leave verifier AND store untouched!
+        let fail_res = clear_workspace_staged(
+            &db_path,
+            &store,
+            &verifier,
+            &reset_status,
+            |_| Err("simulated sharing violation on quarantine".to_string()),
+            |s| s.clear_workspace().map_err(|e| e.to_string()),
+        );
+        assert!(fail_res.is_err());
+        assert!(matches!(
+            *reset_status.lock().unwrap(),
+            AccountResetStatus::FailedRecoverable {
+                ref stage,
+                rollback_restored: true,
+                ..
+            } if stage == "quarantine_cleanup"
+        ));
+        // Verifier and store still intact
+        assert_eq!(verifier.lock().unwrap().required_notice_len(), 1);
+        assert!(store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .load_workspace_json()
+            .unwrap()
+            .is_some());
+        assert!(p2p_key_path.exists());
+
+        // Simulated store clear failure also preserves verifier & enters FailedRecoverable
+        let fail_store = clear_workspace_staged(
+            &db_path,
+            &store,
+            &verifier,
+            &reset_status,
+            |p| std::fs::remove_dir_all(p).map_err(|e| e.to_string()),
+            |_| Err("simulated store clear error".to_string()),
+        );
+        assert!(fail_store.is_err());
+        assert!(matches!(
+            *reset_status.lock().unwrap(),
+            AccountResetStatus::FailedRecoverable { ref stage, .. } if stage == "store_clear"
+        ));
+        assert_eq!(verifier.lock().unwrap().required_notice_len(), 1);
+
+        // Retry succeeds cleanly, clears workspace & verifier, and preserves device devchat_p2p.key!
+        clear_workspace_staged(
+            &db_path,
+            &store,
+            &verifier,
+            &reset_status,
+            |p| std::fs::remove_dir_all(p).map_err(|e| e.to_string()),
+            |s| s.clear_workspace().map_err(|e| e.to_string()),
+        )
+        .unwrap();
+        assert_eq!(*reset_status.lock().unwrap(), AccountResetStatus::Idle);
+        assert_eq!(verifier.lock().unwrap().required_notice_len(), 0);
+        assert!(store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .load_workspace_json()
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read(&p2p_key_path).unwrap(), b"device-identity-preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

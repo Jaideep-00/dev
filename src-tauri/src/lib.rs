@@ -446,12 +446,23 @@ fn with_store<T>(
 }
 
 fn redacted_db_filename(db_path: &Path) -> String {
-    db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("devchat.db")
-        .to_string()
+    let raw = db_path.to_string_lossy();
+    let trimmed = raw.trim().trim_end_matches(|c| c == '/' || c == '\\');
+    if trimmed.is_empty() {
+        return "devchat.db".to_string();
+    }
+    let candidate = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("");
+    if candidate.is_empty()
+        || (candidate.len() == 2
+            && candidate.as_bytes()[0].is_ascii_alphabetic()
+            && candidate.as_bytes()[1] == b':')
+    {
+        return "devchat.db".to_string();
+    }
+    candidate.to_string()
 }
 
 fn validate_identifier(raw: &str, label: &str) -> Result<(), String> {
@@ -944,12 +955,13 @@ fn quarantine_dir_from_state(state: &State<'_, AppState>) -> Result<PathBuf, Str
     Ok(parent.join("quarantine"))
 }
 
-fn store_quarantined_bytes_in_dir(
+fn store_quarantined_bytes_with_vault(
     quarantine_dir: &Path,
     file_id: &str,
     expected_sha256_hex: &str,
     sanitized_filename: &str,
     bytes: &[u8],
+    vault: &dyn devchat_crypto::vault::SecretVault,
 ) -> Result<PathBuf, String> {
     if bytes.is_empty() || bytes.len() > MAX_QUARANTINE_BYTES {
         return Err("Quarantine payload size is empty or exceeds 100 MiB limit.".to_string());
@@ -971,7 +983,6 @@ fn store_quarantined_bytes_in_dir(
         return Err("Quarantine SHA-256 integrity mismatch.".to_string());
     }
     let target = quarantine_resolve_safe_path(quarantine_dir, file_id)?;
-    let vault = platform_default_vault();
     let sealed = vault
         .protect(bytes)
         .map_err(|e| format!("Failed to seal quarantined file: {e}"))?;
@@ -984,10 +995,13 @@ fn store_quarantined_bytes_in_dir(
     Ok(target)
 }
 
-fn load_quarantined_bytes_in_dir(quarantine_dir: &Path, file_id: &str) -> Result<Vec<u8>, String> {
+fn load_quarantined_bytes_with_vault(
+    quarantine_dir: &Path,
+    file_id: &str,
+    vault: &dyn devchat_crypto::vault::SecretVault,
+) -> Result<Vec<u8>, String> {
     let target = quarantine_resolve_safe_path(quarantine_dir, file_id)?;
     let sealed = std::fs::read(&target).map_err(|e| format!("Quarantined file not found: {e}"))?;
-    let vault = platform_default_vault();
     let plain = vault
         .unprotect(&sealed)
         .map_err(|e| format!("Failed to unseal quarantined file: {e}"))?;
@@ -995,6 +1009,29 @@ fn load_quarantined_bytes_in_dir(quarantine_dir: &Path, file_id: &str) -> Result
         return Err(format!("Blocked executable payload detected in quarantine ({kind})."));
     }
     Ok(plain)
+}
+
+fn store_quarantined_bytes_in_dir(
+    quarantine_dir: &Path,
+    file_id: &str,
+    expected_sha256_hex: &str,
+    sanitized_filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let vault = platform_default_vault();
+    store_quarantined_bytes_with_vault(
+        quarantine_dir,
+        file_id,
+        expected_sha256_hex,
+        sanitized_filename,
+        bytes,
+        vault.as_ref(),
+    )
+}
+
+fn load_quarantined_bytes_in_dir(quarantine_dir: &Path, file_id: &str) -> Result<Vec<u8>, String> {
+    let vault = platform_default_vault();
+    load_quarantined_bytes_with_vault(quarantine_dir, file_id, vault.as_ref())
 }
 
 #[tauri::command]
@@ -2158,10 +2195,65 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    struct TestAeadVault {
+        key_base64: String,
+    }
+
+    impl TestAeadVault {
+        fn random() -> Self {
+            Self {
+                key_base64: devchat_crypto::generate_room_key_base64(),
+            }
+        }
+    }
+
+    impl devchat_crypto::vault::SecretVault for TestAeadVault {
+        fn backend_name(&self) -> &'static str {
+            "test-xchacha20-poly1305"
+        }
+
+        fn is_os_backed(&self) -> bool {
+            false
+        }
+
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            let ct = devchat_crypto::encrypt_room_payload(
+                &self.key_base64,
+                b"devchat-test-aead-vault-v1",
+                plaintext,
+            )?;
+            Ok(ct.into_bytes())
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            let hex_str = std::str::from_utf8(ciphertext)
+                .map_err(|_| devchat_crypto::CryptoError::DecryptionFailed)?;
+            devchat_crypto::decrypt_room_payload(
+                &self.key_base64,
+                b"devchat-test-aead-vault-v1",
+                hex_str,
+            )
+        }
+    }
+
     #[test]
     fn redacts_full_db_path_to_filename() {
-        let p = PathBuf::from(r"C:\Users\secret_user\AppData\Local\DevChat\devchat.db");
-        assert_eq!(redacted_db_filename(&p), "devchat.db");
+        for (raw, expected) in [
+            (r"C:\Users\secret_user\AppData\Local\DevChat\devchat.db", "devchat.db"),
+            ("C:/Users/secret_user/AppData/Local/DevChat/devchat.db", "devchat.db"),
+            ("/home/user/.local/share/devchat/devchat.db", "devchat.db"),
+            ("devchat.db", "devchat.db"),
+            ("", "devchat.db"),
+            (r"C:\Users\secret_user\AppData\Local\DevChat\devchat.db\", "devchat.db"),
+            ("/home/user/.local/share/devchat/devchat.db/", "devchat.db"),
+            (r"C:\", "devchat.db"),
+            ("/", "devchat.db"),
+        ] {
+            let p = PathBuf::from(raw);
+            let redacted = redacted_db_filename(&p);
+            assert_eq!(redacted, expected, "input={raw}");
+            assert!(!redacted.contains('\\') && !redacted.contains('/'));
+        }
     }
 
     #[test]
@@ -2338,48 +2430,96 @@ mod tests {
         let payload = b"Safe documentation content for DevChat Windows.".to_vec();
         let hash_hex = hex::encode(Sha256::digest(&payload));
 
-        assert!(store_quarantined_bytes_in_dir(
+        let test_vault = TestAeadVault::random();
+        let wrong_vault = TestAeadVault::random();
+
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "file_exec01",
             &hash_hex,
             "malware.exe",
-            &payload
+            &payload,
+            &test_vault,
         )
         .is_err());
 
         let fake_exe = b"MZ\x90\x00not_a_text_file".to_vec();
         let fake_hash = hex::encode(Sha256::digest(&fake_exe));
-        assert!(store_quarantined_bytes_in_dir(
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "file_mztest01",
             &fake_hash,
             "readme.txt",
-            &fake_exe
+            &fake_exe,
+            &test_vault,
         )
         .is_err());
 
-        assert!(store_quarantined_bytes_in_dir(
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "../evil",
             &hash_hex,
             "notes.txt",
-            &payload
+            &payload,
+            &test_vault,
         )
         .is_err());
 
-        let stored_path = store_quarantined_bytes_in_dir(
+        assert!(store_quarantined_bytes_with_vault(
+            &qdir,
+            "file_good0001",
+            &"0".repeat(64),
+            "notes.txt",
+            &payload,
+            &test_vault,
+        )
+        .is_err());
+
+        let stored_path = store_quarantined_bytes_with_vault(
             &qdir,
             "file_good0001",
             &hash_hex,
             "../../notes.txt",
             &payload,
+            &test_vault,
         )
         .expect("store valid file into quarantine");
         assert!(stored_path.ends_with("file_good0001.qbin"));
+        let loaded = load_quarantined_bytes_with_vault(&qdir, "file_good0001", &test_vault)
+            .expect("load unsealed file");
+        assert_eq!(loaded, payload);
+
+        // Wrong AEAD key must fail cleanly.
+        assert!(load_quarantined_bytes_with_vault(&qdir, "file_good0001", &wrong_vault).is_err());
+
+        // Tampered ciphertext must fail authentication.
+        let original_sealed = std::fs::read(&stored_path).unwrap();
+        let mut tampered = original_sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&stored_path, &tampered).unwrap();
+        assert!(load_quarantined_bytes_with_vault(&qdir, "file_good0001", &test_vault).is_err());
+
+        // Truncated/corrupted payload must fail cleanly.
+        std::fs::write(&stored_path, b"corrupt").unwrap();
+        assert!(load_quarantined_bytes_with_vault(&qdir, "file_good0001", &test_vault).is_err());
+
+        // Restore valid sealed bytes for genuine OS vault exercise when available.
+        std::fs::write(&stored_path, &original_sealed).unwrap();
         if platform_default_vault().is_os_backed() {
-            let loaded =
-                load_quarantined_bytes_in_dir(&qdir, "file_good0001").expect("load unsealed file");
-            assert_eq!(loaded, payload);
+            let os_stored = store_quarantined_bytes_in_dir(
+                &qdir,
+                "file_os0001",
+                &hash_hex,
+                "os-notes.txt",
+                &payload,
+            )
+            .expect("store via OS vault");
+            assert!(os_stored.ends_with("file_os0001.qbin"));
+            assert_eq!(
+                load_quarantined_bytes_in_dir(&qdir, "file_os0001").unwrap(),
+                payload
+            );
         }
         let _ = std::fs::remove_dir_all(&qdir);
     }

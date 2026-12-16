@@ -30,7 +30,9 @@ use devchat_net::{
     RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
     MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
-use devchat_store::{FtsSearchHit, LocalStore, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT};
+use devchat_store::{
+    FtsSearchHit, LocalStore, SpooledLoadPage, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT,
+};
 use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -102,55 +104,54 @@ struct AppState {
 struct StoreBackedReplaySpool<'a>(&'a Arc<Mutex<Result<LocalStore, String>>>);
 
 impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
-    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> bool {
-        let Ok(guard) = self.0.lock() else {
-            return false;
-        };
-        let Ok(store) = guard.as_ref() else {
-            return false;
-        };
+    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> Result<bool, String> {
+        let guard = self.0.lock().map_err(|_| "Local store lock error.".to_string())?;
+        let store = guard.as_ref().map_err(|e| e.clone())?;
         store
             .has_seen_message(room_id, sender_id, message_id)
-            .unwrap_or(false)
+            .map_err(|e| e.to_string())
     }
 
-    fn mark_seen(&self, room_id: &str, sender_id: &str, message_id: &str, now_ms: u64) {
-        if let Ok(guard) = self.0.lock() {
-            if let Ok(store) = guard.as_ref() {
-                let _ = store.record_seen_message(room_id, sender_id, message_id, now_ms as i64);
-            }
-        }
-    }
-
-    fn write_spool(&self, msg: &VerifiedMessage, now_ms: u64) {
-        let Ok(guard) = self.0.lock() else {
-            return;
-        };
-        let Ok(store) = guard.as_ref() else {
-            return;
-        };
-        if let Ok(payload_json) = serde_json::to_string(msg) {
-            let _ = store.spool_verified_message(
+    fn record_seen_and_spool(&self, msg: &VerifiedMessage, now_ms: u64) -> Result<(), String> {
+        let guard = self.0.lock().map_err(|_| "Local store lock error.".to_string())?;
+        let store = guard.as_ref().map_err(|e| e.clone())?;
+        let payload_json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        store
+            .record_seen_and_spool_verified_message(
                 &msg.spool_id,
                 &msg.room_id,
-                &msg.author_id,
                 &msg.message_id,
+                &msg.author_id,
                 &payload_json,
                 now_ms as i64,
-            );
-        }
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
 fn flush_verifier_events_to_app(
     app_handle: &tauri::AppHandle,
     verifier: &Arc<Mutex<IncomingVerifier>>,
-    transient_events: Vec<VerifiedEvent>,
 ) {
-    for evt in transient_events {
-        let _ = app_handle.emit("devchat://verified-event", evt);
-    }
     const MAX_FLUSH_PER_PASS: usize = 256;
+    for _ in 0..MAX_FLUSH_PER_PASS {
+        let notice = {
+            let Ok(mut guard) = verifier.lock() else {
+                break;
+            };
+            guard.pop_notice()
+        };
+        let Some(evt) = notice else {
+            break;
+        };
+        if app_handle.emit("devchat://verified-event", &evt).is_err() {
+            if let Ok(mut guard) = verifier.lock() {
+                guard.requeue_notice_front(evt);
+            }
+            return;
+        }
+    }
     for _ in 0..MAX_FLUSH_PER_PASS {
         let next = {
             let Ok(mut guard) = verifier.lock() else {
@@ -163,7 +164,7 @@ fn flush_verifier_events_to_app(
         };
         if app_handle.emit("devchat://verified-event", &evt).is_err() {
             if let Ok(mut guard) = verifier.lock() {
-                guard.queue.requeue_front(&peer_id, byte_len, evt);
+                let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
             }
             break;
         }
@@ -178,17 +179,16 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    let mut transient_events: Vec<VerifiedEvent> = Vec::new();
     if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
-        match immediate {
-            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. } => {
-                transient_events.push(immediate);
-            }
-            _ => {}
+        if matches!(
+            immediate,
+            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
+        ) {
+            guard.push_notice(immediate);
         }
     }
-    flush_verifier_events_to_app(app_handle, verifier, transient_events);
+    flush_verifier_events_to_app(app_handle, verifier);
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -605,6 +605,15 @@ fn save_workspace(state: State<'_, AppState>, workspace_json: String) -> Result<
 
 #[tauri::command]
 fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut v_guard) = state.verifier.lock() {
+        v_guard.reset_state();
+    }
+    if let Some(parent) = state.db_path.parent() {
+        let qdir = parent.join("quarantine");
+        if qdir.exists() {
+            std::fs::remove_dir_all(&qdir).map_err(|e| format!("Failed to clean quarantine directory: {e}"))?;
+        }
+    }
     let mut guard = state
         .store
         .lock()
@@ -746,17 +755,16 @@ fn sync_verifier_rooms(
     rooms: Vec<VerifierRoomSnapshot>,
 ) -> Result<(), String> {
     let backend = StoreBackedReplaySpool(&state.store);
-    let mut transient_events: Vec<VerifiedEvent> = Vec::new();
     if let Ok(mut guard) = state.verifier.lock() {
         guard.sync_rooms(rooms);
         let drained = guard.drain_reverified_unknown(None, unix_now_ms() as u64, &backend);
         for evt in drained {
             if matches!(evt, VerifiedEvent::Rejected { .. } | VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
-                transient_events.push(evt);
+                guard.push_notice(evt);
             }
         }
     }
-    flush_verifier_events_to_app(&app, &state.verifier, transient_events);
+    flush_verifier_events_to_app(&app, &state.verifier);
     Ok(())
 }
 
@@ -766,7 +774,9 @@ fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent
         .verifier
         .lock()
         .map_err(|_| "Verifier lock error.".to_string())?;
-    Ok(guard.queue.pop_batch(256))
+    let mut out = guard.drain_notices(64);
+    out.extend(guard.queue.pop_batch(256));
+    Ok(out)
 }
 
 #[tauri::command]
@@ -784,6 +794,29 @@ fn load_spooled_verified_messages(
     state: State<'_, AppState>,
 ) -> Result<Vec<SpooledVerifiedRecord>, String> {
     with_store(&state, |store| store.load_spooled_messages(256))
+}
+
+#[tauri::command]
+fn load_spooled_verified_messages_page(
+    state: State<'_, AppState>,
+    after_ms: Option<i64>,
+    after_spool_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<SpooledLoadPage, String> {
+    if let Some(ref sid) = after_spool_id {
+        validate_identifier(sid, "Spool cursor ID")?;
+    }
+    with_store(&state, |store| {
+        store.load_spooled_messages_page(after_ms, after_spool_id.as_deref(), limit.unwrap_or(256))
+    })
+}
+
+#[tauri::command]
+fn prune_expired_spooled_verified_messages(
+    state: State<'_, AppState>,
+    max_age_ms: i64,
+) -> Result<usize, String> {
+    with_store(&state, |store| store.prune_expired_spooled_messages(max_age_ms, unix_now_ms()))
 }
 
 #[tauri::command]
@@ -1669,6 +1702,8 @@ pub fn run() {
             drain_verifier_events,
             mark_verifier_sync_active,
             load_spooled_verified_messages,
+            load_spooled_verified_messages_page,
+            prune_expired_spooled_verified_messages,
             ack_spooled_verified_message,
             record_verifier_seen_message,
             quarantine_store_file,

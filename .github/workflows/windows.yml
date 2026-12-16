@@ -24,5 +24,7 @@ jobs:
         run: npm test
       - name: Run Rust workspace tests (core, crypto + DPAPI, SQLite FTS5, net)
         run: cargo test --workspace
-      - name: Verify Tauri Windows binary compiles
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Verify Tauri Windows binary and release packaging compile
+        run: |
+          cargo check --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          npx --no-install tauri build --bundles nsis

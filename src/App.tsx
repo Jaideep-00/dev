@@ -7773,10 +7773,10 @@ export default function App() {
       );
     }
     if (stateRef.current.identity) {
-      await clearPerAccountRuntimeState();
       if (isTauriRuntime()) {
         await clearNativeWorkspace();
       }
+      await clearPerAccountRuntimeState();
     }
     const fresh = await createInitialWorkspace(newName, lanReachability.primaryAddr ?? '');
     const initialPayload: PersistedWorkspace = {
@@ -7814,10 +7814,10 @@ export default function App() {
       restoredIdentity: restored,
     });
     if (isolated.switchedAccount) {
-      await clearPerAccountRuntimeState();
       if (isTauriRuntime()) {
         await clearNativeWorkspace();
       }
+      await clearPerAccountRuntimeState();
       const nextPayload: PersistedWorkspace = {
         theme,
         identity: isolated.identity,

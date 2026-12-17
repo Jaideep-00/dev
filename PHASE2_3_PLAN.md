@@ -1,6 +1,69 @@
 # Phase 2 & 3 Implementation Plan
 
-## Phase 2: Remove Iroh from Transport; Keep Only for Identity
+## Phase 1: Join Room UI Fix (completed 2026-12-17)
+
+### Issue
+The Join Room modal required the Host DevChat ID for all joins, but same-Wi-Fi joining should only require the Room Code.
+
+### Fix Applied
+- Made Host DevChat ID optional in both Windows and Android JoinRoomModal
+- Added expandable "Joining from a different network?" section containing Host DevChat ID and fingerprint fields
+- Default join flow: Room Code only → LAN broadcast → host responds if invite matches
+- Cross-network join: Expand section → enter Host DevChat ID → rendezvous lookup + P2P
+
+### Files Changed
+- `src/components/JoinRoomModal.tsx` (both repositories)
+  - Added `showDifferentNetwork` state
+  - Host DevChat ID validation only when section expanded and field filled
+  - Updated help text: "For same-Wi-Fi joining, only the code is needed"
+
+### Verification
+- All 341 frontend tests pass (both platforms)
+- All Rust workspace tests pass (both platforms)
+- TypeScript compilation passes (both platforms)
+- Release builds succeed (both platforms)
+
+---
+
+## Phase 2: Receiving Pipeline Security Hardening (completed 2026-12-17)
+
+### Issue
+The receiving pipeline had several security and reliability issues:
+1. **Rate limiting by attacker-controlled IDs**: Control packets used `pkt.senderId` from JSON for rate limiting, allowing forged sender IDs to exhaust legitimate members' rate budgets
+2. **Unauthenticated rate limiting before signature verification**: Data packets were rate-limited by claimed author ID before signature verification
+3. **Missing IPv6/IPv4-mapped IPv6 normalization**: Source IPs for rate limiting weren't normalized across address families
+4. **No separation of control/data traffic in rate limits**: File transfers could starve chat traffic
+
+### Fixes Applied
+
+#### Rust Verifier (`crates/devchat-net/src/verifier.rs`)
+- Added `normalize_source_ip()` function handling IPv4, IPv6, and IPv4-mapped IPv6
+- **Control packets**: Rate-limited by normalized source IP (`ip:<normalized>`)
+- **Data packets**: First rate-limited by source IP, then AFTER signature verification, rate-limited by authenticated author ID
+- This prevents forged packets from exhausting legitimate members' budgets
+
+#### TypeScript Packet Guard (`src/engine/packetSecurity.ts`)
+- Added `normalizeSourceIp()` function for IPv4/IPv6 normalization
+- All packets now rate-limited by normalized source IP
+- Authenticated rate limiting (by verified author ID) happens in Rust verifier after signature verification
+
+#### TypeScript Join Security (`src/engine/joinSecurity.rs`)
+- Already uses `extractSourceIp()` for join request rate limiting (correct)
+
+### Files Changed
+- `crates/devchat-net/src/verifier.rs`: Added source IP normalization, dual rate limiting for data packets
+- `src/engine/packetSecurity.ts`: Added source IP normalization, all packets rate-limited by IP
+- `src/engine/packetSecurity.ts`: Updated `checkSenderRateLimit` to use normalized IP
+
+### Verification
+- All 341 frontend tests pass (both platforms)
+- All Rust workspace tests pass (both platforms)
+- TypeScript compilation passes (both platforms)
+- Release builds succeed (both platforms)
+
+---
+
+## Phase 3: Remove Iroh from Transport; Keep Only for Identity
 
 ### Goal
 Extract Iroh from the P2P transport layer. Keep Iroh **only** for:

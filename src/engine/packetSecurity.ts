@@ -44,6 +44,32 @@ export interface PacketGuardOptions {
   deferReplayCommit?: boolean;
 }
 
+/** Normalizes source IP for rate-limiting keys. Handles IPv4, IPv6, and IPv4-mapped IPv6. */
+export function normalizeSourceIp(sourceIp: string | null): string {
+  if (!sourceIp) return 'unknown';
+  try {
+    // Try parsing as IP address
+    if (sourceIp.includes(':')) {
+      // IPv6 or IPv4-mapped IPv6
+      const ip = sourceIp.startsWith('[') ? sourceIp.slice(1, -1) : sourceIp;
+      if (ip.includes('.')) {
+        // IPv4-mapped IPv6 like ::ffff:192.168.1.1
+        const parts = ip.split(':');
+        const lastPart = parts[parts.length - 1];
+        if (lastPart.includes('.') && lastPart.split('.').length === 4) {
+          return lastPart; // Return IPv4 portion
+        }
+      }
+      return ip; // Return IPv6 as-is
+    } else if (sourceIp.includes('.')) {
+      // IPv4
+      return sourceIp;
+    }
+  } catch {}
+  // Fallback: sanitize
+  return sourceIp.replace(/[\[\]:]/g, '_');
+}
+
 export function extractSourceIp(sourceAddr?: string): string | null {
   if (typeof sourceAddr !== 'string') return null;
   const trimmed = sourceAddr.trim();
@@ -300,9 +326,11 @@ export class NetworkPacketGuard {
     const sourceIp = extractSourceIp(sourceAddr);
     // When OS source IP is available on UDP transport, track join requests by source IP
     // too so spoofing arbitrary senderId fields cannot bypass limits or starve other peers.
+    // Normalize the source IP to handle IPv4, IPv6, and IPv4-mapped IPv6 consistently.
+    const normalizedIp = sourceIp ? normalizeSourceIp(sourceIp) : null;
     const bucketKey =
-      (pkt.type === 'join_request' || pkt.type === 'punch_coord') && sourceIp
-        ? `ip:${sourceIp}`
+      (pkt.type === 'join_request' || pkt.type === 'punch_coord') && normalizedIp
+        ? `ip:${normalizedIp}`
         : pkt.senderId;
     const state = this.getOrCreateSender(bucketKey, nowMs);
 

@@ -63,9 +63,7 @@ export function JoinRoomModal({
   const [code, setCode] = useState('');
   const [hostIdInput, setHostIdInput] = useState('');
   const [expectedFingerprint, setExpectedFingerprint] = useState('');
-  const [showAdvancedDev, setShowAdvancedDev] = useState(false);
   const [showDifferentNetwork, setShowDifferentNetwork] = useState(false);
-  const [manualAddr, setManualAddr] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnDetail, setWarnDetail] = useState<string | null>(null);
@@ -125,9 +123,7 @@ export function JoinRoomModal({
     }
     const roleTag = parsed.invite.inviterRole === 'admin' ? 'Admin-signed' : 'signed';
     setQrStatus(
-      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? `verified v2 (${roleTag}) QR invite` : 'QR invite') : 'join code'}${
-        parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''
-      }${derivedHostId ? ' (host DevChat ID pinned)' : ''}.`,
+      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? `verified v2 (${roleTag}) QR invite` : 'QR invite') : 'join code'}${parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''}${derivedHostId ? ' (host DevChat ID pinned)' : ''}.`,
     );
   }
 
@@ -204,14 +200,8 @@ export function JoinRoomModal({
       }
     }
 
-    const devSocketOverride =
-      showAdvancedDev && manualAddr.trim() ? manualAddr.trim() : null;
-    if (devSocketOverride && !devSocketOverride.includes(':')) {
-      setError('Developer socket override must be host:port, e.g. 192.168.1.58:41739.');
-      return;
-    }
-
-    const effectiveSocketHint = devSocketOverride ?? p2pHint?.hostAddr ?? null;
+    // No manualAddr - cross-network joins use Host DevChat ID + rendezvous lookup
+    const effectiveSocketHint = p2pHint?.hostAddr ?? null;
 
     setSearching(true);
     const res = await onJoin(
@@ -483,10 +473,7 @@ export function JoinRoomModal({
               </div>
               <div className="space-y-1.5">
                 {availableHints.map((room) => (
-                  <div
-                    key={room.roomId}
-                    className="flex items-center justify-between gap-2 text-xs"
-                  >
+                  <div key={room.roomId} className="flex items-center justify-between gap-2 text-xs">
                     <div className="min-w-0 truncate">
                       <span className="font-semibold">{room.name}</span>
                       <span style={{ color: 'var(--muted)' }}>
@@ -506,39 +493,6 @@ export function JoinRoomModal({
                 ))}
               </div>
             </div>
-          )}
-
-          <div className="pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
-            <button
-              type="button"
-              onClick={() => setShowAdvancedDev((v) => !v)}
-              className="text-[11px] underline cursor-pointer bg-transparent border-0 p-0"
-              style={{ color: 'var(--muted)' }}
-            >
-              {showAdvancedDev
-                ? 'Hide advanced developer diagnostics'
-                : 'Advanced developer diagnostics (optional socket override)'}
-            </button>
-          </div>
-
-          {showAdvancedDev && (
-            <label className="block space-y-1.5">
-              <span className="block text-xs font-semibold">
-                Developer direct socket override (ip:port, optional)
-              </span>
-              <input
-                type="text"
-                value={manualAddr}
-                onChange={(e) => setManualAddr(e.target.value)}
-                placeholder="Optional diagnostics override (not required for normal joins)"
-                className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
-                style={{
-                  backgroundColor: 'var(--bg)',
-                  borderColor: 'var(--border)',
-                  color: 'var(--text)',
-                }}
-              />
-            </label>
           )}
 
           <div className="flex items-center justify-end gap-2 pt-2">

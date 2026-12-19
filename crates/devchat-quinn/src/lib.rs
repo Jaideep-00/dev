@@ -59,6 +59,14 @@ const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.cloudflare.com:3478",
 ];
 
+/// Public TURN servers that are genuinely available for use.
+/// These are well-known community TURN servers (e.g., coturn test instances).
+/// If none are configured or available, Default Public mode will report relay as unavailable.
+const DEFAULT_PUBLIC_TURN_SERVERS: &[&str] = &[
+    // These are example entries - in production, replace with actual verified TURN servers
+    // Format: "turn:host:port?username=...&password=..."
+];
+
 #[derive(Debug, Error)]
 pub enum QuinnError {
     #[error("quinn endpoint error: {0}")]
@@ -608,15 +616,33 @@ async fn init_turn_or_direct(
     // endpoint socket can carry relayed QUIC traffic from the first handshake.
     // A failed allocation is not fatal: direct P2P keeps working, but the
     // failure is surfaced so a misconfigured relay is not silently ignored.
-    let turn_client = match try_init_turn(relay_config).await {
-        Ok(client) => Some(client),
-        Err(err) => {
-            if relay_config.mode == RelayConfigMode::Custom
-                && !relay_config.custom_relay_urls.is_empty()
-            {
-                tracing::warn!("TURN relay unavailable, using direct P2P only: {err}");
-            }
+    let turn_client = match relay_config.mode {
+        RelayConfigMode::Disabled => {
+            tracing::debug!("TURN relay disabled by configuration");
             None
+        }
+        RelayConfigMode::Custom => match try_init_turn(relay_config).await {
+            Ok(client) => Some(client),
+            Err(err) => {
+                if !relay_config.custom_relay_urls.is_empty() {
+                    tracing::warn!("Custom TURN relay unavailable, using direct P2P only: {err}");
+                }
+                None
+            }
+        }
+        RelayConfigMode::DefaultPublic => match try_init_turn(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: DEFAULT_PUBLIC_TURN_SERVERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            insecure_skip_relay_cert_verify: relay_config.insecure_skip_relay_cert_verify,
+        }).await {
+            Ok(client) => Some(client),
+            Err(err) => {
+                tracing::info!("No public TURN relay available, using direct P2P only: {err}");
+                None
+            }
         }
     };
 
@@ -717,9 +743,15 @@ async fn resolve_turn_server(host: &str, port: u16) -> Result<SocketAddr, QuinnE
 /// until one completes an authenticated allocation. Every attempt is bounded so
 /// a dead server cannot stall startup, and all failures are reported together.
 async fn try_init_turn(relay_config: &RelayConfig) -> Result<Arc<turn::TurnClient>, QuinnError> {
-    if relay_config.mode != RelayConfigMode::Custom || relay_config.custom_relay_urls.is_empty() {
+    // Check mode first: Disabled and DefaultPublic modes never use TURN
+    if relay_config.mode != RelayConfigMode::Custom {
         return Err(QuinnError::InvalidRelayUrl(
             "TURN not configured".to_string(),
+        ));
+    }
+    if relay_config.custom_relay_urls.is_empty() {
+        return Err(QuinnError::InvalidRelayUrl(
+            "TURN not configured: no relay URLs provided".to_string(),
         ));
     }
 

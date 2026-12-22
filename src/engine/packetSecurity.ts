@@ -59,6 +59,27 @@ export function extractSourceIp(sourceAddr?: string): string | null {
   return trimmed;
 }
 
+/** Normalizes source IP for rate-limiting keys. Handles IPv4, IPv6, and IPv4-mapped IPv6. */
+export function normalizeSourceIp(sourceIp: string | null): string {
+  if (!sourceIp) return 'unknown';
+  try {
+    if (sourceIp.includes(':')) {
+      const ip = sourceIp.startsWith('[') ? sourceIp.slice(1, -1) : sourceIp;
+      if (ip.includes('.')) {
+        const parts = ip.split(':');
+        const lastPart = parts[parts.length - 1];
+        if (lastPart.includes('.') && lastPart.split('.').length === 4) {
+          return lastPart;
+        }
+      }
+      return ip;
+    } else if (sourceIp.includes('.')) {
+      return sourceIp;
+    }
+  } catch {}
+  return sourceIp.replace(/[\[\]:]/g, '_');
+}
+
 /**
  * Bounded, expiry-aware replay cache intended strictly for post-authentication
  * replay prevention. Keys should bind peer, room, epoch, message type, and nonce/seq.
@@ -298,12 +319,8 @@ export class NetworkPacketGuard {
     sourceAddr?: string,
   ): boolean {
     const sourceIp = extractSourceIp(sourceAddr);
-    // When OS source IP is available on UDP transport, track join requests by source IP
-    // too so spoofing arbitrary senderId fields cannot bypass limits or starve other peers.
-    const bucketKey =
-      (pkt.type === 'join_request' || pkt.type === 'punch_coord') && sourceIp
-        ? `ip:${sourceIp}`
-        : pkt.senderId;
+    const normalizedIp = normalizeSourceIp(sourceIp);
+    const bucketKey = `ip:${normalizedIp}`;
     const state = this.getOrCreateSender(bucketKey, nowMs);
 
     const isFileBulkPacket =

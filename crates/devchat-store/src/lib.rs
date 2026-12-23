@@ -3163,7 +3163,7 @@ mod tests {
 
         assert!(matches!(
             store.commit_workspace_and_ack_intents(&ws_valid, Some(0), "alice", -1, &[], 1000),
-            Err(StoreError::InvalidInput(_))
+            Err(StoreError::ValidationFailed(_))
         ));
         assert!(matches!(
             store.commit_workspace_and_ack_intents(&ws_valid, Some(0), "charlie", 1, &[], 1000),
